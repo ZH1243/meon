@@ -19,6 +19,7 @@ class ProviderTests(unittest.TestCase):
         p.retire_routing = None
         p.install_host_routing = p.source_snapshot_view = None
         p.batched_route_view = None
+        p.wait_metadata = p.install_before_staging = p.complete_staging = None
         p.install_device_indices = p.device_indices = None
         p.borrow_source_route = False
         p.last_stats = {}
@@ -293,6 +294,18 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.install_device_indices.argtypes, [
             C.c_void_p, C.c_uint64, C.POINTER(backend.BenchmarkRouting), C.POINTER(backend.BenchmarkHostRoute),
             C.POINTER(backend.BenchmarkDeviceIndices)])
+        p.wait_metadata = MagicMock()
+        p.device_indices = backend.BenchmarkDeviceIndices()
+        lib.rdma_proxy_install_benchmark_before_staging = MagicMock()
+        p._bind(concurrent_compute=True)
+        self.assertFalse(p.supports_metadata_before_staging)
+        lib.rdma_proxy_complete_benchmark_staging = MagicMock()
+        p._bind(concurrent_compute=True)
+        self.assertTrue(p.supports_metadata_before_staging)
+        self.assertEqual(p.install_before_staging.argtypes, p.install_device_indices.argtypes)
+        self.assertEqual(p.complete_staging.argtypes, [C.c_void_p, C.c_uint64])
+        p.wait_metadata = None
+        self.assertFalse(p.supports_metadata_before_staging)
         del lib.rdma_proxy_install_borrowed_benchmark_route_views
         p._bind()
         self.assertIs(p.install_host_routing, lib.rdma_proxy_install_borrowed_benchmark_host_routing)
@@ -330,6 +343,7 @@ class ProviderTests(unittest.TestCase):
                                   "rme2 complete", ("views", 0), ("install", 0, "routing", "host"), "query extents"])
         self.assertEqual(p.last_stats["r_ready_ns"], 130)
         self.assertEqual(p.last_stats["exchange_staging_elapsed_ns"], 45)
+        self.assertNotIn("exchange_metadata_elapsed_ns", p.last_stats)
         self.assertEqual(p.last_stats["install_elapsed_ns"], 25)
         self.assertEqual(p.last_stats["view_collection_elapsed_ns"], 7)
         self.assertEqual(p.last_stats["route_view_mode"], "per_source")
@@ -363,6 +377,60 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.last_stats["release_barrier_ns"], 0)
         self.assertEqual(p.last_stats["source_route_storage"], "borrowed")
         self.assertEqual(p.last_stats["a_idx_storage"], "exchange_device")
+
+    def test_early_metadata_installs_and_binds_before_full_staging_wait(self):
+        for failure in (None, "metadata", "install", "staging", "release"):
+            with self.subTest(failure=failure):
+                p = self.provider()
+                events = []
+                def step(name):
+                    events.append(name)
+                    if name == failure:
+                        raise RuntimeError(name)
+                    return 0
+
+                p.next_iteration, p.plan = 1, object()
+                p._generate = p._barrier = MagicMock()
+                p.stream = MagicMock()
+                p.device_indices = backend.BenchmarkDeviceIndices()
+                counters = SimpleNamespace(as_dict=lambda: step("stats") or {"native_ms": 1.0})
+                p.session = SimpleNamespace(handle=123, submit=MagicMock(), check=lambda status: self.assertEqual(status, 0),
+                                            wait_stats=lambda: step("staging") or counters)
+                record, host = backend.BenchmarkRouting(), backend.BenchmarkHostRoute()
+                p._collect_route_views = lambda epoch: (record, host)
+                p._install = MagicMock(side_effect=AssertionError("used post-staging installer"))
+                def wait_metadata(handle, sequence):
+                    self.assertEqual((handle, sequence), (123, 2))
+                    return step("metadata")
+                def install(handle, epoch, r, h, slots):
+                    self.assertEqual((handle, epoch, r._obj, h._obj, slots._obj), (p.handle, 1, record, host, p.device_indices))
+                    return step("install")
+                def extents(handle, indices, table):
+                    indices._obj.value, table._obj.value = 42, 7
+                    return step("extents")
+                def release(handle, epoch):
+                    self.assertEqual((handle, epoch), (p.handle, 1))
+                    return step("release")
+                def bind(live):
+                    self.assertEqual(live, (42, 7))
+                    step("bind")
+                p.wait_metadata, p.install_before_staging, p.complete_staging = wait_metadata, install, release
+                p.library = SimpleNamespace(rdma_proxy_get_routing_extents=extents)
+                expected = ["metadata", "install", "extents", "bind", "staging", "release", "stats"]
+                if failure:
+                    with self.assertRaisesRegex(RuntimeError, failure):
+                        p.prepare(1, on_metadata_installed=bind)
+                    self.assertTrue(p.failed)
+                    self.assertEqual(p.next_iteration, 1)
+                    self.assertEqual(events, expected[:expected.index(failure) + 1])
+                else:
+                    self.assertEqual(p.prepare(1, on_metadata_installed=bind)[0], (42, 7))
+                    self.assertEqual(events, expected)
+                    self.assertTrue(p.last_stats["metadata_before_staging"])
+                    self.assertLessEqual(p.last_stats["exchange_metadata_elapsed_ns"],
+                                         p.last_stats["exchange_staging_elapsed_ns"])
+                    self.assertEqual(p.last_stats["rme2_stats"], {"native_ms": 1.0})
+                    self.assertEqual(p.next_iteration, 2)
 
     def test_failed_retirement_prevents_reuse(self):
         p = self.provider()

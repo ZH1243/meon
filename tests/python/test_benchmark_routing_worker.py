@@ -101,7 +101,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    tile_major=True, has_reservation_api=True, rows_per_epoch=(1, 0), down_factory=None,
                    native_returns=False, early=False, concurrent_publication=False, native_publication=False,
                    fail_prepare=False, fail_up=False, fail_local=False, fail_bind=False, inactive_epoch=None,
-                   inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False):
+                   inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False,
+                   metadata_before_staging=False, fail_staging=False):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -202,15 +203,19 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         buffers = SimpleNamespace(finish_initialization=lambda: events.append(("buffers",)), tensors_of_kind=lambda _: [])
         test = self
         main_thread = threading.current_thread()
+        bind_started, staging_released = threading.Event(), threading.Event()
 
         class Provider:
+            supports_metadata_before_staging = metadata_before_staging
+
             def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute):
                 self.device_indices = object() if native_publication else None
                 test.assertIs(device_buffers, buffers)
                 test.assertEqual(concurrent_compute, compute)
                 events.append(("provider",))
 
-            def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None):
+            def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
+                        on_metadata_installed=None):
                 nonlocal epoch_installed, native_state
                 epoch_installed = epoch
                 test.assertEqual(compute_extents, compute)
@@ -222,6 +227,15 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 events.append(("install", epoch))
                 if epoch == fail_epoch:
                     raise RuntimeError("injected exchange failure")
+                if metadata_before_staging and epoch:
+                    bind_started.clear()
+                    staging_released.clear()
+                    on_metadata_installed((1, rows_per_epoch[epoch]))
+                    test.assertTrue(bind_started.wait(3), "binding waited for staging")
+                    events.append(("staged", epoch))
+                    if fail_staging:
+                        staging_released.set()
+                        raise RuntimeError("injected staging failure")
                 if native_publication and epoch:
                     if not rows_per_epoch[epoch] or epoch == inactive_epoch:
                         native_state = 0  # RDMA_PROXY_LOCAL_INACTIVE
@@ -230,12 +244,15 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     else:
                         native_state = worker.LOCAL_REQUESTED
                         events.append(("native-request", epoch))
+                staging_released.set()
                 self.last_stats = dict(r_ready_ns=time.perf_counter_ns(), generation_elapsed_ns=1000,
                                        exchange_staging_elapsed_ns=2000, install_elapsed_ns=3000,
                                        view_collection_elapsed_ns=375, route_view_mode="batched",
                                        r_ready_to_install_elapsed_ns=5000, retire_elapsed_ns=100,
                                        reuse_barrier_ns=0, release_barrier_ns=0, source_route="receiver",
                                        source_route_storage="borrowed", a_idx_storage="exchange_device")
+                if metadata_before_staging and epoch:
+                    self.last_stats.update(metadata_before_staging=True, exchange_metadata_elapsed_ns=1000)
                 return ((1, rows_per_epoch[epoch]) if compute_extents else None), 6000
 
             def close(self, *, clean):
@@ -254,6 +271,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.empty_epoch = not rows
                 self.extents = (source_rows, rows)
                 events.append(("bind", rows))
+                if metadata_before_staging and self.epoch:
+                    test.assertIsNot(threading.current_thread(), main_thread)
+                    test.assertIs(current_stream(0), stream)
+                    bind_started.set()
+                    test.assertTrue(staging_released.wait(3), "staging release waited for binding to finish")
+                    events.append(("bound", self.epoch))
                 if self.epoch and fail_bind:
                     raise RuntimeError("injected routing bind failure")
 
@@ -286,7 +309,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
         @contextlib.contextmanager
         def nvtx_range(name):
-            test.assertIs(threading.current_thread(), main_thread)
+            if name == "meon/up/bind_routing" and metadata_before_staging:
+                test.assertIsNot(threading.current_thread(), main_thread)
+            else:
+                test.assertIs(threading.current_thread(), main_thread)
             events.append(("range-start", name))
             try:
                 yield
@@ -402,6 +428,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected routing bind failure"))
             if fail_epoch is not None:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected exchange failure"))
+            if fail_staging:
+                stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected staging failure"))
             if fail_inter_epoch is not None:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected inter-node combine stream failure"))
             if inter_combine and not split_api:
@@ -736,6 +764,39 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 else:
                     self.assertNotIn(("cancel", 1), events)
                 self.assertIn(("close", False), events)
+
+    def test_early_metadata_binds_on_compute_stream_independently_of_staging_release(self):
+        events, output = self.run_worker(compute=True, early=True, native_publication=True, metadata_before_staging=True,
+                                         rows_per_epoch=(1, 3, 0, 2), trace_up_launch=True)
+        self.assertEqual(output.count("metadata_before_staging=1 exchange_metadata_us=1.000"), 3)
+        self.assertEqual(output.count("metadata_before_staging=0"), 1)
+        for epoch, rows in enumerate((3, 0, 2), 1):
+            start = events.index(("install", epoch))
+            bind, staged, bound = (events.index(event, start) for event in (
+                ("bind", rows), ("staged", epoch), ("bound", epoch)))
+            self.assertLess(bind, staged)
+            self.assertLess(staged, bound)
+            self.assertEqual(events.count(("bind", rows)), 1)
+            if rows:
+                release = events.index(("native-request", epoch))
+                self.assertLess(staged, release)
+                self.assertLess(release, bound)
+                self.assertLess(bound, events.index(("up",), start))
+            else:
+                self.assertNotIn(("native-request", epoch), events)
+
+    def test_split_wait_failure_cancels_queued_jobs_and_joins_binding(self):
+        for failure in (dict(fail_epoch=1), dict(fail_staging=True), dict(fail_bind=True)):
+            with self.subTest(failure=failure):
+                events, _ = self.run_worker(compute=True, early=True, native_publication=True,
+                                            metadata_before_staging=True, rows_per_epoch=(1, 2), **failure)
+                self.assertNotIn(("prepare", 1), events)
+                self.assertIn(("close", False), events)
+                if "fail_staging" in failure:
+                    self.assertNotIn(("native-request", 1), events)
+                    self.assertLess(events.index(("bound", 1)), events.index(("join-stream",)))
+                if "fail_bind" in failure:
+                    self.assertLess(events.index(("cancel", 1)), events.index(("join-stream",)))
 
     def test_prequeued_setup_overlaps_submission_and_releases_a_failed_launch(self):
         for failure in ({}, dict(fail_prepare=True), dict(fail_up=True)):

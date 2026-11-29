@@ -86,9 +86,10 @@ int rme2_enable_source_snapshot(Rme2Proxy*, const int32_t* device_r);
  * rdma_sent_bytes / rdma_received_bytes include both writes in this mode. */
 int rme2_enable_device_indices(Rme2Proxy*);
 /* After connection, returns a stable int32 GPU pointer, capacity in elements.
- * For each source, the valid prefix matches rme2_view after a successful wait.
- * Caller may zero its private padding after wait. Drain all consumers on all
- * ranks before another submit or disconnect/destroy; the proxy owns storage. */
+ * After a successful full or metadata wait, the same epoch's route views give
+ * the valid prefix for each source. Caller may then zero its private padding.
+ * Drain all consumers on all ranks before another submit or disconnect/destroy.
+ * The proxy owns the storage. */
 int rme2_device_indices(Rme2Proxy*, int source, void** indices, int* capacity);
 const char* rme2_error(void);
 int rme2_create(int rank, int device, int tokens, const char* shm_name,
@@ -134,19 +135,26 @@ int rme2_submit(Rme2Proxy*, uint64_t iteration, const int32_t* offsets,
                 const int32_t* indices, const int32_t* node_offsets,
                 const int32_t* x3, const uint8_t* x4, void* cuda_stream);
 int rme2_wait(Rme2Proxy*, Rme2Stats*);
+/* Optional two-node wait for the submitted 1-based epoch with a captured
+ * staging graph and source snapshot. Opens source_snapshot_view and
+ * benchmark_route_views once the host records and owner-GPU indices are visible.
+ * Staging can still be writing its destinations. A successful full rme2_wait
+ * remains required before consuming those destinations, resubmitting or disconnecting. */
+int rme2_wait_metadata(Rme2Proxy*, uint64_t iteration);
 int rme2_view(Rme2Proxy*, int source, const int32_t** offsets,
               const int32_t** indices, int* count);
 /* Two-node only: remote same-index source's slice for this node, borrowed
  * through the next submit/destroy, available only after successful wait. */
 int rme2_x3_x4_view(Rme2Proxy*, const int32_t** x3, const uint8_t** x4, int* count);
-/* This local source's outgoing route after successful wait for the given
+/* This local source's outgoing route after a successful full or metadata wait for the given
  * 1-based iteration. node_offsets has 3 entries. x3/x4 each have
  * node_offsets[2] valid entries and R has T*8. All four are read-only and
  * borrowed through the next submit or destroy. */
 int rme2_source_snapshot_view(Rme2Proxy*, uint64_t iteration, const int32_t** node_offsets,
                               const int32_t** x3, const uint8_t** x4, const int32_t** r);
 /* Optional meon handoff using the descriptors in include/rdma_proxy_c_api.h.
- * Enable the source snapshot and successfully wait for this 1-based iteration.
+ * Enable the source snapshot and call rme2_wait_metadata or rme2_wait successfully
+ * for this 1-based iteration.
  * Supply storage for at least 16 sources and initialize both struct_size fields.
  * On success routing->sources points to the supplied array, in global-rank order.
  * The exchange owns the pointed-to data until the next submit or destroy.

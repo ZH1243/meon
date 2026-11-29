@@ -27,6 +27,7 @@ namespace rdma_proxy {
 
 class IterationRouting;
 struct IterationRouteData;
+enum class BenchmarkInstall { Synchronous, ForCompute, BeforeStaging };
 
 class Proxy {
 public:
@@ -45,7 +46,8 @@ public:
     void install_borrowed_benchmark_route_views(uint64_t iteration, const RdmaProxyBenchmarkRouting& routing,
                                                 const RdmaProxyBenchmarkHostRoute& host_route,
                                                 const RdmaProxyBenchmarkDeviceIndices* device_indices = nullptr,
-                                                bool defer_transport = false);
+                                                BenchmarkInstall mode = BenchmarkInstall::Synchronous);
+    void complete_benchmark_staging(uint64_t iteration);
     void retire_borrowed_benchmark_routing(uint64_t iteration);
     void run();
     void run_once();
@@ -361,10 +363,10 @@ private:
     void install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBenchmarkRouting& routing,
                                        BenchmarkBorrow borrow, const RdmaProxyBenchmarkHostRoute* host_route,
                                        const RdmaProxyBenchmarkDeviceIndices* device_indices = nullptr,
-                                       bool defer_transport = false);
+                                       BenchmarkInstall mode = BenchmarkInstall::Synchronous);
     void install_iteration_routing(uint64_t iteration, IterationRouteData route,
                                   const RdmaProxyBenchmarkDeviceIndices* device_indices = nullptr,
-                                  bool defer_transport = false);
+                                  BenchmarkInstall mode = BenchmarkInstall::Synchronous);
     bool native_local_publication_supported() const;
     void try_native_local_publication(uint64_t iteration);
     void prepare_gather_inputs(uint64_t iteration, bool require_early_up);

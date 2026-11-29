@@ -50,6 +50,19 @@ class NativeAbiTests(unittest.TestCase):
         for field, offset in layout.items():
             self.assertEqual(int(offset), getattr(Stats, field).offset, field)
 
+    def test_full_wait_counters_survive_the_next_wait(self):
+        proxy = Proxy.__new__(Proxy)
+        proxy.handle = 123
+        times = iter((1.25, 2.75))
+        def wait(handle, out):
+            self.assertEqual(handle, proxy.handle)
+            ctypes.cast(out, ctypes.POINTER(Stats)).contents.native_ms = next(times)
+            return 0
+        proxy.lib = SimpleNamespace(rme2_wait=wait)
+        first = proxy.wait_stats()
+        self.assertEqual(proxy.wait()['native_ms'], 2.75)
+        self.assertEqual(first.as_dict()['native_ms'], 1.25)
+
     def test_direct_output_borrows_pointer_and_checks_capacity(self):
         proxy = Proxy.__new__(Proxy)
         proxy.handle, proxy.tokens = 123, 33

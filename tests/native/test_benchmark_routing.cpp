@@ -226,7 +226,8 @@ void wait_for_staged_descriptor(const Rank& rank, int epoch, int source) {
 }
 
 void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transport, bool prebound,
-                             std::atomic<int>& finished_consumers, const std::function<void()>& after_install) {
+                             std::atomic<int>& finished_consumers, const std::function<void()>& after_install,
+                             const std::function<void()>& before_staging) {
     std::array<std::vector<int32_t>, nodes> rows;
     std::vector<int32_t> r;
     const auto dest = destination_gpu(epoch, gpu, 0);
@@ -347,9 +348,10 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
                 }
                 auto addresses = rank.index_addresses();
                 RdmaProxyBenchmarkDeviceIndices views{sizeof(views), nodes*gpus, tokens*experts_per_gpu, addresses.data()};
+                auto mode = split_transport ? BenchmarkInstall::ForCompute : BenchmarkInstall::Synchronous;
+                if (prebound && gpu != 5) mode = BenchmarkInstall::BeforeStaging;
                 const auto direct_install = [&](const RdmaProxyBenchmarkDeviceIndices& views) {
-                    rank.proxy->install_borrowed_benchmark_route_views(epoch, extended.current, host, &views,
-                                                                      split_transport);
+                    rank.proxy->install_borrowed_benchmark_route_views(epoch, extended.current, host, &views, mode);
                 };
                 auto invalid = views;
                 --invalid.struct_size;
@@ -380,6 +382,18 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
                 if (automatic && !prebound) rank.bind_scatter(sizeof(rank.scatter_slab));
                 direct_install(views);
                 const auto& pub = rank.proxy->router_notification_publication_buffers();
+                if (mode == BenchmarkInstall::BeforeStaging) {
+                    if (!pub.table_rows || rank.proxy->native_local_publication_state(epoch) != RDMA_PROXY_LOCAL_INACTIVE ||
+                        rank.proxy->router_computation_scheduler_state().iteration_initialized)
+                        throw std::runtime_error("expected live extents with publication held");
+                    expect_error([&] { rank.proxy->prepare_local_publication(epoch); });
+                    expect_error([&] { rank.proxy->prepare_early_up(epoch, 1); });
+                    expect_error([&] { rank.proxy->run_iteration_payload(epoch); });
+                    expect_error([&] { rank.proxy->complete_benchmark_staging(epoch - 1); });
+                    if (before_staging) before_staging();
+                    rank.proxy->complete_benchmark_staging(epoch);
+                    expect_error([&] { rank.proxy->complete_benchmark_staging(epoch); });
+                }
                 if (automatic) {
                     if (rank.proxy->native_local_publication_state(epoch) != RDMA_PROXY_LOCAL_REQUESTED)
                         throw std::runtime_error("native install did not request local publication");
@@ -684,7 +698,12 @@ void check_empty_device_indices(Rank& rank, uint64_t epoch, bool split_transport
     const auto addresses = rank.index_addresses();
     RdmaProxyBenchmarkDeviceIndices views{sizeof(views), nodes*gpus, tokens*experts_per_gpu, addresses.data()};
     if (split_transport) rank.proxy->bind_native_local_publication(1, nullptr, 0);
-    rank.proxy->install_borrowed_benchmark_route_views(epoch, routing, host, &views, split_transport);
+    rank.proxy->install_borrowed_benchmark_route_views(epoch, routing, host, &views,
+        split_transport ? BenchmarkInstall::BeforeStaging : BenchmarkInstall::Synchronous);
+    if (split_transport) {
+        expect_error([&] { rank.proxy->prepare_iteration_step(epoch); });
+        rank.proxy->complete_benchmark_staging(epoch);
+    }
     if (rank.proxy->native_local_publication_state(epoch) != RDMA_PROXY_LOCAL_INACTIVE)
         throw std::runtime_error("empty route requested publication");
     for (const auto* slot : rank.device_indices)
@@ -724,8 +743,13 @@ void check_cancelled_publication(Rank& rank, int gpu, bool publish_local, bool g
         if (grow) rank.bind_scatter(16);  // One row. The route needs two.
         else rank.proxy->bind_native_local_publication(1, nullptr, 0);
     }
-    rank.proxy->install_borrowed_benchmark_route_views(epoch, route, host, &views, true);
+    rank.proxy->install_borrowed_benchmark_route_views(epoch, route, host, &views,
+        grow ? BenchmarkInstall::BeforeStaging : BenchmarkInstall::ForCompute);
     if (grow) {
+        rank.bind_scatter(16);
+        if (rank.proxy->native_local_publication_state(epoch) != RDMA_PROXY_LOCAL_INACTIVE)
+            throw std::runtime_error("rebinding a pending staging generation enabled publication");
+        rank.proxy->complete_benchmark_staging(epoch);
         if (rank.proxy->native_local_publication_state(epoch) != RDMA_PROXY_LOCAL_NEEDS_STORAGE ||
             rank.proxy->router_computation_scheduler_state().iteration_initialized)
             throw std::runtime_error("undersized scatter slab did not defer publication");
@@ -828,25 +852,27 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             for (auto& rank : ranks) std::memset(rank.rdma_receive, 0xee, tokens * row_bytes);
         }
         on_all_gpus([&](int gpu) {
-            std::function<void()> after_install;
+            std::function<void()> after_install, before_staging;
             if (hold_remote && gpu != gpus - 1) after_install = [&] { ++installed; };
             if (split_transport && epoch == 2 && gpu == gpus - 1) {
                 wait_for_staged_descriptor(ranks[0], epoch, 0);
                 if (hold_remote) {
-                    pollfd waiting{peer_fd, POLLIN, 0};
-                    if (::poll(&waiting, 1, 5000) != 1 || !(waiting.revents & POLLIN))
-                        throw std::runtime_error("rank zero did not reach the same-index start exchange");
-                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-                    while (installed.load() < gpus - 1) {
-                        if (std::chrono::steady_clock::now() >= deadline)
-                            throw std::runtime_error("local route installation waited for another GPU");
-                        std::this_thread::yield();
-                    }
-                    const auto state = ranks[2].proxy->router_computation_scheduler_state();
-                    if (state.iteration != static_cast<uint64_t>(epoch) || state.published_rows ||
-                        !std::all_of(ranks[2].inputs[1], ranks[2].inputs[1] + row_bytes,
-                                     [](uint8_t byte) { return byte == 0xee; }))
-                        throw std::runtime_error("peer copy or gather prefix preceded the last local receiver");
+                    before_staging = [&] {
+                        pollfd waiting{peer_fd, POLLIN, 0};
+                        if (::poll(&waiting, 1, 5000) != 1 || !(waiting.revents & POLLIN))
+                            throw std::runtime_error("rank zero did not reach the same-index start exchange");
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                        while (installed.load() < gpus - 1) {
+                            if (std::chrono::steady_clock::now() >= deadline)
+                                throw std::runtime_error("local route installation waited for another GPU");
+                            std::this_thread::yield();
+                        }
+                        const auto state = ranks[2].proxy->router_computation_scheduler_state();
+                        if (state.iteration != static_cast<uint64_t>(epoch) || state.published_rows ||
+                            !std::all_of(ranks[2].inputs[1], ranks[2].inputs[1] + row_bytes,
+                                         [](uint8_t byte) { return byte == 0xee; }))
+                            throw std::runtime_error("peer copy or gather prefix preceded the last staged receiver");
+                    };
                     after_install = [&] {
                         // GPU 7 has installed its native binding but has not entered payload preparation.
                         // GPU 1 must now reach GPU 2 while GPU 0's remote start reply is still withheld.
@@ -866,7 +892,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 }
             }
             run_benchmark_iteration(ranks[gpu], gpu, epoch, split_transport, prepared && split_transport,
-                                    finished_consumers, after_install);
+                                    finished_consumers, after_install, before_staging);
         });
         if (done_reply.valid()) done_reply.get();
         if (!epoch) {

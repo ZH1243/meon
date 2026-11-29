@@ -169,10 +169,14 @@ class Proxy:
         self.check(self.lib.rme2_submit(self.handle, iteration, plan.expert_offsets.data_ptr(),
                                        plan.expert_token_indices.data_ptr(), *route_pointers, stream.cuda_stream))
 
-    def wait(self):
+    def wait_stats(self):
+        """Finish staging and return a caller-owned copy of the native counters."""
         stats = Stats()
         self.check(self.lib.rme2_wait(self.handle, C.byref(stats)))
-        return stats.as_dict()
+        return stats
+
+    def wait(self):
+        return self.wait_stats().as_dict()
 
     def snapshot(self, source):
         # Explicitly outside timing, for exact-content verification only.

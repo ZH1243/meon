@@ -358,6 +358,17 @@ RDMA_PROXY_C_API int rdma_proxy_install_borrowed_benchmark_device_indices(
 RDMA_PROXY_C_API int rdma_proxy_install_benchmark_device_indices_for_compute(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices);
+/* Optional two-phase version for a refreshed, bound direct compute route.
+ * Install after metadata and device indices are visible, even while the staging
+ * graph is running. The same borrowed buffer lifetimes apply. Extents can be
+ * queried immediately. The matching completion call requires a successful
+ * staging wait. It enables local publication and forwarding using the bound
+ * stream and scatter slab. Complete empty routes too, before payload preparation.
+ * Serialize both calls and check their return values before launching compute. */
+RDMA_PROXY_C_API int rdma_proxy_install_benchmark_before_staging(
+    RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
+    const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices);
+RDMA_PROXY_C_API int rdma_proxy_complete_benchmark_staging(RdmaProxyHandle* handle, uint64_t iteration);
 /* Call after run_iteration and any external consumers of this iteration have
  * completed. Drains the remaining native readers. Retire on every rank before
  * any rank starts the next exchange or otherwise reuses the records. */

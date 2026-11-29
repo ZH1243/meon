@@ -1,6 +1,7 @@
 """Bridge the two-node CuTe/rme2 metadata graphs into the running meon proxy."""
 
 import ctypes as C
+from contextlib import nullcontext
 from datetime import timedelta
 import importlib.util
 import os
@@ -99,6 +100,7 @@ class BenchmarkMetadataBackend:
         self.next_iteration = 0
         self.source_snapshot_view = None
         self.batched_route_view = None
+        self.wait_metadata = None
         self.device_indices = None
         self.last_stats = {}
         self.config = BenchmarkConfig(struct_size=C.sizeof(BenchmarkConfig))
@@ -124,6 +126,7 @@ class BenchmarkMetadataBackend:
         self.retire_routing = retire
         self.install_host_routing = None
         self.install_device_indices = None
+        self.install_before_staging = self.complete_staging = None
         self.borrow_source_route = False
         if retire is not None:
             retire.argtypes, retire.restype = [C.c_void_p, C.c_uint64], C.c_int
@@ -148,6 +151,13 @@ class BenchmarkMetadataBackend:
                         C.c_void_p, C.c_uint64, C.POINTER(BenchmarkRouting),
                         C.POINTER(BenchmarkHostRoute), C.POINTER(BenchmarkDeviceIndices)]
                     self.install_device_indices.restype = C.c_int
+                    if concurrent_compute:
+                        early = getattr(self.library, "rdma_proxy_install_benchmark_before_staging", None)
+                        complete = getattr(self.library, "rdma_proxy_complete_benchmark_staging", None)
+                        if early is not None and complete is not None:
+                            early.argtypes, early.restype = self.install_device_indices.argtypes, C.c_int
+                            complete.argtypes, complete.restype = [C.c_void_p, C.c_uint64], C.c_int
+                            self.install_before_staging, self.complete_staging = early, complete
         calls = (
             (self.library.rdma_proxy_get_benchmark_routing_config, [C.c_void_p, C.POINTER(BenchmarkConfig)]),
             (install, [C.c_void_p, C.c_uint64, C.POINTER(BenchmarkRouting)]),
@@ -299,6 +309,14 @@ class BenchmarkMetadataBackend:
                                        BenchmarkRouting(struct_size=C.sizeof(BenchmarkRouting)),
                                        BenchmarkHostRoute(struct_size=C.sizeof(BenchmarkHostRoute)))
             self.batched_route_view = batch
+            self.wait_metadata = getattr(self.session.lib, "rme2_wait_metadata", None)
+            if self.wait_metadata is not None:
+                self.wait_metadata.argtypes, self.wait_metadata.restype = [C.c_void_p, C.c_uint64], C.c_int
+
+    @property
+    def supports_metadata_before_staging(self):
+        return (self.device_indices is not None and self.wait_metadata is not None
+                and self.install_before_staging is not None)
 
     def _capture(self):
         import cuda.bindings.driver as cuda
@@ -383,10 +401,14 @@ class BenchmarkMetadataBackend:
             status = self.install_host_routing(self.handle, iteration, C.byref(record), C.byref(host))
         self._check(status, "installing benchmark routing in the payload proxy")
 
-    def prepare(self, iteration, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None):
-        """Run the optional enqueue callback on the submitting thread, before routing views are ready."""
+    def prepare(self, iteration, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
+                on_metadata_installed=None):
+        """Pass extents to the optional warm binding job while the exchange drains staging."""
         if self.closed or self.failed or iteration != self.next_iteration:
             raise RuntimeError("benchmark metadata requires an active session and consecutive iterations")
+        split = on_metadata_installed is not None
+        if split and not (iteration and compute_extents and self.supports_metadata_before_staging):
+            raise RuntimeError("early metadata requires a refreshed direct route and compute extents")
         try:
             started = time.perf_counter_ns()
             self._generate(iteration)
@@ -404,7 +426,10 @@ class BenchmarkMetadataBackend:
             self.session.submit(iteration + 1, self.plan, self.stream)
             if on_exchange_submitted is not None:
                 on_exchange_submitted()
-            native_stats = self.session.wait()
+            if split:
+                self.session.check(self.wait_metadata(self.session.handle, iteration + 1))
+            else:
+                native_stats = self.session.wait()
             exchanged = time.perf_counter_ns()
             if trace_route_views:
                 with self.torch.cuda.nvtx.range("meon/metadata/collect_route_views"):
@@ -412,19 +437,38 @@ class BenchmarkMetadataBackend:
             else:
                 record, host = self._collect_route_views(iteration)
             collected = time.perf_counter_ns()
-            self._install(iteration, record, host)
+            if split:
+                trace_range = self.torch.cuda.nvtx.range if trace_route_views else nullcontext
+                with trace_range("meon/metadata/install_before_staging"):
+                    status = self.install_before_staging(self.handle, iteration, C.byref(record), C.byref(host),
+                                                         C.byref(self.device_indices))
+                    self._check(status, "installing early benchmark metadata")
+            else:
+                self._install(iteration, record, host)
             installed = time.perf_counter_ns()
-            # Local setup can use this route now. Native iteration-start synchronization
-            # precedes payload dispatch and publication of ready rows on both nodes.
+            # Binding needs only the installed route and its live dimensions.
             extents = None
             if compute_extents:
                 indices, rows = C.c_uint64(), C.c_uint64()
                 self._check(self.library.rdma_proxy_get_routing_extents(
                     self.handle, C.byref(indices), C.byref(rows)), "querying benchmark routing extents")
                 extents = (indices.value, rows.value)
+            staged, released = exchanged, installed
+            if split:
+                on_metadata_installed(extents)
+                # This thread owns both native handles. The binding job only touches
+                # PyTorch views. Publication can start as soon as this wait succeeds.
+                with trace_range("meon/metadata/wait_staging"):
+                    counters = self.session.wait_stats()
+                staged = time.perf_counter_ns()
+                with trace_range("meon/metadata/release_staged_input"):
+                    self._check(self.complete_staging(self.handle, iteration), "releasing staged benchmark input")
+                released = time.perf_counter_ns()
+                native_stats = counters.as_dict()
             self.last_stats = {
                 "r_ready_ns": r_ready, "generation_elapsed_ns": r_ready - started,
-                "exchange_staging_elapsed_ns": exchanged - exchange_start, "install_elapsed_ns": installed - exchanged,
+                "exchange_staging_elapsed_ns": staged - exchange_start, "install_elapsed_ns": installed - exchanged,
+                "metadata_before_staging": split,
                 "view_collection_elapsed_ns": collected - exchanged,
                 "route_view_mode": "batched" if self.batched_route_view is not None else "per_source",
                 "r_ready_to_install_elapsed_ns": installed - r_ready,
@@ -436,8 +480,10 @@ class BenchmarkMetadataBackend:
                 "a_idx_storage": "exchange_device" if self.device_indices is not None else "host_upload",
                 "rme2_stats": native_stats,
             }
+            if split:
+                self.last_stats["exchange_metadata_elapsed_ns"] = exchanged - exchange_start
             self.next_iteration += 1
-            return extents, installed - started
+            return extents, released - started
         except BaseException:
             self.failed = True
             raise

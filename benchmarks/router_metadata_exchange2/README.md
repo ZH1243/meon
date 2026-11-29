@@ -65,6 +65,16 @@ it reserves 860,192 bytes per rank. This option adds local GPU-to-host traffic
 within the receiver event and leaves the RDMA message sizes unchanged. The
 standalone benchmark runs with the option disabled.
 
+With a captured staging graph and source snapshot, an embedding can call
+`rme2_wait_metadata(proxy, epoch)` immediately after submission. This optional
+ABI 15 call waits for the host records and owner-GPU index writes. It opens
+`rme2_benchmark_route_views` and `rme2_source_snapshot_view` for the submitted
+1-based epoch, so route installation can overlap the local staging gather.
+The embedding must still call `rme2_wait` successfully before using the staged
+tokens, reusing inputs or disconnecting. Per-source
+`rme2_view` and `rme2_x3_x4_view` also use the full wait. The embedding
+retains each borrowed route until its payload readers retire.
+
 Flags live beyond the registered wire arena, use separate 64-byte slots and are
 never reset between iterations. The existing all-rank consumption barrier protects
 reuse. Setup checks mapped-host access and native P2P atomic support for every

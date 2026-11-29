@@ -571,27 +571,48 @@ extern "C" int rdma_proxy_install_borrowed_benchmark_route_views(
 static int install_benchmark_device_indices(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices,
-    bool defer_transport) {
+    rdma_proxy::BenchmarkInstall mode) {
     if (!host_route || !device_indices) {
         last_error = "benchmark device index installation requires host and device views";
         return -1;
     }
     return install_benchmark_routing(handle, iteration, routing,
-        [iteration, host_route, device_indices, defer_transport](auto& proxy, const auto& route) {
-            proxy.install_borrowed_benchmark_route_views(iteration, route, *host_route, device_indices, defer_transport);
+        [iteration, host_route, device_indices, mode](auto& proxy, const auto& route) {
+            proxy.install_borrowed_benchmark_route_views(iteration, route, *host_route, device_indices, mode);
         });
 }
 
 extern "C" int rdma_proxy_install_borrowed_benchmark_device_indices(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices) {
-    return install_benchmark_device_indices(handle, iteration, routing, host_route, device_indices, false);
+    return install_benchmark_device_indices(handle, iteration, routing, host_route, device_indices,
+                                            rdma_proxy::BenchmarkInstall::Synchronous);
 }
 
 extern "C" int rdma_proxy_install_benchmark_device_indices_for_compute(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices) {
-    return install_benchmark_device_indices(handle, iteration, routing, host_route, device_indices, true);
+    return install_benchmark_device_indices(handle, iteration, routing, host_route, device_indices,
+                                            rdma_proxy::BenchmarkInstall::ForCompute);
+}
+
+extern "C" int rdma_proxy_install_benchmark_before_staging(
+    RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
+    const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices) {
+    return install_benchmark_device_indices(handle, iteration, routing, host_route, device_indices,
+                                            rdma_proxy::BenchmarkInstall::BeforeStaging);
+}
+
+extern "C" int rdma_proxy_complete_benchmark_staging(RdmaProxyHandle* handle, uint64_t iteration) {
+    clear_error();
+    try {
+        if (!handle || !handle->initialized || handle->shut_down || handle->finished ||
+            iteration != handle->next_iteration)
+            throw std::runtime_error("staging completion requires the next unfinished proxy iteration");
+        select_proxy_cuda_device(*handle);
+        handle->proxy.complete_benchmark_staging(iteration);
+        return 0;
+    } catch (...) { return record_current_exception(); }
 }
 
 extern "C" int rdma_proxy_retire_borrowed_benchmark_routing(RdmaProxyHandle* handle, uint64_t iteration) {

@@ -598,7 +598,7 @@ void Proxy::install_borrowed_benchmark_routing(uint64_t iteration, const RdmaPro
 void Proxy::install_borrowed_benchmark_route_views(uint64_t iteration, const RdmaProxyBenchmarkRouting& handoff,
                                                   const RdmaProxyBenchmarkHostRoute& host_route,
                                                   const RdmaProxyBenchmarkDeviceIndices* device_indices,
-                                                  bool defer_transport) {
+                                                  BenchmarkInstall mode) {
     if (device_indices) {
         std::array<uintptr_t, BenchmarkIndexPadding::sources> addresses{};
         if (device_indices->struct_size < sizeof(*device_indices) ||
@@ -619,17 +619,30 @@ void Proxy::install_borrowed_benchmark_route_views(uint64_t iteration, const Rdm
     }
     // Initialization, legacy installers, and paths without the local source
     // ready protocol keep the synchronous transport handoff.
-    const bool split = defer_transport && iteration != 0 && device_indices &&
+    const bool split = mode != BenchmarkInstall::Synchronous && iteration != 0 && device_indices &&
         config_.router_local_input_early_ready_enabled && config_.num_nodes == 2 &&
         config_.num_gpus_per_node == 8;
-    install_benchmark_routing_impl(iteration, handoff, BenchmarkBorrow::RouteViews, &host_route, device_indices, split);
-    if (split && local_publication_binding_.stream) try_native_local_publication(iteration);
+    if (mode == BenchmarkInstall::BeforeStaging && (!split || !local_publication_binding_.stream))
+        throw std::runtime_error("installation before staging requires a refreshed, bound direct compute route");
+    install_benchmark_routing_impl(iteration, handoff, BenchmarkBorrow::RouteViews, &host_route,
+                                   device_indices, split ? mode : BenchmarkInstall::Synchronous);
+    if (mode == BenchmarkInstall::BeforeStaging)
+        local_publication_binding_.state = RDMA_PROXY_LOCAL_INACTIVE;
+    else if (split && local_publication_binding_.stream)
+        try_native_local_publication(iteration);
+}
+
+void Proxy::complete_benchmark_staging(uint64_t iteration) {
+    if (routing_failed_ || !has_pending_benchmark_transport(iteration) || local_router_input_staged_)
+        throw std::runtime_error("staging completion requires the matching pending benchmark route");
+    local_router_input_staged_ = true;
+    try_native_local_publication(iteration);
 }
 
 void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBenchmarkRouting& handoff,
                                            BenchmarkBorrow borrow, const RdmaProxyBenchmarkHostRoute* host_route,
                                            const RdmaProxyBenchmarkDeviceIndices* device_indices,
-                                           bool defer_transport) {
+                                           BenchmarkInstall mode) {
     if (!config_.router_benchmark_metadata_enabled)
         throw std::runtime_error("benchmark metadata handoff is disabled");
     if (!routing_install_required(iteration))
@@ -653,7 +666,7 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
     // In the eight-GPU layout any nonzero byte is a valid mask. The synchronous
     // installer checks this when normalizing masks; keep that error before an
     // external GPU consumer may start polling for the current iteration.
-    if (defer_transport) {
+    if (mode != BenchmarkInstall::Synchronous) {
         const auto& masks = remote.token_masks;
         if (std::find(masks.begin(), masks.end(), uint8_t{0}) != masks.end())
             throw std::runtime_error("router x4 contains an invalid GPU mask");
@@ -704,7 +717,7 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
     // From this point a partial install may already have retained source pointers.
     // Shutdown retires these as well if the installation fails.
     benchmark_expert_lists_borrowed_ = borrow != BenchmarkBorrow::None;
-    install_iteration_routing(iteration, std::move(route), device_indices, defer_transport);
+    install_iteration_routing(iteration, std::move(route), device_indices, mode);
 }
 
 void Proxy::retire_borrowed_benchmark_routing(uint64_t iteration) {
@@ -723,7 +736,7 @@ void Proxy::retire_borrowed_benchmark_routing(uint64_t iteration) {
 
 void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData route,
                                       const RdmaProxyBenchmarkDeviceIndices* device_indices,
-                                      bool defer_transport) {
+                                      BenchmarkInstall mode) {
     // The previous completion barrier retired all data WRs, but the ready
     // thread may still be leaving its last scan. Hold the lock through
     // validation and rollback so readers can only see a committed route.
@@ -737,7 +750,7 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
             auto& remote = route.incoming_nodes.at(peer.peer_rank);
             if (remote.token_indices.size() != remote.token_masks.size())
                 throw std::runtime_error("iteration receive x3/x4 length mismatch");
-            if (defer_transport)
+            if (mode != BenchmarkInstall::Synchronous)
                 pending_benchmark_receive_indices_ = std::move(remote.token_indices);
             else
                 configure_receive_chunks(peer, remote.token_indices);
@@ -746,9 +759,9 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
         iteration_source_ = std::move(route.source);
         if (config_.nvlink_forwarding_enabled) {
             cuda_buffers_.install_iteration_expert_metadata(std::move(route.incoming_experts), iteration, device_indices);
-            if (defer_transport) {
-                // Local early publication consumes the already-staged source.
-                // It only needs this stable allocation and the installed route.
+            if (mode != BenchmarkInstall::Synchronous) {
+                // The allocation is stable during the gather. Publication also
+                // requires this iteration's staging completion.
                 local_router_staging_buffer_ = &cuda_buffers_.nvlink_receive_buffer_for_source(
                     config_.node_rank, config_.local_gpu_index).recv;
             } else {
@@ -756,7 +769,7 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
                 prepare_local_forwarding_routing_table();
             }
         }
-        local_router_input_staged_ = config_.router_local_input_staging_enabled;
+        local_router_input_staged_ = config_.router_local_input_staging_enabled && mode != BenchmarkInstall::BeforeStaging;
         routing_iteration_ = iteration;
     } catch (...) {
         // Some peers may already have published the generation. Retrying a
@@ -854,6 +867,8 @@ bool Proxy::prepare_early_up(uint64_t iteration, uintptr_t stream) {
     if (!has_pending_benchmark_transport(iteration) || config_.expert_gemm_device_capacity != 9 ||
         config_.router_pooled_up_gemm_enabled)
         return false;
+    if (!local_router_input_staged_)
+        throw std::runtime_error("early up requires benchmark staging completion");
     return cuda_buffers_.prepare_early_up(iteration, stream);
 }
 
@@ -899,7 +914,7 @@ void Proxy::bind_native_local_publication(uintptr_t stream, const RdmaProxyCpuSc
         next.scatter.output_bases = nullptr;
     }
     local_publication_binding_ = std::move(next);
-    if (routing_iteration_ && has_pending_benchmark_transport(*routing_iteration_))
+    if (local_router_input_staged_ && routing_iteration_ && has_pending_benchmark_transport(*routing_iteration_))
         try_native_local_publication(*routing_iteration_);
 }
 
@@ -932,6 +947,8 @@ void Proxy::try_native_local_publication(uint64_t iteration) {
 }
 
 void Proxy::prepare_gather_inputs(uint64_t iteration, bool require_early_up) {
+    if (has_pending_benchmark_transport(iteration) && !local_router_input_staged_)
+        throw std::runtime_error("gather preparation requires benchmark staging completion");
     if (config_.router_local_input_early_ready_enabled) {
         const auto requested = local_router_input_early_ready_requested_.load(std::memory_order_acquire);
         if (requested) wait_for_local_router_input_ready(requested - 1);

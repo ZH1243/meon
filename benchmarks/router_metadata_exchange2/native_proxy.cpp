@@ -97,6 +97,7 @@ struct Rme2Proxy {
     int32_t* mapped_pinned = nullptr;
     rme2::receiver::SourceSnapshot source_host{}, source_mapped{};
     const int32_t* source_r = nullptr;
+    uint64_t metadata_ready_epoch = 0;
     uint64_t source_waited_epoch = 0;
     rme2::receiver::Result* receiver_results = nullptr;
     rme2::receiver::Result* mapped_receiver_results = nullptr;
@@ -451,7 +452,7 @@ struct Rme2Proxy {
         }
         // Each host record's write-with-immediate follows its GPU payload on
         // the same ordered RC QP. All receives completed above. Establish GPU
-        // owner visibility before wait() releases the views to CUDA consumers.
+        // owner visibility before either wait releases the views to CUDA consumers.
         if (flush_device_indices)
             require(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER) == CUDA_SUCCESS,
@@ -640,6 +641,15 @@ struct Rme2Proxy {
                 }
                 if (metadata_graph) launch_metadata();
                 process();
+                // process_two has installed all CPU views and fenced incoming device
+                // indices. The remaining staging graph only reads the source route.
+                if (source_r && staging_graph) {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        metadata_ready_epoch = sequence;
+                    }
+                    changed.notify_all();
+                }
                 // Drain any remaining gather tail. In serialized mode readback
                 // already observed this event; publication never waits on it.
                 if (staging_graph) {
@@ -671,10 +681,16 @@ struct Rme2Proxy {
             changed.notify_all();
         }
     }
-    ~Rme2Proxy() {
-        stopping.store(true);
+    void stop_worker() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping.store(true);
+        }
         changed.notify_all();
         if (worker.joinable()) worker.join();
+    }
+    ~Rme2Proxy() {
+        stop_worker();
         cudaSetDevice(device);
         // Caller must collectively finish before destroying IPC allocations.
         if (capturing) {
@@ -963,9 +979,7 @@ extern "C" int rme2_abort(Rme2Proxy* p) {
     return api([&] {
         require(p, "null metadata proxy");
         if (p->shared) release(&p->shared->aborted.complete, 1);
-        p->stopping.store(true);
-        p->changed.notify_all();
-        if (p->worker.joinable()) p->worker.join();
+        p->stop_worker();
         if (p->owner && shm_unlink(p->name.c_str()) == 0) p->owner = false;
         // Capture is submitted and aborted by the same embedding thread. End
         // a partial capture without releasing any still-exported allocations.
@@ -991,8 +1005,7 @@ extern "C" int rme2_disconnect(Rme2Proxy* p) {
             std::lock_guard<std::mutex> lock(p->mutex);
             require(!p->pending && !p->done, "disconnect requires completed wait");
         }
-        p->stopping.store(true); p->changed.notify_all();
-        if (p->worker.joinable()) p->worker.join();
+        p->stop_worker();
         check(cudaSetDevice(p->device), "select disconnect GPU");
         for (int peer = 0; peer < 8; ++peer) {
             if (p->opened[peer]) {
@@ -1072,6 +1085,20 @@ extern "C" int rme2_submit(Rme2Proxy* p, uint64_t iteration, const int32_t* offs
         if (!p->metadata_graph) p->submit_exchange(s);
         p->pending = true;
         p->changed.notify_all();
+    });
+}
+extern "C" int rme2_wait_metadata(Rme2Proxy* p, uint64_t iteration) {
+    return api([&] {
+        require(p && iteration, "invalid metadata wait");
+        std::unique_lock<std::mutex> lock(p->mutex);
+        require(p->source_r && p->staging_graph && p->sequence == iteration && (p->pending || p->done),
+                "metadata wait requires a submitted staging and source snapshot generation");
+        p->changed.wait(lock, [&] {
+            return p->metadata_ready_epoch == iteration || p->done || p->stopping.load();
+        });
+        require(p->failure.empty(), p->failure.c_str());
+        require(!p->stopping.load() && p->metadata_ready_epoch == iteration, "metadata wait cancelled");
+        p->source_waited_epoch = iteration;
     });
 }
 extern "C" int rme2_wait(Rme2Proxy* p, Rme2Stats* stats) {

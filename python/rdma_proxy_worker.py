@@ -2112,6 +2112,8 @@ def print_benchmark_routing(node, gpu, iteration, elapsed_ns, stats, up_submitte
           flush=True)
     submit = (f" r_ready_to_up_submit_us={(up_submitted_ns - stats['r_ready_ns']) / 1000:.3f}"
               if up_submitted_ns is not None else "")
+    metadata_wait = (f" exchange_metadata_us={stats['exchange_metadata_elapsed_ns'] / 1000:.3f}"
+                     if stats.get("metadata_before_staging") else "")
     print(f"  benchmark_metadata node={node} gpu={gpu} iteration={iteration} "
           f"phase={'first' if iteration == 0 else 'steady'} "
           f"generation_us={stats['generation_elapsed_ns'] / 1000:.3f} "
@@ -2126,6 +2128,7 @@ def print_benchmark_routing(node, gpu, iteration, elapsed_ns, stats, up_submitte
           f"concurrent_local_publication={int(stats.get('concurrent_local_publication', False))} "
           f"native_local_publication={int(stats.get('native_local_publication', False))} "
           f"native_local_publication_growth={int(stats.get('native_local_publication_growth', False))} "
+          f"metadata_before_staging={int(stats.get('metadata_before_staging', False))}{metadata_wait} "
           f"view_collection_us={stats['view_collection_elapsed_ns'] / 1000:.3f} "
           f"route_view_mode={stats['route_view_mode']}",
           flush=True)
@@ -2243,6 +2246,7 @@ def run_proxy_with_concurrent_kernel(
     return_maps = None
     early_up_iteration = None
     coordinator_start = None
+    bind_request = binding_job = None
     start_barrier = None
     try:
         device_buffers = install_python_device_buffers(
@@ -2438,6 +2442,7 @@ def run_proxy_with_concurrent_kernel(
             use_native_publication = publication_state(0) == LOCAL_UNBOUND
             if use_native_publication:
                 bind_publication_storage()
+        early_metadata = use_native_publication and getattr(benchmark_metadata, "supports_metadata_before_staging", False)
 
         def cancel_polling_up(iteration):
             require_proxy_success(library, cancel_early(handle, iteration), "draining early up GEMM")
@@ -2544,11 +2549,19 @@ def run_proxy_with_concurrent_kernel(
                             prepared.set_exception(error)
                 raise
 
+        def bind_on_coordinator(request):
+            # Enter the compute stream during exchange. Output growth must allocate
+            # on the same device and stream as a binding on the submission thread.
+            with torch.cuda.device(cuda_device_id), torch.cuda.stream(kernel_stream):
+                bind_routing(*request.result())
+
         def queue_coordinator_setup():
-            nonlocal coordinator_start, prepared, publication_marks, payload
+            nonlocal coordinator_start, prepared, publication_marks, payload, binding_job
             # The queued callable owns this generation's runner and futures.
             if use_native_publication:
                 coordinator_start = Future()
+            if bind_request is not None:
+                binding_job = coordinator.submit(bind_on_coordinator, bind_request)
             prepared = Future()
             publication_marks = {}
             prepare = partial(prepare_on_coordinator, iteration, down, publication_marks, use_native_publication)
@@ -2586,13 +2599,18 @@ def run_proxy_with_concurrent_kernel(
             prepared = None
             publication_marks = None
             coordinator_start = None
+            bind_request = binding_job = None
             start_barrier = None
             native_requested = grew_slab = False
             if dynamic and iteration:
                 # All GPU and peer readers of the previous generation have retired.
                 # Finish Python's optional checks before the native thread reuses A_idx.
                 torch.cuda.synchronize(cuda_device_id)
-                if use_native_publication:
+                if early_metadata:
+                    bind_request = Future()
+                    extents, elapsed = prepare_epoch(iteration, on_exchange_submitted=queue_coordinator_setup,
+                                                     on_metadata_installed=bind_request.set_result)
+                elif use_native_publication:
                     extents, elapsed = prepare_epoch(iteration, on_exchange_submitted=queue_coordinator_setup)
                 else:
                     extents, elapsed = prepare_epoch(iteration)
@@ -2613,7 +2631,10 @@ def run_proxy_with_concurrent_kernel(
                         # Keep the old runner's allocations through the setup-stream join.
                         previous = down
                         with torch.cuda.stream(kernel_stream):
-                            bind_routing(*extents)
+                            if binding_job is None:
+                                bind_routing(*extents)
+                            else:
+                                binding_job.result()
                             if use_native_publication:
                                 if grew_slab:
                                     # Growth must finish before any kernel polls this generation.
@@ -2649,8 +2670,10 @@ def run_proxy_with_concurrent_kernel(
                     prepared = None
                     publication_marks = None
                 if prepared is None:
+                    if binding_job is not None:
+                        binding_job.result()
                     down, wave_views, reference_setup_ns = refresh_runner(
-                        iteration, down, bind_extents=extents if early_up_iteration is None else None)
+                        iteration, down, bind_extents=extents if early_up_iteration is None and binding_job is None else None)
                 if early_up_iteration is None:
                     torch.cuda.synchronize(cuda_device_id)
 
@@ -2879,8 +2902,14 @@ def run_proxy_with_concurrent_kernel(
         success = True
         return 0
     finally:
+        if bind_request is not None:
+            bind_request.cancel()
         if coordinator_start is not None:
             coordinator_start.cancel()
+        if binding_job is not None:
+            # A failed staging wait may race output allocation on the compute stream.
+            # Join before stream cleanup without replacing the original exception.
+            binding_job.exception()
         if not success and start_barrier is not None:
             start_barrier.abort()
         if early_up_iteration is not None:

@@ -301,10 +301,11 @@ Look for `a_idx_storage=exchange_device` on the per-rank timing line to confirm 
 
 | Per-rank field | Host wall interval |
 | --- | --- |
-| `routing … elapsed_us` | Entry to benchmark preparation through completion of local route installation, including generation, retirement, alignment and exchange. |
-| `exchange_staging_us` | Aligned submission through benchmark wait completion, including the seven kernels, GPU exchange, RDMA and local gather. With `source_route=receiver`, this includes writing the outgoing snapshot. With direct GPU indices, it also includes the remote index mirrors and their GPU visibility. Pass `--device-indices` to the standalone two-node benchmark to include those writes there. |
-| `install_us` | Benchmark wait return through completion of route installation on the calling thread. On the native publication path this includes the prefix reset, scatter registration and local-ready request when the slab fits. Peer transport preparation runs later on the coordinator. |
-| `view_collection_us` | Portion of `install_us` from the Python exchange-and-staging wait return until the descriptors are ready to pass to the payload installer. `route_view_mode=batched` uses one exchange call for all views. `per_source` uses the individual getters. With `--trace-up-launch`, the host NVTX range is `meon/metadata/collect_route_views`. |
+| `routing … elapsed_us` | Entry to benchmark preparation through local installation, or through the staging release call when `metadata_before_staging=1`. Includes generation, retirement, alignment and exchange. |
+| `exchange_staging_us` | Aligned submission through return from the full wait, including the seven kernels, GPU exchange, RDMA and local gather. With a split wait, this can also include intervening host installation. With direct GPU indices, the exchange includes the remote index mirrors and their GPU visibility. Pass `--device-indices` to the standalone two-node benchmark to include those writes there. |
+| `exchange_metadata_us` | Aligned submission through return from the metadata wait. Present on iterations using the split wait. |
+| `install_us` | Return from the metadata or full wait through completion of route installation. On the split path the prefix reset, scatter registration and local-ready request follow the full staging wait. Older native publication paths perform them inside the installer when the slab fits. Peer transport preparation runs later on the coordinator. |
+| `view_collection_us` | Portion of `install_us` until the descriptors are ready to pass to the payload installer. `route_view_mode=batched` uses one exchange call for all views. `per_source` uses the individual getters. With `--trace-up-launch`, the host NVTX range is `meon/metadata/collect_route_views`. |
 | `retire_us` | Local time to release the previous iteration's borrowed route data before entering the reuse barrier. Zero for the first iteration and for snapshot installs. |
 | `r_ready_to_up_submit_us` | Fresh R completed through host return from up-GEMM submission, including rank alignment before exchange, installation and compute setup. Available for compute iterations that submit work. Use a GPU trace to measure the actual kernel start. |
 | `generation_us`, `reuse_barrier_us` | Route generation and the Gloo barrier before exchange submission, respectively. |
@@ -688,7 +689,7 @@ bash scripts/run_node1_torchrun.sh "${args[@]}" --no-prepared-up-gemm --trace-up
 | Host field | Interval |
 | --- | --- |
 | `bind_routing_us` | Binding this iteration's live tensor views. Present when rebinding ran inside the loop. |
-| `bind_to_up_call_us` | Return from binding the live views through entry to the up launch call on the same host thread. Reported on nonempty iterations that rebind. |
+| `bind_to_up_call_us` | Wall time from return of the live-view binding to entry to the up launch call. On the split metadata/staging path these run on the coordinator and submission threads, respectively. Reported on nonempty iterations that rebind. |
 | `coordinator_submit_us` | Entry to return of the main thread's executor submission. The existing `local_publication_timing` line measures work on the coordinator thread. |
 | `up_call_us` | Entry to return of the up runner's launch call on the compute stream. |
 | `pre_key_us`, `plan_lookup_us` | Up call entry to the start of key construction, then key construction through the actual host plan-cache lookup. |
@@ -766,6 +767,36 @@ cmake --build build/mock -j4
 ctest --test-dir build/mock -R '^test_(benchmark_routing|dynamic_gather|c_api|gemm_geometry)$' --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B results/prepared-up-bind-host/replay.py results/h800-report-35/rank-timings.csv
+```
+
+#### Overlapping route installation with local staging after H800 report 36
+
+Update meon and rebuild both shared libraries on both nodes. The Hopper build of `rdma_cpu_proxy_shared` also builds `router_metadata_exchange2`. Use the same QuACK checkout and the same 20,480-token arguments as report 36. Set `launcher` for each node and run the corresponding commands together. [Hopper workload arguments](#profiling-up-gemm-submission-after-h800-report-29)
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+bash "$launcher" "${args[@]}" --prepared-up-gemm --num_tokens=1024 --num_iterations=3 \
+    --check-projections --check-return-token-results --check-intra-node-combine \
+    --check-rdma-return-token-results --check-inter-node-combine --benchmark-metadata-validation
+bash "$launcher" "${args[@]}" --prepared-up-gemm --trace-up-launch --log_level=warn
+bash "$launcher" "${args[@]}" --prepared-up-gemm --num_iterations=220 --log_level=warn
+```
+
+Use the same Nsight capture settings as report 36 for the five-iteration command. Each eligible rank reports `metadata_before_staging=1` from iteration 1. This field identifies use of the split wait. The GPU timeline shows how much work actually overlapped. `exchange_metadata_us` ends when the submitting thread observes metadata readiness. `exchange_staging_us` ends when it returns from the full wait and includes any intervening host installation. The actual gather end is the end of the staging kernel on that GPU.
+
+Match `meon/metadata/collect_route_views` and `meon/metadata/install_before_staging` on the submitting thread with `meon/up/bind_routing` on the coordinator. After `meon/metadata/wait_staging`, `meon/metadata/release_staged_input` requests local publication. Check that the first positive local prefix and the first staged peer copy follow the staging gather. Pair by GPU and iteration, using node 0's eight GPUs and iterations 1–4. Report 36 measured median gaps of 397.4 µs from staging end to up-kernel start, 162.5 µs from local-ready publication to up-kernel start, 275.5 µs from staging end to the first outbound staged NVLink copy, and 1.214 ms from staging end to the first usable peer prefix. Compare the median and p95 slowest-rank iteration times in the 220-iteration untraced run against meon `93f43da`.
+
+Host verification used an Apple M1 Max running macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The Debug suite passed 47 native tests and skipped six CUDA tests. All ten metadata-exchange host tests passed. Python ran 140 tests with eight skips. The eight-rank mock holds back staging on one receiver while the other seven progress and checks publication and forwarding order. It passed five repeated runs and a ThreadSanitizer run. The worker regression holds the bind open while the submitting thread releases staging, and injects failures at both handoffs. Both node launchers accepted all three commands in worker dry runs. Two-node numerical results and latency measurements require Hopper.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/mock -R '^test_benchmark_routing$' --repeat until-fail:5 --output-on-failure
+cmake --build build/return-maps-tsan --target test_benchmark_routing -j4
+ctest --test-dir build/return-maps-tsan -R '^test_benchmark_routing$' --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
 #### Up-GEMM gather table reuse

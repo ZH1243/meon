@@ -13,7 +13,7 @@ class UpLaunchTiming:
         self.marks[name] = perf_counter_ns()
 
     def timed(self, name, call):
-        """Wrap a submission-thread call. The CUDA stream remains asynchronous."""
+        """Time the host call on its invoking thread with an NVTX range."""
         label = f"meon/up/{name}"
         start, end = f"{name}_start", f"{name}_end"
 

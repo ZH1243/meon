@@ -542,7 +542,8 @@ Each value is host wall time in microseconds from the same rank's monotonic cloc
 | Field | Interval |
 | --- | --- |
 | `r_ready_to_submit_us` | Benchmark R readiness through main-thread submission of the coordinator task. Shares the origin of `r_ready_to_up_submit_us`. |
-| `handoff_us` | Immediately before executor submission through entry into the preparation callable on the coordinator. Includes executor dispatch and time until Python can run there. |
+| `handoff_us` | Executor submission through entry into coordinator preparation. On the native path this includes time the task spends waiting for the exchange and for Python to bind the route. |
+| `bound_to_handoff_us` | Release of the coordinator after binding the current route through entry into its preparation callable. Reported for nonempty steady routes using native local publication. |
 | `setup_context_us` | Coordinator entry through selection of its CUDA device and setup stream. |
 | `expert_counts_us` | Reading current expert counts and computing the routed token total. |
 | `scatter_register_us` | Configuring the current scatter destinations and starting native lookup. |
@@ -581,7 +582,7 @@ OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discove
 
 Rebuild `rdma_cpu_proxy_shared` and update the Python worker on both nodes. The report 24 launch arguments select the new path. First run the small two-node numerical check above with projection and return/combine checks enabled. Then capture the 20,480-token workload.
 
-- Look for `native_local_publication=1` on each nonempty steady iteration. C++ has posted the local-ready request by the time Python submits the coordinator task. Its `handoff_us` now measures dispatch for down and transport setup. `scatter_views_us` measures the coordinator binding the already registered scatter views. The two Python request timing fields apply only to the older coordinator path.
+- Look for `native_local_publication=1` on each nonempty steady iteration. C++ has posted the local-ready request by the time the coordinator starts down and transport preparation. `scatter_views_us` measures the coordinator binding the already registered scatter views. The two Python request timing fields apply only to the older coordinator path.
 - `native_local_publication_growth=1` identifies an iteration in which the live scatter rows exceeded the reserved device slab. Native installation deferred the request until the main thread grew and rebound that storage.
 - Across node 0’s eight GPUs for iterations 1–4, compare staging-gather end to the first **positive** ready-prefix update, staging-gather end to up-GEMM kernel start, and full worker iteration time. Report 24 medians were 1.047 ms, 0.732 ms and 56.82 ms respectively. The first interval measures when the kernel can consume its first descriptors. A kernel can already be resident while it waits for those descriptors.
 
@@ -687,6 +688,7 @@ bash scripts/run_node1_torchrun.sh "${args[@]}" --no-prepared-up-gemm --trace-up
 | Host field | Interval |
 | --- | --- |
 | `bind_routing_us` | Binding this iteration's live tensor views. Present when rebinding ran inside the loop. |
+| `bind_to_up_call_us` | Return from binding the live views through entry to the up launch call on the same host thread. Reported on nonempty iterations that rebind. |
 | `coordinator_submit_us` | Entry to return of the main thread's executor submission. The existing `local_publication_timing` line measures work on the coordinator thread. |
 | `up_call_us` | Entry to return of the up runner's launch call on the compute stream. |
 | `pre_key_us`, `plan_lookup_us` | Up call entry to the start of key construction, then key construction through the actual host plan-cache lookup. |
@@ -787,6 +789,32 @@ cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -m unittest discover -s tests/python -q
+```
+
+#### Earlier up-GEMM submission after H800 report 33
+
+Update `python/benchmark_metadata_backend.py`, `python/rdma_proxy_worker.py` and `python/up_launch_timing.py` together on both nodes. Use the same QuACK checkout, native libraries, routing seed, workload array and node-specific launcher for both builds. The baseline worker is meon `471bd35`. [Workload and launcher setup](#prepared-hopper-swiglu-up-gemm)
+
+```bash
+bash "$launcher" "${args[@]}" --num_tokens=1024 --num_iterations=3 --prepared-up-gemm \
+    --check-projections --check-return-token-results --check-intra-node-combine \
+    --check-rdma-return-token-results --check-inter-node-combine --benchmark-metadata-validation
+bash "$launcher" "${args[@]}" --prepared-up-gemm --trace-up-launch
+bash "$launcher" "${args[@]}" --prepared-up-gemm --num_iterations=220
+```
+
+Capture the five-iteration command with the same Nsight settings as report 33. On node 0, across eight GPUs and iterations 1–4, the baseline median from the end of `meon/up/bind_routing` to the start of `meon/up/up_call` was 58.7 µs. The first positive local ready prefix was already visible before binding began in 26 of the 32 samples. The median from that prefix to the up kernel starting was 235.2 µs.
+
+For the updated worker, check that `meon/up/coordinator_submit` occurs during the exchange, before `meon/metadata/collect_route_views`. Read `bind_to_up_call_us` in the worker log and compare the same NVTX boundaries across both captures. Measure the GPU interval from first positive local prefix to up kernel start and inspect Tensor Active from kernel start through the first peer prefix. Also compare local staging-gather completion to the first local descriptor upload, the first outgoing NVLink copy and the first usable peer prefix. Report 33 measured a median 1.284 ms to that peer prefix. For the untraced run, take the slowest rank's pipeline time per steady iteration and compare the median and p95 between builds.
+
+Local verification used an Apple M1 Max, macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The Python suite ran 136 tests with eight skips. The Debug native suite passed 47 tests and skipped six CUDA tests. All ten exchange host tests passed. Both launchers' worker arguments passed `--dry-run` for the three commands above. The two-node numerical, GPU timing and throughput checks require Hopper.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
 ### Two-node test on Hopper

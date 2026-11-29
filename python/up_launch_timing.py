@@ -38,6 +38,9 @@ class UpLaunchTiming:
                 if f"{name}_start" in marks:
                     elapsed = marks[f"{name}_end"] - marks[f"{name}_start"]
                     fields.append(f"{name}_us={elapsed / 1000:.3f}")
+            if table_rows and "bind_routing_end" in marks and "up_call_start" in marks:
+                gap = marks["up_call_start"] - marks["bind_routing_end"]
+                fields.append(f"bind_to_up_call_us={gap / 1000:.3f}")
             cache = "no_lookup" if table_rows else "empty"
             if "plan_reused" in marks:
                 cache = "prepared"

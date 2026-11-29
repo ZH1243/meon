@@ -100,8 +100,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
     def run_worker(self, *, compute=False, fail_epoch=None, scatter_publication=None,
                    tile_major=True, has_reservation_api=True, rows_per_epoch=(1, 0), down_factory=None,
                    native_returns=False, early=False, concurrent_publication=False, native_publication=False,
-                   fail_prepare=False, fail_up=False, fail_local=False, inter_combine=False, need_counts=False,
-                   fail_inter_epoch=None, split_api=True, trace_up_launch=False):
+                   fail_prepare=False, fail_up=False, fail_local=False, fail_bind=False, inactive_epoch=None,
+                   inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -181,11 +181,20 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             library.rdma_proxy_bind_native_local_publication = bind
             library.rdma_proxy_get_native_local_publication = query
             library.rdma_proxy_prepare_local_publication = unexpected_request
-        if fail_prepare:
+        if fail_prepare or (native_publication and concurrent_publication):
             def prepare(handle, epoch):
                 events.append(("prepare", epoch))
-                if epoch:
+                overlap = epoch and rows_per_epoch[epoch] and native_publication and concurrent_publication
+                if overlap:
+                    test.assertTrue(submitted.wait(3), "coordinator and native up launch did not overlap")
+                    if fail_up:
+                        test.assertTrue(launch_released.wait(3), "setup waited for launch cancellation")
+                        events.append(("setup-cancelled", epoch))
+                        raise RuntimeError("setup observed a cancelled up launch")
+                if epoch and fail_prepare:
                     raise RuntimeError("injected preparation failure")
+                if overlap:
+                    launch_released.set()
                 return 0
             library.rdma_proxy_prepare_iteration = prepare
         if has_reservation_api:
@@ -201,20 +210,26 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 test.assertEqual(concurrent_compute, compute)
                 events.append(("provider",))
 
-            def prepare(self, epoch, *, compute_extents=True, trace_route_views=False):
+            def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None):
                 nonlocal epoch_installed, native_state
                 epoch_installed = epoch
                 test.assertEqual(compute_extents, compute)
                 test.assertEqual(trace_route_views, trace_up_launch)
+                if on_exchange_submitted is not None:
+                    events.append(("exchange-submitted", epoch))
+                    on_exchange_submitted()
+                    events.append(("exchange-wait", epoch))
                 events.append(("install", epoch))
-                if native_publication and epoch and rows_per_epoch[epoch]:
-                    if native_returns and bound_bytes < rows_per_epoch[epoch] * 16:
+                if epoch == fail_epoch:
+                    raise RuntimeError("injected exchange failure")
+                if native_publication and epoch:
+                    if not rows_per_epoch[epoch] or epoch == inactive_epoch:
+                        native_state = 0  # RDMA_PROXY_LOCAL_INACTIVE
+                    elif native_returns and bound_bytes < rows_per_epoch[epoch] * 16:
                         native_state = worker.LOCAL_NEEDS_STORAGE
                     else:
                         native_state = worker.LOCAL_REQUESTED
                         events.append(("native-request", epoch))
-                if epoch == fail_epoch:
-                    raise RuntimeError("injected exchange failure")
                 self.last_stats = dict(r_ready_ns=time.perf_counter_ns(), generation_elapsed_ns=1000,
                                        exchange_staging_elapsed_ns=2000, install_elapsed_ns=3000,
                                        view_collection_elapsed_ns=375, route_view_mode="batched",
@@ -239,6 +254,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.empty_epoch = not rows
                 self.extents = (source_rows, rows)
                 events.append(("bind", rows))
+                if self.epoch and fail_bind:
+                    raise RuntimeError("injected routing bind failure")
 
             def quack_gemm(self, *, plan_observer=None):
                 if plan_observer is not None:
@@ -254,11 +271,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 if not self.empty_epoch:
                     self.quack_gemm(plan_observer=plan_observer)
                     events.append(("up",))
-                    if native_publication and self.epoch and fail_up:
-                        raise RuntimeError("injected up launch failure")
                     if concurrent_publication and self.epoch:
                         test.assertIs(threading.current_thread(), main_thread)
                         submitted.set()
+                    if native_publication and self.epoch and fail_up:
+                        raise RuntimeError("injected up launch failure")
+                    if concurrent_publication and self.epoch:
                         test.assertTrue(launch_released.wait(3), "local publication waited for QuACK to return")
                         events.append(("submit-released", self.epoch))
                         launch_released.clear()
@@ -275,12 +293,32 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             finally:
                 events.append(("range-end", name))
 
+        setup_stream = SimpleNamespace(cuda_stream=17)
         stream = SimpleNamespace(cuda_stream=42, synchronize=lambda: events.append(("join-stream",)),
                                  wait_stream=lambda other: events.append(("wait-setup",)))
+        local = threading.local()
+
+        def current_stream(_):
+            return getattr(local, "stream", setup_stream)
+
+        @contextlib.contextmanager
+        def use_stream(selected):
+            previous = current_stream(0)
+            local.stream = selected
+            main = threading.current_thread() is main_thread
+            if native_publication:
+                events.append(("enter-stream", main, selected.cuda_stream))
+            try:
+                yield
+            finally:
+                local.stream = previous
+                if native_publication:
+                    events.append(("exit-stream", main, selected.cuda_stream))
+
         torch = SimpleNamespace(cuda=SimpleNamespace(
             get_device_capability=lambda _: (9, 0), Stream=lambda **_: stream,
             Event=lambda **_: SimpleNamespace(record=lambda _: None, synchronize=lambda: None),
-            device=lambda _: contextlib.nullcontext(), stream=lambda _: contextlib.nullcontext(), current_stream=lambda _: stream,
+            device=lambda _: contextlib.nullcontext(), stream=use_stream, current_stream=current_stream,
             synchronize=lambda _: events.append(("device-sync",)), nvtx=SimpleNamespace(range=nvtx_range)))
         options = SimpleNamespace(pooled_up_gemm=False, down_projection2=scatter_publication is not None,
                                   cpu_scatter_preparation=scatter_publication is not None,
@@ -339,6 +377,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     lookup.reserve_addresses.side_effect = reserve
 
                     def views(up, rows):
+                        test.assertEqual(up.epoch, epoch_installed)
+                        test.assertIs(current_stream(0), setup_stream)
+                        test.assertIsNot(threading.current_thread(), main_thread)
                         events.append(("views", rows))
                         return ("registered", rows)
                     lookup.reserved_views.side_effect = views
@@ -357,6 +398,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected local publication failure"))
             if fail_up:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected up launch failure"))
+            if fail_bind:
+                stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected routing bind failure"))
             if fail_epoch is not None:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected exchange failure"))
             if fail_inter_epoch is not None:
@@ -421,6 +464,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                               record["source_index_rows"], record["table_rows"]),
                              ("0", "0", str(epoch), "1", str(rows[epoch])))
             self.assertEqual("bind_routing_us" in record, epoch != 0)
+            self.assertEqual("bind_to_up_call_us" in record, bool(epoch and rows[epoch]))
+            if "bind_to_up_call_us" in record:
+                self.assertGreaterEqual(float(record["bind_to_up_call_us"]), 0)
             self.assertGreaterEqual(float(record["coordinator_submit_us"]), 0)
             if not rows[epoch]:
                 self.assertNotIn("plan_build_us", record)
@@ -432,9 +478,20 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         for name, count in (("bind_routing", 3), ("coordinator_submit", 4), ("up_call", 4)):
             self.assertEqual(events.count(("range-start", f"meon/up/{name}")), count)
             self.assertEqual(events.count(("range-end", f"meon/up/{name}")), count)
-        begin = events.index(("native-request", 1))
-        self.assertLess(events.index(("range-end", "meon/up/coordinator_submit"), begin),
-                        events.index(("up",), begin))
+        for epoch in (1, 2, 3):
+            start = events.index(("exchange-submitted", epoch))
+            queued = events.index(("range-end", "meon/up/coordinator_submit"), start)
+            self.assertLess(queued, events.index(("exchange-wait", epoch)))
+            installed = events.index(("install", epoch))
+            self.assertLess(queued, installed)
+            bound = events.index(("bind", rows[epoch]), installed)
+            if rows[epoch]:
+                launch = events.index(("up",), bound)
+                self.assertNotIn(("exit-stream", True, 42), events[bound:launch])
+                self.assertLess(bound, events.index(("enter-stream", False, 17), installed))
+            self.assertEqual(events.count(("prepare", epoch)), 1)
+            self.assertEqual(events.count(("payload", epoch)), 1)
+        self.assertEqual(output.count("bound_to_handoff_us="), 2)
 
     def down_factory(self, events):
         prepared_options = SimpleNamespace(external_scatter_addresses=True)
@@ -646,6 +703,54 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             self.assertLess(request, events.index(("views", rows)))
             self.assertLess(request, events.index(("start-maps", epoch)))
             self.assertLess(events.index(("wait-scatter", epoch)), events.index(("down", rows)))
+
+    def test_prequeued_inactive_route_uses_ordinary_preparation_once(self):
+        events, output = self.run_worker(compute=True, early=True, native_publication=True,
+                                         rows_per_epoch=(1, 2, 3), inactive_epoch=1)
+        bound = events.index(("bind", 2))
+        self.assertLess(bound, events.index(("prepare", 1)))
+        self.assertLess(events.index(("prepare", 1)), events.index(("up",), bound))
+        self.assertEqual(events.count(("prepare", 1)), 1)
+        self.assertEqual(events.count(("payload", 1)), 1)
+        self.assertNotIn(("native-request", 1), events)
+        self.assertIn(("native-request", 2), events)
+        self.assertEqual(output.count("bound_to_handoff_us="), 1)
+
+    def test_exchange_and_bind_failures_abandon_the_queued_job(self):
+        for failure in (dict(fail_epoch=1), dict(fail_bind=True)):
+            with self.subTest(failure=failure):
+                start, prepared = worker.Future(), worker.Future()
+                wait = start.result
+                with patch.object(worker, "Future", side_effect=(start, prepared)), \
+                        patch.object(start, "result", side_effect=lambda: wait(timeout=3)):
+                    events, _ = self.run_worker(compute=True, early=True, native_publication=True,
+                                                rows_per_epoch=(1, 2), **failure)
+                self.assertTrue(start.cancelled())
+                self.assertIn(("exchange-wait", 1), events)
+                self.assertNotIn(("enter-stream", False, 17), events)
+                self.assertNotIn(("prepare", 1), events)
+                self.assertNotIn(("payload", 1), events)
+                if "fail_bind" in failure:
+                    self.assertLess(events.index(("native-request", 1)), events.index(("cancel", 1)))
+                    self.assertLess(events.index(("cancel", 1)), events.index(("join-stream",)))
+                else:
+                    self.assertNotIn(("cancel", 1), events)
+                self.assertIn(("close", False), events)
+
+    def test_prequeued_setup_overlaps_submission_and_releases_a_failed_launch(self):
+        for failure in ({}, dict(fail_prepare=True), dict(fail_up=True)):
+            with self.subTest(failure=failure):
+                events, _ = self.run_worker(compute=True, early=True, native_publication=True,
+                                            concurrent_publication=True, rows_per_epoch=(1, 2), **failure)
+                self.assertEqual(events.count(("prepare", 1)), 1)
+                if not failure:
+                    self.assertLess(events.index(("prepare", 1)), events.index(("submit-released", 1)))
+                    self.assertEqual(events.count(("payload", 1)), 1)
+                else:
+                    released = "setup-cancelled" if "fail_up" in failure else "submit-released"
+                    self.assertLess(events.index(("cancel", 1)), events.index((released, 1)))
+                    self.assertLess(events.index((released, 1)), events.index(("join-stream",)))
+                    self.assertNotIn(("payload", 1), events)
 
     def test_native_up_only_failure_cancels_before_join(self):
         for tracing in (False, True):

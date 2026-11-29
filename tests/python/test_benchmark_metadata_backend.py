@@ -351,9 +351,10 @@ class ProviderTests(unittest.TestCase):
         scope.__enter__.side_effect = lambda: events.append("range begin")
         scope.__exit__.side_effect = lambda *args: events.append("range end")
         with patch.object(backend.time, "perf_counter_ns", side_effect=[220, 235, 240, 250, 272, 275, 292]):
-            self.assertEqual(p.prepare(1, trace_route_views=True), ((18, 4), 72))
+            self.assertEqual(p.prepare(1, trace_route_views=True, on_exchange_submitted=lambda: events.append("queue")),
+                             ((18, 4), 72))
         self.assertEqual(events, [("R", 1), "R complete", ("retire", 3, 0), "world", ("rme2", 2),
-                                  "rme2 complete", "range begin", ("views", 1), "range end",
+                                  "queue", "rme2 complete", "range begin", ("views", 1), "range end",
                                   ("install", 1, "routing", "host"), "query extents"])
         p.torch.cuda.nvtx.range.assert_called_once_with("meon/metadata/collect_route_views")
         self.assertEqual(p.last_stats["view_collection_elapsed_ns"], 3)

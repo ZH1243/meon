@@ -2128,6 +2128,8 @@ def print_benchmark_routing(node, gpu, iteration, elapsed_ns, stats, up_submitte
             if phase in marks:
                 fields.append(f"{phase}_us={(marks[phase] - previous) / 1000:.3f}")
                 previous = marks[phase]
+        if "bound" in marks:
+            fields.append(f"bound_to_handoff_us={(marks['handoff'] - marks['bound']) / 1000:.3f}")
         if "request_end" in marks:
             fields.append(f"submit_to_request_us={(marks['request_begin'] - submitted) / 1000:.3f}")
             fields.append(f"request_call_us={(marks['request_end'] - marks['request_begin']) / 1000:.3f}")
@@ -2225,6 +2227,8 @@ def run_proxy_with_concurrent_kernel(
     async_scatter = None
     return_maps = None
     early_up_iteration = None
+    coordinator_start = None
+    start_barrier = None
     try:
         device_buffers = install_python_device_buffers(
             library,
@@ -2423,14 +2427,13 @@ def run_proxy_with_concurrent_kernel(
         def cancel_polling_up(iteration):
             require_proxy_success(library, cancel_early(handle, iteration), "draining early up GEMM")
 
-        def submit_up():
-            with torch.cuda.stream(kernel_stream):
-                launch_up()
-                if benchmark_metadata is not None and not grouped_gemm.empty_epoch:
-                    return time.perf_counter_ns()
+        def submit_up_on_current_stream():
+            launch_up()
+            if benchmark_metadata is not None and not grouped_gemm.empty_epoch:
+                return time.perf_counter_ns()
             return None
 
-        def refresh_runner(iteration, extents, previous, *, up_bound, publication_marks=None, native_requested=False):
+        def refresh_runner(iteration, previous, *, bind_extents=None, publication_marks=None, native_requested=False):
             down = previous
             registered_scatter = None
             wave_views = None
@@ -2460,8 +2463,8 @@ def run_proxy_with_concurrent_kernel(
                 wave_views = down_schedule.start(iteration, counts)
                 if publication_marks is not None:
                     publication_marks["down_wave_start"] = time.perf_counter_ns()
-            if not up_bound:
-                bind_routing(*extents)
+            if bind_extents is not None:
+                bind_routing(*bind_extents)
             if down is not None:
                 down = DownProjectionRunner(torch, grouped_gemm, counts, down_options,
                                             trace_configure=trace.configure if trace else None,
@@ -2491,22 +2494,29 @@ def run_proxy_with_concurrent_kernel(
             require_proxy_success(library, library.rdma_proxy_prepare_iteration(handle, iteration),
                                   f"preparing proxy iteration {iteration}")
 
-        def prepare_on_coordinator(iteration, extents, previous, setup_stream, publication_marks, native_requested):
+        setup_stream = torch.cuda.current_stream(cuda_device_id) if can_launch_early else None
+
+        def prepare_on_coordinator(iteration, previous, publication_marks, native_requested):
             publication_marks["handoff"] = time.perf_counter_ns()
             # CUDA device and current stream are host-thread local.
             with torch.cuda.device(cuda_device_id), torch.cuda.stream(setup_stream):
                 publication_marks["setup_context"] = time.perf_counter_ns()
-                refreshed = refresh_runner(iteration, extents, previous, up_bound=True,
+                refreshed = refresh_runner(iteration, previous,
                                            publication_marks=publication_marks, native_requested=native_requested)
                 prepare_proxy(iteration)
                 return refreshed
 
-        def run_on_coordinator(iteration, start_barrier, prepare=None, prepared=None):
+        def run_on_coordinator(iteration, start_barrier=None, *, queued_start=None, prepare=None, prepared=None):
+            if queued_start is not None:
+                # After binding, None releases early setup. An empty or inactive
+                # route supplies the ordinary two-party payload barrier instead.
+                # Cancelling this future abandons the job before it touches the proxy.
+                start_barrier = queued_start.result()
             try:
-                if prepare is not None:
-                    prepared.set_result(prepare())
-                elif start_barrier is not None:
+                if start_barrier is not None:
                     start_barrier.wait()
+                elif prepare is not None:
+                    prepared.set_result(prepare())
                 require_proxy_success(library, run_payload(handle, iteration),
                                       f"proxy iteration {iteration}")
             except BaseException as error:
@@ -2518,6 +2528,18 @@ def run_proxy_with_concurrent_kernel(
                         if prepared is not None and not prepared.done():
                             prepared.set_exception(error)
                 raise
+
+        def queue_coordinator_setup():
+            nonlocal coordinator_start, prepared, publication_marks, payload
+            # The queued callable owns this generation's runner and futures.
+            if use_native_publication:
+                coordinator_start = Future()
+            prepared = Future()
+            publication_marks = {}
+            prepare = partial(prepare_on_coordinator, iteration, down, publication_marks, use_native_publication)
+            publication_marks["submit"] = time.perf_counter_ns()
+            payload = submit_coordinator(run_on_coordinator, iteration, queued_start=coordinator_start,
+                                         prepare=prepare, prepared=prepared)
 
         coordinator = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rdma-proxy-iteration-coordinator")
         bind_routing = grouped_gemm.bind_routing
@@ -2548,59 +2570,72 @@ def run_proxy_with_concurrent_kernel(
             up_submitted_ns = None
             prepared = None
             publication_marks = None
+            coordinator_start = None
+            start_barrier = None
             native_requested = grew_slab = False
             if dynamic and iteration:
                 # All GPU and peer readers of the previous generation have retired.
                 # Finish Python's optional checks before the native thread reuses A_idx.
                 torch.cuda.synchronize(cuda_device_id)
-                extents, elapsed = prepare_epoch(iteration)
+                if use_native_publication:
+                    extents, elapsed = prepare_epoch(iteration, on_exchange_submitted=queue_coordinator_setup)
+                else:
+                    extents, elapsed = prepare_epoch(iteration)
                 routing_times_ns.append(elapsed)
                 if can_launch_early and extents[1]:
                     if use_native_publication:
                         state = publication_state(iteration)
-                        if state == LOCAL_NEEDS_STORAGE:
-                            # No publication or polling kernel can consume the undersized slab.
-                            with torch.cuda.stream(kernel_stream):
-                                bind_routing(*extents)
-                            bind_publication_storage()
-                            state = publication_state(iteration)
-                            if state != LOCAL_REQUESTED:
-                                raise RuntimeError("local publication did not start after scatter slab growth")
-                            grew_slab = True
-                        native_requested = state == LOCAL_REQUESTED
-                        armed = native_requested
+                        armed = state == LOCAL_REQUESTED
+                        grew_slab = state == LOCAL_NEEDS_STORAGE
                     else:
                         armed_result = ctypes.c_int32()
                         require_proxy_success(library, prepare_early(handle, iteration, int(kernel_stream.cuda_stream),
                                                                       ctypes.byref(armed_result)), "ordering early up GEMM")
                         armed = bool(armed_result.value)
-                    if armed:
-                        early_up_iteration = iteration
-                        if not grew_slab:
-                            with torch.cuda.stream(kernel_stream):
-                                bind_routing(*extents)
-                        if down is not None and not native_requested:
-                            columns = 2 if down_options.down_n_tile_major_output else 1
-                            async_scatter.reserve_addresses(grouped_gemm, columns)
-                        if prepare_local is not None:
-                            prepared = Future()
-                            publication_marks = {}
-                            prepare = partial(prepare_on_coordinator, iteration, extents, down,
-                                              torch.cuda.current_stream(cuda_device_id), publication_marks,
-                                              native_requested)
-                            publication_marks["submit"] = time.perf_counter_ns()
-                            payload = submit_coordinator(run_on_coordinator, iteration, None, prepare, prepared)
-                            del prepare  # The queued callable owns a reference to the previous down runner.
+                    if armed or grew_slab:
+                        if armed:
+                            early_up_iteration = iteration
                         # Keep the old runner's allocations through the setup-stream join.
                         previous = down
-                        try:
-                            up_submitted_ns = submit_up()
-                        finally:
-                            if prepared is not None:
-                                down, wave_views, reference_setup_ns = prepared.result()
+                        with torch.cuda.stream(kernel_stream):
+                            bind_routing(*extents)
+                            if use_native_publication:
+                                if grew_slab:
+                                    # Growth must finish before any kernel polls this generation.
+                                    bind_publication_storage()
+                                    if publication_state(iteration) != LOCAL_REQUESTED:
+                                        raise RuntimeError("local publication did not start after scatter slab growth")
+                                    early_up_iteration = iteration
+                                native_requested = True
+                                publication_marks["bound"] = time.perf_counter_ns()
+                                coordinator_start.set_result(None)
+                            else:
+                                # Older libraries start publication on the coordinator.
+                                if down is not None:
+                                    columns = 2 if down_options.down_n_tile_major_output else 1
+                                    with torch.cuda.stream(setup_stream):
+                                        async_scatter.reserve_addresses(grouped_gemm, columns)
+                                if prepare_local is not None:
+                                    queue_coordinator_setup()
+                            try:
+                                up_submitted_ns = submit_up_on_current_stream()
+                            except BaseException:
+                                # Release any polling kernel before joining setup. Setup
+                                # may also report the cancellation, so keep the launch error.
+                                cancel_polling_up(iteration)
+                                early_up_iteration = None
+                                if prepared is not None:
+                                    prepared.exception()
+                                raise
+                        if prepared is not None:
+                            down, wave_views, reference_setup_ns = prepared.result()
+                if coordinator_start is not None and not native_requested:
+                    # This queued job will enter the ordinary payload barrier.
+                    prepared = None
+                    publication_marks = None
                 if prepared is None:
                     down, wave_views, reference_setup_ns = refresh_runner(
-                        iteration, extents, down, up_bound=early_up_iteration is not None)
+                        iteration, down, bind_extents=extents if early_up_iteration is None else None)
                 if early_up_iteration is None:
                     torch.cuda.synchronize(cuda_device_id)
 
@@ -2614,7 +2649,10 @@ def run_proxy_with_concurrent_kernel(
             start_barrier = threading.Barrier(2) if early_up_iteration is None else None
             if prepared is None:
                 prepare_proxy(iteration)
-                payload = submit_coordinator(run_on_coordinator, iteration, start_barrier)
+                if coordinator_start is not None:
+                    coordinator_start.set_result(start_barrier)
+                else:
+                    payload = submit_coordinator(run_on_coordinator, iteration, start_barrier)
             if start_barrier is not None:
                 start_barrier.wait()
             log_startup("proxy released; up GEMM launch begin")
@@ -2622,7 +2660,8 @@ def run_proxy_with_concurrent_kernel(
             kernel_error: BaseException | None = None
             try:
                 if early_up_iteration is None:
-                    up_submitted_ns = submit_up()
+                    with torch.cuda.stream(kernel_stream):
+                        up_submitted_ns = submit_up_on_current_stream()
                 log_startup("up GEMM launch returned")
                 require_proxy_success(
                     library,
@@ -2635,7 +2674,7 @@ def run_proxy_with_concurrent_kernel(
                 )
                 if early_up_iteration is not None and down is not None:
                     # Join setup only for down and compute-stream teardown.
-                    kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
+                    kernel_stream.wait_stream(setup_stream)
                     del previous
                 with torch.cuda.stream(kernel_stream):
                     if early_up_iteration is not None and down is not None and down.intra_node_combine is not None:
@@ -2825,6 +2864,10 @@ def run_proxy_with_concurrent_kernel(
         success = True
         return 0
     finally:
+        if coordinator_start is not None:
+            coordinator_start.cancel()
+        if not success and start_barrier is not None:
+            start_barrier.abort()
         if early_up_iteration is not None:
             cancel_polling_up(early_up_iteration)
         if down is not None and down.intra_node_combine is not None:

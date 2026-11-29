@@ -383,7 +383,8 @@ class BenchmarkMetadataBackend:
             status = self.install_host_routing(self.handle, iteration, C.byref(record), C.byref(host))
         self._check(status, "installing benchmark routing in the payload proxy")
 
-    def prepare(self, iteration, *, compute_extents=True, trace_route_views=False):
+    def prepare(self, iteration, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None):
+        """Run the optional enqueue callback on the submitting thread, before routing views are ready."""
         if self.closed or self.failed or iteration != self.next_iteration:
             raise RuntimeError("benchmark metadata requires an active session and consecutive iterations")
         try:
@@ -401,6 +402,8 @@ class BenchmarkMetadataBackend:
             self._barrier()
             exchange_start = time.perf_counter_ns()
             self.session.submit(iteration + 1, self.plan, self.stream)
+            if on_exchange_submitted is not None:
+                on_exchange_submitted()
             native_stats = self.session.wait()
             exchanged = time.perf_counter_ns()
             if trace_route_views:

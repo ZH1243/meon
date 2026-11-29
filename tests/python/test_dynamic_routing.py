@@ -171,6 +171,62 @@ class DynamicRoutingTests(unittest.TestCase):
                 make_up(activation="swiglu", routing_extents=None, prepared_up_gemm=True)
             self.assertEqual(eager.call_count, 2)
 
+    def test_prepared_launch_defers_logical_indices_until_a_consumer_reads_them(self):
+        reads, launches = [], []
+
+        def make_plan(xs, weights, *, A_idx, gather_work_table, postact_out, **kwargs):
+            class Binding:
+                def __init__(self, rows, work):
+                    self.rows = rows
+                    self.table = gather_work_table[:work]
+                    self.output = postact_out[:rows * len(xs)]
+
+                @property
+                def indices(self):
+                    reads.append(self.rows)
+                    return tuple(index[:self.rows] for index in A_idx)
+
+                def launch(self, *, plan_observer=None):
+                    launches.append((self.table, self.output))
+
+            return SimpleNamespace(bind_launch=Binding)
+
+        factory = Mock(side_effect=make_plan)
+        modules = {"quack.gemm_interface": SimpleNamespace(gemm_act=None),
+                   "quack.hopper_swiglu_gather": SimpleNamespace(HopperSwiGLUGatherPlan=factory)}
+        with self.up_runner_factory(**modules) as make_up:
+            up = make_up(activation="swiglu", routing_extents=(63, 3), prepared_up_gemm=True)
+            first_launch, first_output = up._prepared_launch, up.output
+            up.launch()
+            up.bind_routing(64, 1)
+            up.launch()
+            self.assertEqual(reads, [])
+            previous_indices = up.a_idx
+            self.assertIs(up.a_idx, previous_indices)
+            self.assertEqual(reads, [64])
+
+            up.bind_routing(1, 0)
+            up.launch()
+            self.assertEqual(len(launches), 2)
+            self.assertEqual([index.numel() for index in up.a_idx], [1, 1])
+            up.bind_routing(70, 2)
+            up.launch()
+            self.assertEqual(factory.call_count, 2)
+            self.assertEqual(reads, [64, 1])
+            self.assertIs(launches[-1][0], up.work_table)
+            self.assertIs(launches[-1][1], up.output)
+            self.assertEqual(up.output.shape[0], 140)
+            for index, storage in zip(up.a_idx, up.index_storage):
+                self.assertEqual(index.shape, (70,))
+                self.assertEqual(index.data_ptr(), storage.data_ptr())
+            self.assertEqual(reads, [64, 1, 70])
+
+            first_launch()
+            self.assertEqual(launches[-1][0].shape[0], 3)
+            self.assertIs(launches[-1][1], first_output)
+            self.assertNotEqual(first_output.data_ptr(), up.output.data_ptr())
+            self.assertEqual([index.numel() for index in previous_indices], [64, 64])
+
     def test_up_growth_retries_exact_rows_and_keeps_previous_bindings_on_oom(self):
         torch = self.torch
         if torch is None:

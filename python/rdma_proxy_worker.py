@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
-from functools import partial
+from functools import cached_property, partial
 import inspect
 import math
 import os
@@ -319,6 +319,7 @@ class GroupedGemmRunner:
     _prepared_plan_type = None
     _prepared_plan = None
     _prepared_launch = None
+    _prepared_binding = None
 
     def __init__(
         self,
@@ -546,9 +547,15 @@ class GroupedGemmRunner:
             f"active_sources={source_pairs} X={tuple(input_shape)} "
             f"A_idx={tuple(index_shape)} W={tuple(self.weights.shape)} "
             f"output={tuple(self.output.shape)} table={tuple(table_shape)} pooled_up_gemm={pooled} "
-            f"prepared_up_gemm={self._prepared_plan_type is not None}",
+            f"prepared_up_gemm={self._prepared_plan_type is not None} "
+            f"prepared_up_launch_binding={self._prepared_binding is not None}",
             flush=True,
         )
+
+    @cached_property
+    def a_idx(self):
+        """Logical per-source views for down scatter and validation of the current route."""
+        return self._prepared_binding.indices
 
     def bind_routing(self, source_index_rows, table_rows):
         """Bind QuACK to live prefixes. Padding is storage, never scheduler work."""
@@ -581,15 +588,23 @@ class GroupedGemmRunner:
                     self.x_buffers, self.weights, A_idx=self.index_storage,
                     gather_work_table=self.table_storage, gather_work_table_ready=self.ready_rows,
                     postact_out=storage, config=self.activation_config, sm_count=self.sm_count)
-            indices, table, output, launch = plan.bind(source_index_rows, table_rows)
+            bind_launch = getattr(plan, "bind_launch", None)
+            if bind_launch is not None:
+                binding = bind_launch(source_index_rows, table_rows)
+                table, output, launch = binding.table, binding.output, binding.launch
+                self._prepared_binding = binding
+                self.__dict__.pop("a_idx", None)
+            else:
+                self.a_idx, table, output, launch = plan.bind(source_index_rows, table_rows)
             self._prepared_plan, self._prepared_launch = plan, launch
         else:
             indices = tuple(t[:source_index_rows] for t in self.index_storage)
             table = self.table_storage[:table_rows]
             output = storage[:output_rows]
+            self.a_idx = indices
         self.route_weights, self.route_weights_stacked = weights, stacked_weights
         self.output_storage, self.output = storage, output
-        self.a_idx, self.work_table = indices, table
+        self.work_table = table
         self.empty_epoch = table_rows == 0
         if self.x_pool is not None:
             self.pooled_a_idx = self.pooled_index_storage[:output_rows]

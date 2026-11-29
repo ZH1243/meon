@@ -741,6 +741,33 @@ ctest --test-dir build/mock -R '^test_(benchmark_routing|dynamic_gather|c_api|ge
 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -m unittest discover -s tests/python -q
 ```
 
+#### Three-view up-GEMM binding after H800 report 35
+
+Use the same meon worker on both Hopper nodes. With `--prepared-up-gemm`, startup prints `prepared_up_launch_binding=True` when `QUACK_ROOT` points to the checkout with `bind_launch`. QuACK `e8fce5c` also supports prepared dispatch and prints `prepared_up_launch_binding=False` with this worker. Use that checkout as the baseline to isolate the binding change.
+
+Set `args` to the 20,480-token workload above and `launcher` to the script for the current node. Run the numerical checks with the updated QuACK checkout, then repeat the two timing commands with each checkout selected on both nodes.
+
+```bash
+(cd "$QUACK_ROOT" && python -m pytest -q tests/test_gemm_gather_table.py \
+    -k prepared_swiglu_gather_live_prefixes)
+bash "$launcher" "${args[@]}" --prepared-up-gemm --num_tokens=1024 --num_iterations=3 \
+    --check-projections --check-return-token-results --check-intra-node-combine \
+    --check-rdma-return-token-results --check-inter-node-combine --benchmark-metadata-validation
+bash "$launcher" "${args[@]}" --prepared-up-gemm --trace-up-launch --log_level=warn
+bash "$launcher" "${args[@]}" --prepared-up-gemm --num_iterations=220 --log_level=warn
+```
+
+In Nsight Systems, pair each node-0 GPU's first positive local ready publication with its up-GEMM kernel start in iterations 1–4. Report 35's median gap was 205.6 µs over 32 observations, and the median `meon/up/bind_routing` span was 90.4 µs. Also compare staging-gather completion to the first outbound NVLink copy (255.9 µs) and first usable peer prefix (1.203 ms). For the untraced run, compare the median and p95 of the slowest rank's pipeline time per steady iteration.
+
+Local verification used an Apple M1 Max, macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The Python suite ran 137 tests with eight skips, and all four selected Debug native tests passed. Both node launchers accepted the three worker commands above in dry runs. A host replay used all 32 steady route sizes from report 35 and stubbed GPU dispatch. Across 16 sources, the number of tensor views created through a warm bind and dispatch fell from 18 to three. Median worker bind time fell from 12.05 µs with QuACK `e8fce5c` to 3.49 µs. The final command below uses the local profile analysis files. GPU numerical correctness, kernel-start latency and two-node throughput still require Hopper.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock -R '^test_(benchmark_routing|dynamic_gather|c_api|gemm_geometry)$' --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B results/prepared-up-bind-host/replay.py results/h800-report-35/rank-timings.csv
+```
+
 #### Up-GEMM gather table reuse
 
 The Debug mock regression starts the host and device tables with different nonzero values. It checks all 34 fields of each published row in a 16-source route, the ready count and the untouched suffix across route changes and an empty iteration. The cancellation regression checks that the visible local row survives and the remaining rows become empty descriptors. [Native gather tests](../tests/native/test_dynamic_gather.cpp)

@@ -2,6 +2,7 @@
 import contextlib
 import ctypes as C
 import io
+import itertools
 import os
 from pathlib import Path
 import sys
@@ -102,7 +103,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    native_returns=False, early=False, concurrent_publication=False, native_publication=False,
                    fail_prepare=False, fail_up=False, fail_local=False, fail_bind=False, inactive_epoch=None,
                    inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False,
-                   metadata_before_staging=False, fail_staging=False):
+                   metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator"):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -215,11 +216,14 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 events.append(("provider",))
 
             def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
-                        on_metadata_installed=None):
+                        split_staging_wait=False, on_metadata_installed=None):
                 nonlocal epoch_installed, native_state
                 epoch_installed = epoch
                 test.assertEqual(compute_extents, compute)
                 test.assertEqual(trace_route_views, trace_up_launch)
+                test.assertEqual(split_staging_wait, bool(metadata_before_staging and epoch))
+                test.assertEqual(on_metadata_installed is not None,
+                                 split_staging_wait and up_gemm_bind_thread == "coordinator")
                 if on_exchange_submitted is not None:
                     events.append(("exchange-submitted", epoch))
                     on_exchange_submitted()
@@ -227,11 +231,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 events.append(("install", epoch))
                 if epoch == fail_epoch:
                     raise RuntimeError("injected exchange failure")
-                if metadata_before_staging and epoch:
+                if split_staging_wait:
                     bind_started.clear()
                     staging_released.clear()
-                    on_metadata_installed((1, rows_per_epoch[epoch]))
-                    test.assertTrue(bind_started.wait(3), "binding waited for staging")
+                    if on_metadata_installed is not None:
+                        on_metadata_installed((1, rows_per_epoch[epoch]))
+                        test.assertTrue(bind_started.wait(3), "binding waited for staging")
                     events.append(("staged", epoch))
                     if fail_staging:
                         staging_released.set()
@@ -244,6 +249,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     else:
                         native_state = worker.LOCAL_REQUESTED
                         events.append(("native-request", epoch))
+                if split_staging_wait:
+                    events.append(("release", epoch))
                 staging_released.set()
                 self.last_stats = dict(r_ready_ns=time.perf_counter_ns(), generation_elapsed_ns=1000,
                                        exchange_staging_elapsed_ns=2000, install_elapsed_ns=3000,
@@ -272,10 +279,14 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.extents = (source_rows, rows)
                 events.append(("bind", rows))
                 if metadata_before_staging and self.epoch:
-                    test.assertIsNot(threading.current_thread(), main_thread)
                     test.assertIs(current_stream(0), stream)
-                    bind_started.set()
-                    test.assertTrue(staging_released.wait(3), "staging release waited for binding to finish")
+                    if up_gemm_bind_thread == "coordinator":
+                        test.assertIsNot(threading.current_thread(), main_thread)
+                        bind_started.set()
+                        test.assertTrue(staging_released.wait(3), "staging release waited for binding to finish")
+                    else:
+                        test.assertIs(threading.current_thread(), main_thread)
+                        test.assertTrue(staging_released.is_set(), "submission thread bound before staging release")
                     events.append(("bound", self.epoch))
                 if self.epoch and fail_bind:
                     raise RuntimeError("injected routing bind failure")
@@ -291,6 +302,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.cached_extents.add(self.extents)
 
             def launch(self, *, plan_observer=None):
+                if metadata_before_staging and self.epoch:
+                    test.assertIs(threading.current_thread(), main_thread)
+                    test.assertIs(current_stream(0), stream)
                 if not self.empty_epoch:
                     self.quack_gemm(plan_observer=plan_observer)
                     events.append(("up",))
@@ -309,7 +323,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
         @contextlib.contextmanager
         def nvtx_range(name):
-            if name == "meon/up/bind_routing" and metadata_before_staging:
+            if name == "meon/up/bind_routing" and metadata_before_staging and up_gemm_bind_thread == "coordinator":
                 test.assertIsNot(threading.current_thread(), main_thread)
             else:
                 test.assertIs(threading.current_thread(), main_thread)
@@ -439,7 +453,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     library, ["worker"], 0, node_rank=0, local_gpu_index=0, world_size=16, num_experts=128,
                     expert_gemm_dimension=4, activation=None, expert_gemm_m_tile=128, expert_gemm_n_tile=128,
                     expert_gemm_k_tile=None, expert_gemm_cluster_m=2, expert_gemm_max_swizzle_size=1,
-                    quack_root=Path("."), down_options=options, trace_up_launch=trace_up_launch)
+                    quack_root=Path("."), down_options=options, trace_up_launch=trace_up_launch,
+                    up_gemm_bind_thread=up_gemm_bind_thread)
             else:
                 worker.run_proxy(library, ["worker"], 0, node_rank=0, local_gpu_index=0)
         return events, output.getvalue()
@@ -765,44 +780,81 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertNotIn(("cancel", 1), events)
                 self.assertIn(("close", False), events)
 
-    def test_early_metadata_binds_on_compute_stream_independently_of_staging_release(self):
-        events, output = self.run_worker(compute=True, early=True, native_publication=True, metadata_before_staging=True,
-                                         rows_per_epoch=(1, 3, 0, 2), trace_up_launch=True)
-        self.assertEqual(output.count("metadata_before_staging=1 exchange_metadata_us=1.000"), 3)
-        self.assertEqual(output.count("metadata_before_staging=0"), 1)
-        for epoch, rows in enumerate((3, 0, 2), 1):
-            start = events.index(("install", epoch))
-            bind, staged, bound = (events.index(event, start) for event in (
-                ("bind", rows), ("staged", epoch), ("bound", epoch)))
-            self.assertLess(bind, staged)
-            self.assertLess(staged, bound)
-            self.assertEqual(events.count(("bind", rows)), 1)
-            if rows:
-                release = events.index(("native-request", epoch))
-                self.assertLess(staged, release)
-                self.assertLess(release, bound)
-                self.assertLess(bound, events.index(("up",), start))
-            else:
-                self.assertNotIn(("native-request", epoch), events)
+    def test_split_staging_release_and_bind_order_on_both_threads(self):
+        for thread in ("coordinator", "submission"):
+            with self.subTest(thread=thread):
+                events, output = self.run_worker(compute=True, early=True, native_publication=True,
+                                                 metadata_before_staging=True, rows_per_epoch=(1, 3, 0, 2, 4),
+                                                 inactive_epoch=3, trace_up_launch=True, up_gemm_bind_thread=thread)
+                self.assertEqual(output.count(f"metadata_before_staging=1 exchange_metadata_us=1.000 "
+                                              f"up_gemm_bind_thread={thread}"), 4)
+                self.assertEqual(output.count("metadata_before_staging=0"), 1)
+                self.assertEqual(events.count(("enter-stream", False, 42)), 4 if thread == "coordinator" else 0)
+                for epoch, rows in enumerate((3, 0, 2, 4), 1):
+                    bind, staged, release, bound = (events.index(event) for event in (
+                        ("bind", rows), ("staged", epoch), ("release", epoch), ("bound", epoch)))
+                    self.assertEqual(events.count(("bind", rows)), 1)
+                    self.assertLess(staged, release)
+                    if thread == "coordinator":
+                        self.assertLess(bind, staged)
+                    else:
+                        self.assertLess(release, bind)
+                    self.assertLess(release, bound)
+                    if epoch in (1, 4):
+                        request = events.index(("native-request", epoch))
+                        self.assertLess(staged, request)
+                        self.assertLess(request, bound)
+                    else:
+                        self.assertNotIn(("native-request", epoch), events)
+                        self.assertLess(bound, events.index(("prepare", epoch)))
+                    if rows:
+                        self.assertLess(bound, events.index(("up",), events.index(("install", epoch))))
+
+    def test_submission_binding_grows_scatter_before_early_launch(self):
+        schedule = Mock()
+        schedule.start.side_effect = lambda epoch, counts: ("table", counts[0])
+        with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=schedule):
+            events, output = self.run_worker(compute=True, early=True, native_publication=True, native_returns=True,
+                                             metadata_before_staging=True, scatter_publication="threaded",
+                                             rows_per_epoch=(1, 3, 2), down_factory=self.down_factory,
+                                             up_gemm_bind_thread="submission")
+        self.assertEqual([e for e in events if e[0] == "bind-publication"],
+                         [("bind-publication", 16), ("bind-publication", 48)])
+        self.assertEqual(output.count("native_local_publication_growth=1"), 1)
+        self.assertLess(events.index(("bound", 1)), events.index(("bind-publication", 48)))
+        self.assertLess(events.index(("bind-publication", 48)), events.index(("native-request", 1)))
+        self.assertLess(events.index(("native-request", 1)), events.index(("up",), events.index(("bind", 3))))
+        self.assertLess(events.index(("native-request", 2)), events.index(("bind", 2)))
 
     def test_split_wait_failure_cancels_queued_jobs_and_joins_binding(self):
-        for failure in (dict(fail_epoch=1), dict(fail_staging=True), dict(fail_bind=True)):
-            with self.subTest(failure=failure):
+        failures = (dict(fail_epoch=1), dict(fail_staging=True), dict(fail_bind=True))
+        for thread, failure in itertools.product(("coordinator", "submission"), failures):
+            with self.subTest(thread=thread, failure=failure):
                 events, _ = self.run_worker(compute=True, early=True, native_publication=True,
-                                            metadata_before_staging=True, rows_per_epoch=(1, 2), **failure)
+                                            metadata_before_staging=True, rows_per_epoch=(1, 2),
+                                            up_gemm_bind_thread=thread, **failure)
                 self.assertNotIn(("prepare", 1), events)
+                self.assertNotIn(("payload", 1), events)
+                self.assertEqual(events.count(("up",)), 1)
                 self.assertIn(("close", False), events)
                 if "fail_staging" in failure:
                     self.assertNotIn(("native-request", 1), events)
-                    self.assertLess(events.index(("bound", 1)), events.index(("join-stream",)))
+                    if thread == "coordinator":
+                        self.assertLess(events.index(("bound", 1)), events.index(("join-stream",)))
+                    else:
+                        self.assertNotIn(("bind", 2), events)
                 if "fail_bind" in failure:
+                    self.assertLess(events.index(("native-request", 1)), events.index(("cancel", 1)))
                     self.assertLess(events.index(("cancel", 1)), events.index(("join-stream",)))
 
     def test_prequeued_setup_overlaps_submission_and_releases_a_failed_launch(self):
-        for failure in ({}, dict(fail_prepare=True), dict(fail_up=True)):
-            with self.subTest(failure=failure):
+        failures = ({}, dict(fail_prepare=True), dict(fail_up=True))
+        for thread, failure in itertools.product((None, "coordinator", "submission"), failures):
+            with self.subTest(thread=thread, failure=failure):
                 events, _ = self.run_worker(compute=True, early=True, native_publication=True,
-                                            concurrent_publication=True, rows_per_epoch=(1, 2), **failure)
+                                            concurrent_publication=True, rows_per_epoch=(1, 2),
+                                            metadata_before_staging=thread is not None,
+                                            up_gemm_bind_thread=thread or "coordinator", **failure)
                 self.assertEqual(events.count(("prepare", 1)), 1)
                 if not failure:
                     self.assertLess(events.index(("prepare", 1)), events.index(("submit-released", 1)))

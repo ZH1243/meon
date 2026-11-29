@@ -2114,6 +2114,8 @@ def print_benchmark_routing(node, gpu, iteration, elapsed_ns, stats, up_submitte
               if up_submitted_ns is not None else "")
     metadata_wait = (f" exchange_metadata_us={stats['exchange_metadata_elapsed_ns'] / 1000:.3f}"
                      if stats.get("metadata_before_staging") else "")
+    if "up_gemm_bind_thread" in stats:
+        metadata_wait += f" up_gemm_bind_thread={stats['up_gemm_bind_thread']}"
     print(f"  benchmark_metadata node={node} gpu={gpu} iteration={iteration} "
           f"phase={'first' if iteration == 0 else 'steady'} "
           f"generation_us={stats['generation_elapsed_ns'] / 1000:.3f} "
@@ -2200,6 +2202,7 @@ def run_proxy_with_concurrent_kernel(
     up_sm_count: int | None = None,
     trace_up_launch: bool = False,
     prepared_up_gemm: bool | None = None,
+    up_gemm_bind_thread: str = "coordinator",
 ) -> int:
     """Launch readiness-gated QuACK GroupedGEMM with each proxy iteration."""
 
@@ -2607,9 +2610,11 @@ def run_proxy_with_concurrent_kernel(
                 # Finish Python's optional checks before the native thread reuses A_idx.
                 torch.cuda.synchronize(cuda_device_id)
                 if early_metadata:
-                    bind_request = Future()
-                    extents, elapsed = prepare_epoch(iteration, on_exchange_submitted=queue_coordinator_setup,
-                                                     on_metadata_installed=bind_request.set_result)
+                    if up_gemm_bind_thread == "coordinator":
+                        bind_request = Future()
+                    extents, elapsed = prepare_epoch(
+                        iteration, split_staging_wait=True, on_exchange_submitted=queue_coordinator_setup,
+                        on_metadata_installed=bind_request.set_result if bind_request is not None else None)
                 elif use_native_publication:
                     extents, elapsed = prepare_epoch(iteration, on_exchange_submitted=queue_coordinator_setup)
                 else:
@@ -2672,8 +2677,13 @@ def run_proxy_with_concurrent_kernel(
                 if prepared is None:
                     if binding_job is not None:
                         binding_job.result()
+                    elif early_metadata:
+                        # Empty or inactive split routes also refresh once on the compute stream.
+                        with torch.cuda.stream(kernel_stream):
+                            bind_routing(*extents)
                     down, wave_views, reference_setup_ns = refresh_runner(
-                        iteration, down, bind_extents=extents if early_up_iteration is None and binding_job is None else None)
+                        iteration, down,
+                        bind_extents=extents if early_up_iteration is None and not early_metadata else None)
                 if early_up_iteration is None:
                     torch.cuda.synchronize(cuda_device_id)
 
@@ -2802,6 +2812,8 @@ def run_proxy_with_concurrent_kernel(
                              concurrent_local_publication=prepared is not None,
                              native_local_publication=native_requested, native_local_publication_growth=grew_slab,
                              local_publication_marks=publication_marks)
+                if stats.get("metadata_before_staging"):
+                    stats["up_gemm_bind_thread"] = "coordinator" if binding_job is not None else "submission"
                 if return_exchange is not None:
                     stats["completion_wait_ns"] = return_exchange.completion_wait_ns.copy()
                 benchmark_timings.append((stats, up_submitted_ns))
@@ -2957,6 +2969,9 @@ def main() -> int:
     parser.add_argument("--prepared-up-gemm", action=argparse.BooleanOptionalAction, default=None,
                         help="reuse the QuACK host plan for dynamic Hopper multi-buffer SwiGLU "
                              "(default: automatic when the selected QuACK supports it)")
+    parser.add_argument("--up-gemm-bind-thread", choices=("coordinator", "submission"), default="coordinator",
+                        help="thread that binds refreshed up-GEMM views with split benchmark staging "
+                             "(default: coordinator)")
     parser.add_argument(
         "--communication-only",
         action="store_true",
@@ -3098,6 +3113,7 @@ def main() -> int:
             print("Up GEMM SM budget: "
                   f"requested={args.up_sm_count if args.up_sm_count is not None else 'hardware-default'} "
                   f"cluster_m={args.expert_gemm_cluster_m}; QuACK hardware capacity applies", flush=True)
+            print(f"Requested up_gemm_bind_thread={args.up_gemm_bind_thread} for split benchmark staging", flush=True)
         if args.concurrent_kernel and args.gemm_arch == "auto":
             print("GEMM architecture: auto (resolved from CUDA before native initialization; "
                   "use --gemm-arch=blackwell or hopper to inspect explicit scheduler geometry)", flush=True)
@@ -3131,6 +3147,7 @@ def main() -> int:
             up_sm_count=args.up_sm_count,
             trace_up_launch=args.trace_up_launch,
             prepared_up_gemm=args.prepared_up_gemm,
+            up_gemm_bind_thread=args.up_gemm_bind_thread,
         )
     return run_proxy(
         library,

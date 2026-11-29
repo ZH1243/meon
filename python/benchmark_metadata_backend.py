@@ -402,11 +402,11 @@ class BenchmarkMetadataBackend:
         self._check(status, "installing benchmark routing in the payload proxy")
 
     def prepare(self, iteration, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
-                on_metadata_installed=None):
-        """Pass extents to the optional warm binding job while the exchange drains staging."""
+                split_staging_wait=False, on_metadata_installed=None):
+        """Optionally install metadata before staging completes and expose extents to an early binder."""
         if self.closed or self.failed or iteration != self.next_iteration:
             raise RuntimeError("benchmark metadata requires an active session and consecutive iterations")
-        split = on_metadata_installed is not None
+        split = split_staging_wait or on_metadata_installed is not None
         if split and not (iteration and compute_extents and self.supports_metadata_before_staging):
             raise RuntimeError("early metadata requires a refreshed direct route and compute extents")
         try:
@@ -455,9 +455,10 @@ class BenchmarkMetadataBackend:
                 extents = (indices.value, rows.value)
             staged, released = exchanged, installed
             if split:
-                on_metadata_installed(extents)
-                # This thread owns both native handles. The binding job only touches
-                # PyTorch views. Publication can start as soon as this wait succeeds.
+                if on_metadata_installed is not None:
+                    on_metadata_installed(extents)
+                # This thread owns both native handles. Release publication as soon
+                # as the gather completes, independently of where the views bind.
                 with trace_range("meon/metadata/wait_staging"):
                     counters = self.session.wait_stats()
                 staged = time.perf_counter_ns()

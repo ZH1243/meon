@@ -689,7 +689,7 @@ bash scripts/run_node1_torchrun.sh "${args[@]}" --no-prepared-up-gemm --trace-up
 | Host field | Interval |
 | --- | --- |
 | `bind_routing_us` | Binding this iteration's live tensor views. Present when rebinding ran inside the loop. |
-| `bind_to_up_call_us` | Wall time from return of the live-view binding to entry to the up launch call. On the split metadata/staging path these run on the coordinator and submission threads, respectively. Reported on nonempty iterations that rebind. |
+| `bind_to_up_call_us` | Wall time from return of the live-view binding to entry to the up launch call. The up call runs on the submission thread. For split staging, `up_gemm_bind_thread` identifies the thread that bound the views. Reported on nonempty iterations that rebind. |
 | `coordinator_submit_us` | Entry to return of the main thread's executor submission. The existing `local_publication_timing` line measures work on the coordinator thread. |
 | `up_call_us` | Entry to return of the up runner's launch call on the compute stream. |
 | `pre_key_us`, `plan_lookup_us` | Up call entry to the start of key construction, then key construction through the actual host plan-cache lookup. |
@@ -794,6 +794,42 @@ ctest --test-dir build/mock --output-on-failure
 ctest --test-dir build/mock -R '^test_benchmark_routing$' --repeat until-fail:5 --output-on-failure
 cmake --build build/return-maps-tsan --target test_benchmark_routing -j4
 ctest --test-dir build/return-maps-tsan -R '^test_benchmark_routing$' --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
+#### Comparing up-GEMM binding threads after H800 report 37
+
+Use the updated `python/rdma_proxy_worker.py` and `python/benchmark_metadata_backend.py` on both nodes with the native libraries and QuACK checkout from report 37. Use the 20,480-token `args` array from the profiling section. Set `launcher=scripts/run_node0_torchrun.sh` on node 0 and `launcher=scripts/run_node1_torchrun.sh` on node 1. Set the same `mode` on both hosts and run each command on both hosts together. Repeat with the other mode on the same build. [Workload arguments](#profiling-up-gemm-submission-after-h800-report-29)
+
+```bash
+mode=submission   # use coordinator for the report 37 baseline
+bind_args=(--prepared-up-gemm "--up-gemm-bind-thread=$mode")
+
+# Numerical check on each rank.
+bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_tokens=1024 --num_iterations=3 \
+    --check-projections --check-return-token-results --check-intra-node-combine \
+    --check-rdma-return-token-results --check-inter-node-combine --benchmark-metadata-validation
+
+# Capture this run with the Nsight settings used for report 37.
+bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_iterations=5 --trace-up-launch --log_level=warn
+
+# Run outside Nsight and save both nodes' output.
+set -o pipefail
+bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_iterations=220 --log_level=warn \
+    2>&1 | tee "$(basename "$launcher" .sh)-$mode-220.log"
+```
+
+On iterations 1–4, verify `metadata_before_staging=1`, `up_gemm_bind_thread` equal to the selected mode, and `native_local_publication_growth=0` for a comparison with report 37. With `submission`, Nsight should show `meon/metadata/release_staged_input` ending before `meon/up/bind_routing`, followed by `meon/up/up_call` on the same host thread. Native gather-table publication and staged NVLink copies can proceed during binding. When scatter storage grows, the local request needs the new slab and can start only after rebinding it.
+
+Pair node 0's eight GPUs by GPU and iteration. The primary interval is the end of the first positive local ready-prefix write to the GPU start of the up kernel. Report 37's median was **210 µs** over 32 observations. Also compare staging-gather end to the first local descriptor upload (142 µs), local ready-prefix completion (154 µs), first outbound staged NVLink copy (182 µs), up-kernel start (363 µs), and first usable peer-prefix completion (1,117 µs). For the 220-iteration runs, discard iterations 0–19, take the maximum `pipeline iteration ... elapsed_ms` across all 16 ranks for each remaining iteration, then compare the median and p95 of those 200 maxima.
+
+Host verification used arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The Python suite ran 142 tests with eight skips. The Debug native suite passed 47 tests with six CUDA skips, and the metadata-exchange suite passed all ten tests. The worker regressions check the binding thread and stream, release order, empty and inactive routes, scatter slab growth, down-setup overlap and cancellation. Worker dry runs covered both node launchers, all eight local ranks, both modes and all three configurations above. Two-node numerical validation and GPU timings remain pending on H800.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
 cmake --build build/exchange-host -j4
 ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q

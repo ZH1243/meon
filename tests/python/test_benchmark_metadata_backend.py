@@ -1,5 +1,6 @@
 """CPU regressions for the benchmark session's rank, epoch, ABI and owner handoff."""
 import ctypes as C
+import itertools
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -378,9 +379,9 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.last_stats["source_route_storage"], "borrowed")
         self.assertEqual(p.last_stats["a_idx_storage"], "exchange_device")
 
-    def test_early_metadata_installs_and_binds_before_full_staging_wait(self):
-        for failure in (None, "metadata", "install", "staging", "release"):
-            with self.subTest(failure=failure):
+    def test_early_metadata_releases_staging_with_or_without_an_extents_callback(self):
+        for callback, failure in itertools.product((False, True), (None, "metadata", "install", "staging", "release")):
+            with self.subTest(callback=callback, failure=failure):
                 p = self.provider()
                 events = []
                 def step(name):
@@ -416,15 +417,19 @@ class ProviderTests(unittest.TestCase):
                     step("bind")
                 p.wait_metadata, p.install_before_staging, p.complete_staging = wait_metadata, install, release
                 p.library = SimpleNamespace(rdma_proxy_get_routing_extents=extents)
-                expected = ["metadata", "install", "extents", "bind", "staging", "release", "stats"]
+                options = {"on_metadata_installed": bind} if callback else {"split_staging_wait": True}
+                expected = ["metadata", "install", "extents"]
+                if callback:
+                    expected.append("bind")
+                expected.extend(("staging", "release", "stats"))
                 if failure:
                     with self.assertRaisesRegex(RuntimeError, failure):
-                        p.prepare(1, on_metadata_installed=bind)
+                        p.prepare(1, **options)
                     self.assertTrue(p.failed)
                     self.assertEqual(p.next_iteration, 1)
                     self.assertEqual(events, expected[:expected.index(failure) + 1])
                 else:
-                    self.assertEqual(p.prepare(1, on_metadata_installed=bind)[0], (42, 7))
+                    self.assertEqual(p.prepare(1, **options)[0], (42, 7))
                     self.assertEqual(events, expected)
                     self.assertTrue(p.last_stats["metadata_before_staging"])
                     self.assertLessEqual(p.last_stats["exchange_metadata_elapsed_ns"],

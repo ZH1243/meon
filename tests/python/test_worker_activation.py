@@ -494,6 +494,17 @@ class ActivationCliTests(unittest.TestCase):
         self.assertIn("requires dynamic Hopper multi-buffer SwiGLU", invalid.stderr)
         self.assertNotEqual(invalid.returncode, 0)
 
+    def test_up_gemm_bind_thread_is_a_worker_option(self):
+        for thread in (None, "coordinator", "submission"):
+            flags = [f"--up-gemm-bind-thread={thread}"] if thread else []
+            result = self.run_cli("--concurrent-kernel", *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"up_gemm_bind_thread={thread or 'coordinator'}", result.stdout)
+            self.assertNotIn("--up-gemm-bind-thread", result.stdout.splitlines()[-1])
+        result = self.run_cli("--concurrent-kernel", "--up-gemm-bind-thread=invalid")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid choice", result.stderr)
+
     def test_up_sm_count_reaches_plain_and_fused_launches(self):
         # CPU-only boundary test: do not import CUDA/QuACK or construct buffers.
         for activation in (None, "relu", "swiglu"):

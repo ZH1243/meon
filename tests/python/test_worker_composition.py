@@ -341,7 +341,7 @@ class CompositionCudaTests(unittest.TestCase):
             flat_indices[:routes].copy_(pinned_indices)
             pooled_table.copy_(pinned_pooled)
         down = worker.DownProjectionRunner(torch, up, expert_counts, options,
-                                           trace_configure=configure_trace)
+                                           trace_configure=configure_trace, reuse_identity_indices=defer_wave_schedule)
         if preparation != "gpu":
             self.assertEqual(down.cpu_scatter_publication, preparation)
         down.warmup()
@@ -531,6 +531,10 @@ class CompositionCudaTests(unittest.TestCase):
                     wait.assert_called_once_with()
                     self.assertEqual(down.inputs.scatter_row_addresses.data_ptr(),
                                      down.cpu_scatter_metadata.data_ptr())
+                    if reference_down.kernel_options.identity_row_indices is not None:
+                        self.assertIs(down.inputs.A_idx, down.inputs.identity_A_idx)
+                        self.assertEqual(down.inputs.A_idx.numel(), routes)
+                        self.assertEqual(down.inputs.A_idx.data_ptr(), reference_down.inputs.A_idx.data_ptr())
                     if external_waves:
                         self.assertEqual(down.inputs.gather_work_table.data_ptr(), wave_views[0].data_ptr())
                         self.assertEqual(down.inputs.wave_ready_prefix.data_ptr(), wave_views[1].data_ptr())

@@ -54,6 +54,14 @@ up and capped at the source index capacity. If the reservation runs out of GPU
 memory, the worker retries with the required size. QuACK receives a view sized
 to the current route on every iteration.
 
+When QuACK supports caller-supplied identity indices in a multi-iteration
+dynamic run with down projection, the worker reserves and fills one read-only
+int32 identity vector before compute-stream warmup. Each packed row
+consumes an entry in a source index list, so the combined capacity of the native
+lists bounds every iteration, including ones that grow the up output. QuACK
+borrows the first `sum(expert_counts)` entries for each nonempty down-GEMM.
+The worker retains the vector across route changes. [Down-GEMM allocation check](development.md#reusing-down-gemm-identity-indices-after-h800-report-40)
+
 For dynamic multi-buffer SwiGLU on Hopper, the prepared QuACK host plan holds the source buffers, weights, gather table, ready prefix and output allocation. A warm launch binds the first source's index prefix, the gather table and the output at their live extents. The kernel reads secondary index buffers at their fixed addresses within the ranges in each published descriptor. Down scatter and the numerical references can request the exact live index views for all sources. The first nonempty launch also materializes those views for QuACK's shape checks. Output growth creates a new plan after the previous iteration retires. [Prepared launch and validation](development.md#prepared-hopper-swiglu-up-gemm)
 
 The multi-input up table contains `[expert, cid_n_base, start_0, end_0, …]`. The second column is the first N-cluster index of the swizzle group. Each half-open range addresses that source's padded int32 `A_idx` array. Source order must agree across tables, indices, weights and input buffers. A descriptor's packed output begins at the sum of the starts. N groups repeat the same M work. The persistent up kernel waits for ready rows and gathers from those sources while more transfers are in flight.

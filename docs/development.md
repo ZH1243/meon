@@ -896,6 +896,51 @@ cmake --build build/exchange-host -j4
 ctest --test-dir build/exchange-host --output-on-failure
 ```
 
+#### Reusing down-GEMM identity indices after H800 report 40
+
+On node 0 GPU `0000:56:00.0`, iteration 4 had 164,376 packed rows. In report 40
+a host `cudaMalloc` took 8.030 ms immediately before the setup-stream
+`arange_cuda_out<int>`. The GPU gap from up-GEMM end to down-GEMM start was
+5.487 ms, compared with 28 µs on the preceding iteration.
+
+Deploy the updated worker and select the updated QuACK checkout with `QUACK_ROOT`
+on both hosts. Rerun the smaller checked workload and the five-iteration capture
+with the same arguments and profiling settings as report 40. At 20,480 tokens,
+the startup line should show `identity_index_capacity=2621440`, or 10 MiB of
+int32 indices per GPU. A value of zero selects QuACK's ordinary per-route
+preparation. This also works with older QuACK checkouts and when the optional
+startup reservation runs out of GPU memory. [Checked workload and launch arguments](#timing-the-release-to-bind-gap-after-h800-report-38)
+
+For iterations 1–4, inspect each GPU's down setup for the identity `arange`.
+With the reservation active, that fill should appear only during initialization.
+Compare the up-end to down-start gap on the same GPU and iteration, especially
+GPU `0000:56:00.0` iteration 4. A remaining `cudaMalloc` in that interval
+warrants separate allocation attribution.
+
+On Hopper, the worker composition test exercises the shared vector through
+threaded scatter and deferred down setup. QuACK's gather-table test also
+checks invalid views, numerical output and CUDA graph replay.
+
+```bash
+python -m unittest discover -s tests/python -p test_worker_composition.py
+(cd "$QUACK_ROOT" && python -m pytest -q tests/test_gemm_gather_table.py -k wave_ready_publication_tail_and_replay)
+```
+
+Host verification used arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1.
+The Python suite ran 149 tests with eight skips. The Debug native suite passed
+47 tests with six CUDA skips, and the exchange suite passed all ten tests.
+A CPU replay of QuACK input preparation checked borrowed and ordinary indices
+for changing counts, including invalid layouts. Two-node H800 numerical results
+and a post-change timing capture remain pending.
+
+```bash
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+```
+
 #### Up-GEMM gather table reuse
 
 The Debug mock regression starts the host and device tables with different nonzero values. It checks all 34 fields of each published row in a 16-source route, the ready count and the untouched suffix across route changes and an empty iteration. The cancellation regression checks that the visible local row survives and the remaining rows become empty descriptors. [Native gather tests](../tests/native/test_dynamic_gather.cpp)

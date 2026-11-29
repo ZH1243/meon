@@ -307,9 +307,11 @@ class MetadataSlabTests(unittest.TestCase):
                     up.route_weights = (torch.empty(3),) if weighted else None
                     pregather.prepare_grouped_inputs = builder
                     seen.clear()
-                    empty = worker.DownProjectionRunner(torch, up, [0, 0], options, previous=previous)
+                    empty = worker.DownProjectionRunner(torch, up, [0, 0], options, previous=previous,
+                                                        reuse_identity_indices=True)
                     self.assertEqual(seen, [])
                     self.assertIsNone(empty.cpu_scatter_metadata)
+                    self.assertIsNone(empty.kernel_options.identity_row_indices)
                     # Missing wave publication or the legacy QuACK signature keeps setup eager.
                     runner = worker.DownProjectionRunner(torch, up, [2, 1], options, previous=empty,
                                                          defer_wave_schedule=True)
@@ -343,7 +345,8 @@ class MetadataSlabTests(unittest.TestCase):
         options.check_projections = True
         options.return_token_results = True
         sources = (torch.empty(8, 4), torch.empty(8, 4))
-        up = SimpleNamespace(torch=torch, output=torch.empty(8, 4), weights=torch.empty(2, 4, 4),
+        up = SimpleNamespace(torch=torch, output=torch.empty(2, 4), weights=torch.empty(2, 4, 4),
+                             index_storage=tuple(torch.empty(8, dtype=torch.int32) for _ in sources),
                              device_capacity=9, x_buffers=sources, source_pairs=((0, 0), (0, 1)),
                              gemm_dimension=4, tile_n=2,
                              max_swizzle_size=1, route_weights=(torch.empty(8),), cuda_device_id=0)
@@ -372,11 +375,13 @@ class MetadataSlabTests(unittest.TestCase):
         external_views = None
 
         def prepare(args, a, w, counts, *, output_buffers, scatter_row_addresses, route_weights,
-                    external_wave_schedule=None):
+                    identity_row_indices, external_wave_schedule=None):
             runner.wait_cpu_scatter_ready.assert_called_once_with(epoch)
             self.assertIs(external_wave_schedule, external_views)
             self.assertIs(active_stream, setup_stream)
             self.assertEqual(a.shape[0], sum(counts))
+            self.assertEqual(identity_row_indices.data_ptr(), reserved_indices.data_ptr())
+            self.assertEqual(identity_row_indices.tolist(), list(range(sum(counts))))
             self.assertEqual((args.tokens, args.routes, args.experts), (sum(counts), sum(counts), len(counts)))
             self.assertEqual(args.tile_k, 32)
             self.assertTrue(args.multi_buffer_scatter)
@@ -394,16 +399,22 @@ class MetadataSlabTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"run": SimpleNamespace(hopper_pregather_gemm=pregather),
                                            "quack.gemm": mock.Mock(), "empty_down": empty_publisher}), \
                 mock.patch.object(torch.cuda, "Event", side_effect=lambda **kwargs: mock.Mock()), \
+                mock.patch.object(torch, "arange", wraps=torch.arange) as arange, \
                 mock.patch.object(torch.cuda, "synchronize"), \
                 mock.patch.object(torch.cuda, "current_stream", side_effect=lambda _: active_stream), \
                 mock.patch.object(torch.cuda, "stream", side_effect=use_stream):
-            previous = worker.DownProjectionRunner(torch, up, [0, 0], options,
+            previous = worker.DownProjectionRunner(torch, up, [0, 0], options, reuse_identity_indices=True,
                                                    trace_configure=lambda groups: ready_address.item())
+            reserved_indices = previous.kernel_options.identity_row_indices
+            self.assertEqual(reserved_indices.dtype, torch.int32)
+            self.assertEqual(reserved_indices.tolist(), list(range(16)))
+            arange.assert_any_call(16, dtype=torch.int32, device=up.output.device)
+            arange.reset_mock()
             outputs = previous.output_buffers()
             library = SimpleNamespace(rdma_proxy_configure_cpu_scatter_async=mock.Mock(return_value=0),
                                       rdma_proxy_wait_cpu_scatter_ready=mock.Mock(return_value=0))
             lookup = worker.AsyncScatterLookup.reserve_if_supported(library, previous, options, None)
-            up.output_storage = up.output
+            up.output_storage = up.output = torch.empty(8, 4)
             lookup.reserve_addresses(up, columns=2)
             empty_publisher.prepare_empty_down_publisher.reset_mock()
             for epoch, counts in enumerate(([1, 4], [4, 1], [0, 0], [2, 1]), start=1):
@@ -490,6 +501,7 @@ class MetadataSlabTests(unittest.TestCase):
                 runner.launch(wait_for_metadata=wait_for_metadata)
             # QuACK may already have submitted copies on the setup stream when make_launch fails.
             compute_stream.wait_stream.assert_called_once_with(setup_stream)
+            arange.assert_not_called()
 
     def test_native_configuration_selects_policy_and_retains_slab(self):
         torch = self.torch

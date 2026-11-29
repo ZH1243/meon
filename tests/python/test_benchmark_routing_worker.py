@@ -564,8 +564,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         prepared_options = SimpleNamespace(external_scatter_addresses=True)
 
         def create(torch, up, counts, options, *, defer_wave_schedule=False, external_wave_schedule=None,
-                   previous=None, kernel_options=None, registered_scatter=None, **kwargs):
+                   previous=None, kernel_options=None, registered_scatter=None, reuse_identity_indices=False, **kwargs):
             self.assertIs(kernel_options, prepared_options if previous is not None else None)
+            if reuse_identity_indices:
+                self.assertIsNone(previous)
+                events.append(("reserve-down-indices",))
             rows, = counts
             events.append(("construct", rows))
             def configure_scatter(*args, already_registered=False):
@@ -628,6 +631,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                                 native_returns=native_returns, early=early,
                                                 concurrent_publication=concurrent)
                 self.assertEqual(output.count("concurrent_local_publication=1"), 2 if concurrent else 0)
+                self.assertEqual(events.count(("reserve-down-indices",)), 1)
+                self.assertLess(events.index(("reserve-down-indices",)), events.index(("up",)))
                 records = [dict(field.split("=") for field in line.split()[1:])
                            for line in output.splitlines() if line.strip().startswith("local_publication_timing ")]
                 self.assertEqual([int(record["iteration"]) for record in records], [1, 3] if concurrent else [])

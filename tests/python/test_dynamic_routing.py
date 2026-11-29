@@ -1,4 +1,5 @@
 """Changing logical lengths, registered storage and row mappings across generations."""
+import argparse
 import ctypes
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from functools import partial
@@ -114,6 +115,41 @@ class DynamicRoutingTests(unittest.TestCase):
                     up = make_up(activation=None, routing_extents=extents)
                     self.assertEqual(up.output.shape, (live_rows, 16))
                     self.assertEqual(up.output_storage.shape, (capacity_rows, 16))
+
+    def test_eager_down_identity_indices_across_packed_output_growth(self):
+        torch = self.torch
+        parser = argparse.ArgumentParser()
+        worker.add_down_arguments(parser)
+        options = parser.parse_args([])
+        indices = []
+
+        def prepare(args, a, weights, counts, *, identity_row_indices=None):
+            indices.append(identity_row_indices)
+            return SimpleNamespace(wave_work_ids=None, output_buffers=lambda: (a,))
+
+        pregather = Mock(prepare_grouped_inputs=prepare)
+        with self.up_runner_factory() as make_up, patch.dict(sys.modules, {"run": SimpleNamespace(
+                hopper_pregather_gemm=pregather)}), patch.object(torch.cuda, "Event"):
+            for reuse, oom in ((True, False), (False, False), (True, True)):
+                with self.subTest(reuse=reuse, oom=oom), patch.object(torch, "arange", wraps=torch.arange) as arange:
+                    up = make_up(activation=None, routing_extents=(1, 1))
+                    if oom:
+                        arange.side_effect = torch.cuda.OutOfMemoryError("simulated reserve limit")
+                    indices.clear()
+                    cold = worker.DownProjectionRunner(torch, up, [1, 1], options, reuse_identity_indices=reuse)
+                    self.assertLess(up.output_storage.shape[0], 24)
+                    up.bind_routing(20, 2)
+                    worker.DownProjectionRunner(torch, up, [17, 7], options, previous=cold,
+                                                kernel_options=cold.kernel_options)
+                    if reuse:
+                        arange.assert_called_once_with(512, dtype=torch.int32, device=up.output.device)
+                    else:
+                        arange.assert_not_called()
+                    if reuse and not oom:
+                        self.assertEqual([view.tolist() for view in indices], [list(range(2)), list(range(24))])
+                        self.assertEqual(indices[0].data_ptr(), indices[1].data_ptr())
+                    else:
+                        self.assertEqual(indices, [None, None])
 
     def test_prepared_up_rebinds_current_views_and_replaces_grown_storage(self):
         launches = []

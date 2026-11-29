@@ -1091,9 +1091,9 @@ class AsyncScatterLookup:
 
 
 class _DownKernelOptions:
-    """QuACK configuration shared by the routing iterations of one worker."""
+    """QuACK configuration and read-only down indices shared across routing iterations."""
 
-    def __init__(self, pregather, up, options):
+    def __init__(self, pregather, up, options, *, reuse_identity_indices):
         parser = argparse.ArgumentParser()
         pregather.add_kernel_arguments(parser)
         args = parser.parse_args([])
@@ -1112,10 +1112,22 @@ class _DownKernelOptions:
             args.epilogue_store = "bulk_rows_reduce"
             args.scatter_output_buffers = len(up.x_buffers)
         self._fixed_args = vars(args)
+        prepare_parameters = inspect.signature(pregather.prepare_grouped_inputs).parameters
         self.external_scatter_addresses = (
             options.local_gpu_combine and options.cpu_scatter_preparation
             and options.cpu_scatter_publication == "threaded"
-            and "scatter_row_addresses" in inspect.signature(pregather.prepare_grouped_inputs).parameters)
+            and "scatter_row_addresses" in prepare_parameters)
+        self.identity_row_indices = None
+        if reuse_identity_indices and "identity_row_indices" in prepare_parameters:
+            # Each packed row consumes one entry in the fixed native source lists.
+            # The cold runner synchronizes this fill before warmup on the compute stream.
+            capacity = sum(index.numel() for index in up.index_storage)
+            try:
+                self.identity_row_indices = up.torch.arange(
+                    capacity, dtype=up.torch.int32, device=up.output.device)
+            except up.torch.cuda.OutOfMemoryError:
+                print(f"DownGEMM could not reserve {capacity} identity indices. "
+                      "Using per-route indices.", flush=True)
 
     def for_routes(self, routes):
         # Deferred setup and the launch callable retain their iteration's namespace.
@@ -1129,7 +1141,7 @@ class DownProjectionRunner:
 
     def __init__(self, torch, up, counts, options, trace_configure=None, previous=None, *,
                  defer_wave_schedule=False, external_wave_schedule=None, async_scatter=None, kernel_options=None,
-                 registered_scatter=None):
+                 registered_scatter=None, reuse_identity_indices=False):
         # GroupedGemmRunner has already inserted the selected QuACK checkout.
         from run import hopper_pregather_gemm as pregather
 
@@ -1137,7 +1149,8 @@ class DownProjectionRunner:
         if len(counts) != up.weights.shape[0] or any(n < 0 for n in counts) or routes > up.output.shape[0]:
             raise ValueError("expert counts do not describe the up-projection output")
         if kernel_options is None:
-            kernel_options = _DownKernelOptions(pregather, up, options)
+            kernel_options = _DownKernelOptions(
+                pregather, up, options, reuse_identity_indices=reuse_identity_indices)
         self.kernel_options = kernel_options
         args = self.kernel_options.for_routes(routes)
         hidden, output_dim = args.hidden, args.output_dim
@@ -1264,12 +1277,14 @@ class DownProjectionRunner:
         self.gemm_start = torch.cuda.Event(enable_timing=True)
         self.end = torch.cuda.Event(enable_timing=True)
         torch.cuda.synchronize(up.cuda_device_id)
+        identity_indices = self.kernel_options.identity_row_indices
         print(f"DownGEMM configured: device_capacity={up.device_capacity} "
               f"tile=({args.tile_m},{args.tile_n}) cluster_m={args.cluster_m} "
               f"pingpong={args.pingpong} sm_count={args.sm_count} "
               f"wave_work_ids={self.inputs.wave_work_ids} "
               f"bulk_store_config={pregather.bulk_store_config_for_args(args)} "
               f"output_reset={self.output_reset_policy} "
+              f"identity_index_capacity={identity_indices.numel() if identity_indices is not None else 0} "
               f"routes={routes} H={hidden} K={output_dim} "
               f"counts={counts} output_shapes="
               f"{[tuple(x.shape) for x in self.inputs.output_buffers()]}", flush=True)
@@ -1291,6 +1306,9 @@ class DownProjectionRunner:
 
         up, torch = self.up, self.torch
         if self.routes:
+            identity_indices = self.kernel_options.identity_row_indices
+            if identity_indices is not None:
+                external["identity_row_indices"] = identity_indices[:self.routes]
             inputs = pregather.prepare_grouped_inputs(
                 args, up.output[:self.routes], self.weights, counts, **external)
         else:
@@ -2347,7 +2365,8 @@ def run_proxy_with_concurrent_kernel(
                 trace = DownReadyTrace(library, handle)
             down = DownProjectionRunner(
                 torch, grouped_gemm, counts, down_options,
-                trace_configure=trace.configure if trace is not None else None)
+                trace_configure=trace.configure if trace is not None else None,
+                reuse_identity_indices=dynamic and num_iterations.value > 1)
             if dynamic and num_iterations.value > 1:
                 from down_wave_schedule import DownWaveSchedule
                 down_schedule = DownWaveSchedule.reserve_if_supported(

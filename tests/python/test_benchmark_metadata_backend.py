@@ -23,7 +23,7 @@ class ProviderTests(unittest.TestCase):
         p.wait_metadata = p.install_before_staging = p.complete_staging = None
         p.install_device_indices = p.device_indices = None
         p.borrow_source_route = False
-        p.last_stats = {}
+        p._last_stats = {}
         p.group = None
         p.session = None
         p.config = backend.BenchmarkConfig(struct_size=C.sizeof(backend.BenchmarkConfig),
@@ -421,21 +421,61 @@ class ProviderTests(unittest.TestCase):
                 expected = ["metadata", "install", "extents"]
                 if callback:
                     expected.append("bind")
-                expected.extend(("staging", "release", "stats"))
+                expected.extend(("staging", "release"))
                 if failure:
                     with self.assertRaisesRegex(RuntimeError, failure):
                         p.prepare(1, **options)
                     self.assertTrue(p.failed)
                     self.assertEqual(p.next_iteration, 1)
                     self.assertEqual(events, expected[:expected.index(failure) + 1])
+                    self.assertEqual(p.last_stats, {})
                 else:
-                    self.assertEqual(p.prepare(1, **options)[0], (42, 7))
+                    with patch.object(backend.time, "perf_counter_ns", side_effect=(10, 20, 30, 40, 45, 60, 80, 90)):
+                        self.assertEqual(p.prepare(1, **options), ((42, 7), 80))
                     self.assertEqual(events, expected)
-                    self.assertTrue(p.last_stats["metadata_before_staging"])
-                    self.assertLessEqual(p.last_stats["exchange_metadata_elapsed_ns"],
-                                         p.last_stats["exchange_staging_elapsed_ns"])
-                    self.assertEqual(p.last_stats["rme2_stats"], {"native_ms": 1.0})
+                    stats = p.last_stats
+                    self.assertTrue(stats["metadata_before_staging"])
+                    self.assertEqual(stats["exchange_metadata_elapsed_ns"], 10)
+                    self.assertEqual(stats["exchange_staging_elapsed_ns"], 50)
+                    self.assertEqual(stats["install_elapsed_ns"], 20)
+                    self.assertEqual(stats["rme2_stats"], {"native_ms": 1.0})
+                    self.assertIs(p.last_stats, stats)
+                    self.assertEqual(events, [*expected, "stats"])
                     self.assertEqual(p.next_iteration, 2)
+
+    def test_split_statistics_belong_to_the_last_successful_epoch(self):
+        p = self.provider()
+        p.next_iteration, p.plan = 1, object()
+        p._generate, p._barrier, p.stream = MagicMock(), MagicMock(), MagicMock()
+        p.device_indices = backend.BenchmarkDeviceIndices()
+        p._collect_route_views = lambda epoch: (backend.BenchmarkRouting(), backend.BenchmarkHostRoute())
+        p.library = SimpleNamespace(rdma_proxy_get_routing_extents=lambda *args: 0)
+        p.wait_metadata = p.install_before_staging = lambda *args: 0
+        p.complete_staging = lambda handle, epoch: 0
+        counters = [MagicMock() for _ in range(3)]
+        for epoch, record in enumerate(counters, 1):
+            record.as_dict.return_value = {"sequence": epoch}
+        p.session = SimpleNamespace(handle=123, submit=MagicMock(), check=MagicMock(),
+                                    wait_stats=MagicMock(side_effect=counters))
+        p.prepare(1, split_staging_wait=True)
+        first = p.last_stats
+        p.batched_route_view = p.source_snapshot_view = object()
+        p.borrow_source_route = True
+        p.prepare(2, split_staging_wait=True)  # Leave epoch 2 unformatted across a failed release.
+        p.batched_route_view = p.source_snapshot_view = None
+        p.borrow_source_route = False
+        p.complete_staging = MagicMock(side_effect=RuntimeError("release failed"))
+        with self.assertRaisesRegex(RuntimeError, "release failed"):
+            p.prepare(3, split_staging_wait=True)
+        counters[1].as_dict.assert_not_called()
+        second = p.last_stats
+        self.assertEqual((first["rme2_stats"], second["rme2_stats"]), ({"sequence": 1}, {"sequence": 2}))
+        self.assertEqual((first["route_view_mode"], second["route_view_mode"]), ("per_source", "batched"))
+        self.assertEqual((first["source_route_storage"], second["source_route_storage"]), ("copied", "borrowed"))
+        self.assertIs(p.last_stats, second)
+        counters[0].as_dict.assert_called_once_with()
+        counters[1].as_dict.assert_called_once_with()
+        counters[2].as_dict.assert_not_called()
 
     def test_failed_retirement_prevents_reuse(self):
         p = self.provider()

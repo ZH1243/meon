@@ -2576,6 +2576,9 @@ def run_proxy_with_concurrent_kernel(
         bind_routing = grouped_gemm.bind_routing
         submit_coordinator = coordinator.submit
         launch_up = grouped_gemm.launch
+        query_launch_state = publication_state
+        early_compute_stream = torch.cuda.stream
+        format_split_stats = partial(getattr, benchmark_metadata, "last_stats")
         up_trace = None
         if trace_up_launch:
             from up_launch_timing import UpLaunchTiming
@@ -2587,6 +2590,9 @@ def run_proxy_with_concurrent_kernel(
             bind_routing = up_trace.timed("bind_routing", bind_routing)
             submit_coordinator = up_trace.timed("coordinator_submit", submit_coordinator)
             launch_up = up_trace.timed("up_call", partial(launch_up, plan_observer=up_trace.mark))
+            query_launch_state = up_trace.timed("publication_state", publication_state)
+            early_compute_stream = up_trace.timed_context_entry("compute_stream_entry", early_compute_stream)
+            format_split_stats = up_trace.timed("format_metadata_stats", format_split_stats)
 
         print(
             "concurrent-kernel mode enabled: Python will launch one readiness-gated "
@@ -2598,7 +2604,7 @@ def run_proxy_with_concurrent_kernel(
             pipeline_started_ns = time.perf_counter_ns()
             reference_setup_ns = 0
             wave_views = None
-            up_submitted_ns = None
+            up_submitted_ns = routing_stats = None
             prepared = None
             publication_marks = None
             coordinator_start = None
@@ -2622,7 +2628,7 @@ def run_proxy_with_concurrent_kernel(
                 routing_times_ns.append(elapsed)
                 if can_launch_early and extents[1]:
                     if use_native_publication:
-                        state = publication_state(iteration)
+                        state = query_launch_state(iteration)
                         armed = state == LOCAL_REQUESTED
                         grew_slab = state == LOCAL_NEEDS_STORAGE
                     else:
@@ -2635,7 +2641,7 @@ def run_proxy_with_concurrent_kernel(
                             early_up_iteration = iteration
                         # Keep the old runner's allocations through the setup-stream join.
                         previous = down
-                        with torch.cuda.stream(kernel_stream):
+                        with early_compute_stream(kernel_stream):
                             if binding_job is None:
                                 bind_routing(*extents)
                             else:
@@ -2660,6 +2666,9 @@ def run_proxy_with_concurrent_kernel(
                                     queue_coordinator_setup()
                             try:
                                 up_submitted_ns = submit_up_on_current_stream()
+                                if early_metadata:
+                                    # Record submission first, then format while the coordinator prepares down.
+                                    routing_stats = format_split_stats()
                             except BaseException:
                                 # Release any polling kernel before joining setup. Setup
                                 # may also report the cancellation, so keep the launch error.
@@ -2783,6 +2792,9 @@ def run_proxy_with_concurrent_kernel(
             # Snapshot existing completion joins before projection validation;
             # append the optional tail reset separately without hiding its cost.
             # Return/combine check flags must also be disabled for performance runs.
+            if benchmark_metadata is not None and routing_stats is None:
+                # Empty and inactive split routes finish their ordinary payload before reporting.
+                routing_stats = format_split_stats() if early_metadata and iteration else benchmark_metadata.last_stats
             pipeline_ms = (time.perf_counter_ns() - pipeline_started_ns - reference_setup_ns) / 1e6
             if dynamic and iteration == 0:
                 pipeline_ms += routing_times_ns[0] / 1e6
@@ -2808,7 +2820,7 @@ def run_proxy_with_concurrent_kernel(
                     grouped_gemm.a_idx[0].numel(), grouped_gemm.work_table.shape[0])
                 up_trace.finish_iteration(live_extents)
             if benchmark_metadata is not None:
-                stats = dict(benchmark_metadata.last_stats, early_up_launch=start_barrier is None,
+                stats = dict(routing_stats, early_up_launch=start_barrier is None,
                              concurrent_local_publication=prepared is not None,
                              native_local_publication=native_requested, native_local_publication_growth=grew_slab,
                              local_publication_marks=publication_marks)
@@ -2964,8 +2976,8 @@ def main() -> int:
                         help="replay the final pooled iteration's ready work through both "
                              "up kernels and compare their outputs and timings")
     parser.add_argument("--trace-up-launch", action="store_true",
-                        help="record per-iteration host submission and QuACK plan-cache timings "
-                             "and NVTX ranges for up GEMM and benchmark route view collection")
+                        help="record host up-GEMM submission and QuACK plan-cache timings and NVTX ranges, "
+                             "including benchmark publication-state queries, stream entry and statistics formatting")
     parser.add_argument("--prepared-up-gemm", action=argparse.BooleanOptionalAction, default=None,
                         help="reuse the QuACK host plan for dynamic Hopper multi-buffer SwiGLU "
                              "(default: automatic when the selected QuACK supports it)")

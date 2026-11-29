@@ -692,6 +692,9 @@ bash scripts/run_node1_torchrun.sh "${args[@]}" --no-prepared-up-gemm --trace-up
 | `bind_to_up_call_us` | Wall time from return of the live-view binding to entry to the up launch call. The up call runs on the submission thread. For split staging, `up_gemm_bind_thread` identifies the thread that bound the views. Reported on nonempty iterations that rebind. |
 | `coordinator_submit_us` | Entry to return of the main thread's executor submission. The existing `local_publication_timing` line measures work on the coordinator thread. |
 | `up_call_us` | Entry to return of the up runner's launch call on the compute stream. |
+| `publication_state_us` | First native publication-state query for a nonempty refreshed route. The startup probe and the recheck after scatter slab growth are outside this interval. |
+| `compute_stream_entry_us` | Creation and entry of the submission thread's compute-stream context for an early launch. The range ends before binding or waiting for a coordinator bind. |
+| `format_metadata_stats_us` | Formatting the split exchange's counters and timing dictionary after the up runner returns. Empty and inactive routes format their reports after completing the ordinary payload. |
 | `pre_key_us`, `plan_lookup_us` | Up call entry to the start of key construction, then key construction through the actual host plan-cache lookup. |
 | `plan_build_us`, `after_plan_us` | On a miss, lookup through insertion of the new plan, including any cold compilation. On a hit, build time is zero. The final span runs from the resolved plan through host return from the launch. |
 
@@ -826,6 +829,37 @@ On iterations 1–4, verify `metadata_before_staging=1`, `up_gemm_bind_thread` e
 Pair node 0's eight GPUs by GPU and iteration. The primary interval is the end of the first positive local ready-prefix write to the GPU start of the up kernel. Report 37's median was **210 µs** over 32 observations. Also compare staging-gather end to the first local descriptor upload (142 µs), local ready-prefix completion (154 µs), first outbound staged NVLink copy (182 µs), up-kernel start (363 µs), and first usable peer-prefix completion (1,117 µs). For the 220-iteration runs, discard iterations 0–19, take the maximum `pipeline iteration ... elapsed_ms` across all 16 ranks for each remaining iteration, then compare the median and p95 of those 200 maxima.
 
 Host verification used arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The Python suite ran 142 tests with eight skips. The Debug native suite passed 47 tests with six CUDA skips, and the metadata-exchange suite passed all ten tests. The worker regressions check the binding thread and stream, release order, empty and inactive routes, scatter slab growth, down-setup overlap and cancellation. Worker dry runs covered both node launchers, all eight local ranks, both modes and all three configurations above. Two-node numerical validation and GPU timings remain pending on H800.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
+#### Timing the release-to-bind gap after H800 report 38
+
+Use the updated `python/rdma_proxy_worker.py`, `python/benchmark_metadata_backend.py` and `python/up_launch_timing.py` on both hosts with the report 38 native libraries and QuACK checkout. Use the same `args` array and node-specific `launcher` as in the binding comparison. Run each command on both hosts together. [Workload arguments](#profiling-up-gemm-submission-after-h800-report-29) · [Node launchers and numerical checks](#comparing-up-gemm-binding-threads-after-h800-report-37)
+
+```bash
+bind_args=(--prepared-up-gemm --up-gemm-bind-thread=submission)
+bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_tokens=1024 --num_iterations=3 \
+    --check-projections --check-return-token-results --check-intra-node-combine \
+    --check-rdma-return-token-results --check-inter-node-combine --benchmark-metadata-validation
+# Use report 38's Nsight capture settings.
+bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_iterations=5 --trace-up-launch --log_level=warn
+# Run outside Nsight on both revisions and retain each node's log.
+bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_iterations=220 --log_level=warn
+```
+
+Compare against meon `0869595` with submission-thread binding. Match node 0 GPUs and iterations 1–4 with `metadata_before_staging=1`, `up_gemm_bind_thread=submission` and `native_local_publication_growth=0`. Report 38's median gap from the end of `meon/metadata/release_staged_input` to the start of `meon/up/bind_routing` was 62.4 µs. The new `meon/up/publication_state` and `meon/up/compute_stream_entry` ranges measure two parts of that interval. `meon/up/format_metadata_stats` starts after `meon/up/up_call` ends, after the host submission timestamp and before the early path joins down preparation. The three ranges appear only with `--trace-up-launch`.
+
+The two prelaunch ranges add host tracing overhead to the release-to-bind measurement. To compare GPU milestones with the same instrumentation on both revisions, capture both with the same Nsight settings and omit `--trace-up-launch` on both.
+
+Compare local-ready completion to up-kernel start (177.7 µs in report 38). From staging end, compare the first local descriptor upload (120.6 µs), local ready-prefix completion (132.1 µs), first outbound staged NVLink copy (159.4 µs), up-kernel start (308.5 µs) and first usable peer-prefix completion (1,099.4 µs). For throughput, discard iterations 0–19 from each untraced run and compare the median and p95 of the remaining per-iteration maxima across all 16 ranks. The `pipeline iteration` interval includes the deferred formatting.
+
+Host verification used arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1 with Debug builds. The Python suite ran 147 tests with eight skips. The native suite passed 47 tests with six CUDA skips, and all ten metadata-exchange tests passed. The worker regressions check that the submission timestamp excludes formatting, total pipeline time includes it, and failures drain the current generation. Both node launchers accepted the checked, traced and untraced arguments for all 16 rank mappings in worker dry runs. Two-node numerical validation and device timing require H800.
 
 ```bash
 cmake --build build/mock -j4

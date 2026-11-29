@@ -103,7 +103,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    native_returns=False, early=False, concurrent_publication=False, native_publication=False,
                    fail_prepare=False, fail_up=False, fail_local=False, fail_bind=False, inactive_epoch=None,
                    inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False,
-                   metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator"):
+                   metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
+                   fail_stats=False):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -174,6 +175,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
             def query(handle, epoch, state):
                 test.assertEqual(epoch_installed, epoch)
+                events.append(("query-state", epoch))
                 state._obj.value = native_state
                 return 0
 
@@ -252,15 +254,24 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 if split_staging_wait:
                     events.append(("release", epoch))
                 staging_released.set()
-                self.last_stats = dict(r_ready_ns=time.perf_counter_ns(), generation_elapsed_ns=1000,
-                                       exchange_staging_elapsed_ns=2000, install_elapsed_ns=3000,
-                                       view_collection_elapsed_ns=375, route_view_mode="batched",
-                                       r_ready_to_install_elapsed_ns=5000, retire_elapsed_ns=100,
-                                       reuse_barrier_ns=0, release_barrier_ns=0, source_route="receiver",
-                                       source_route_storage="borrowed", a_idx_storage="exchange_device")
+                self.stats = dict(r_ready_ns=time.perf_counter_ns(), generation_elapsed_ns=1000,
+                                  exchange_staging_elapsed_ns=2000, install_elapsed_ns=3000,
+                                  view_collection_elapsed_ns=375, route_view_mode="batched",
+                                  r_ready_to_install_elapsed_ns=5000, retire_elapsed_ns=100,
+                                  reuse_barrier_ns=0, release_barrier_ns=0, source_route="receiver",
+                                  source_route_storage="borrowed", a_idx_storage="exchange_device")
                 if metadata_before_staging and epoch:
-                    self.last_stats.update(metadata_before_staging=True, exchange_metadata_elapsed_ns=1000)
+                    self.stats.update(metadata_before_staging=True, exchange_metadata_elapsed_ns=1000)
                 return ((1, rows_per_epoch[epoch]) if compute_extents else None), 6000
+
+            @property
+            def last_stats(self):
+                if metadata_before_staging and epoch_installed:
+                    test.assertIs(threading.current_thread(), main_thread)
+                    events.append(("read-stats", epoch_installed))
+                    if fail_stats:
+                        raise RuntimeError("injected stats conversion failure")
+                return self.stats
 
             def close(self, *, clean):
                 events.append(("close", clean))
@@ -444,6 +455,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected exchange failure"))
             if fail_staging:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected staging failure"))
+            if fail_stats:
+                stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected stats conversion failure"))
             if fail_inter_epoch is not None:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected inter-node combine stream failure"))
             if inter_combine and not split_api:
@@ -790,6 +803,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                               f"up_gemm_bind_thread={thread}"), 4)
                 self.assertEqual(output.count("metadata_before_staging=0"), 1)
                 self.assertEqual(events.count(("enter-stream", False, 42)), 4 if thread == "coordinator" else 0)
+                self.assertEqual(output.count("publication_state_us="), 3)  # Nonempty native routes.
+                self.assertEqual(output.count("compute_stream_entry_us="), 2)  # Early launches.
+                self.assertEqual(output.count("format_metadata_stats_us="), 4)  # All refreshed split routes.
                 for epoch, rows in enumerate((3, 0, 2, 4), 1):
                     bind, staged, release, bound = (events.index(event) for event in (
                         ("bind", rows), ("staged", epoch), ("release", epoch), ("bound", epoch)))
@@ -809,6 +825,75 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                         self.assertLess(bound, events.index(("prepare", epoch)))
                     if rows:
                         self.assertLess(bound, events.index(("up",), events.index(("install", epoch))))
+                    submitted = events.index(("range-end", "meon/up/up_call"), release)
+                    formatted = events.index(("read-stats", epoch))
+                    self.assertEqual(events.count(("read-stats", epoch)), 1)
+                    self.assertLess(submitted, formatted)
+                    if epoch in (1, 4):
+                        self.assertLess(formatted, events.index(("up_end", epoch, 42)))
+                    else:
+                        self.assertLess(events.index(("up_end", epoch, 42)), formatted)
+                        self.assertLess(events.index(("payload", epoch)), formatted)
+
+    def test_trace_separates_publication_query_stream_entry_and_stats(self):
+        events, _ = self.run_worker(compute=True, early=True, native_publication=True, metadata_before_staging=True,
+                                    rows_per_epoch=(1, 2), trace_up_launch=True, up_gemm_bind_thread="submission")
+        expected = [
+            ("release", 1),
+            ("range-start", "meon/up/publication_state"), ("query-state", 1), ("range-end", "meon/up/publication_state"),
+            ("range-start", "meon/up/compute_stream_entry"), ("enter-stream", True, 42),
+            ("range-end", "meon/up/compute_stream_entry"), ("bind", 2),
+            ("range-end", "meon/up/up_call"), ("range-start", "meon/up/format_metadata_stats"),
+            ("read-stats", 1), ("range-end", "meon/up/format_metadata_stats"), ("exit-stream", True, 42),
+        ]
+        cursor = 0
+        for event in expected:
+            cursor = events.index(event, cursor) + 1
+
+    def test_deferred_formatting_counts_toward_pipeline_but_ends_after_up_timestamp(self):
+        from up_launch_timing import UpLaunchTiming
+        timed = UpLaunchTiming.timed
+        now = 0
+
+        def charge_formatting(trace, name, call):
+            if name == "format_metadata_stats":
+                def format_stats():
+                    nonlocal now
+                    now += 5_000_000
+                    return call()
+                return timed(trace, name, format_stats)
+            return timed(trace, name, call)
+
+        with patch.object(UpLaunchTiming, "timed", charge_formatting), \
+                patch.object(time, "perf_counter_ns", side_effect=lambda: now):
+            _, output = self.run_worker(compute=True, early=True, native_publication=True, metadata_before_staging=True,
+                                        rows_per_epoch=(1, 2), trace_up_launch=True, up_gemm_bind_thread="submission")
+        record = next(line for line in output.splitlines() if "benchmark_metadata node=0 gpu=0 iteration=1 " in line)
+        self.assertIn("r_ready_to_up_submit_us=0.000 ", record)
+        self.assertIn("pipeline iteration 1: elapsed_ms=5.0000", output)
+
+    def test_post_launch_stats_failure_drains_the_current_generation(self):
+        events, _ = self.run_worker(compute=True, early=True, native_publication=True, metadata_before_staging=True,
+                                    rows_per_epoch=(1, 2, 3), up_gemm_bind_thread="submission", fail_stats=True)
+        launched = events.index(("up",), events.index(("native-request", 1)))
+        self.assertLess(launched, events.index(("read-stats", 1)))
+        self.assertLess(events.index(("read-stats", 1)), events.index(("cancel", 1)))
+        self.assertLess(events.index(("cancel", 1)), events.index(("join-stream",)))
+        self.assertNotIn(("install", 2), events)
+        self.assertIn(("close", False), events)
+        self.assertFalse(any(e[0] == "range-start" for e in events))
+
+    def test_fallback_payload_completes_before_a_stats_failure(self):
+        for rows in (0, 2):
+            with self.subTest(rows=rows):
+                events, _ = self.run_worker(compute=True, early=True, native_publication=True, metadata_before_staging=True,
+                                            rows_per_epoch=(1, rows, 3), inactive_epoch=1,
+                                            up_gemm_bind_thread="submission", fail_stats=True)
+                formatted = events.index(("read-stats", 1))
+                self.assertLess(events.index(("payload", 1)), formatted)
+                self.assertLess(events.index(("up_end", 1, 42)), formatted)
+                self.assertNotIn(("install", 2), events)
+                self.assertIn(("close", False), events)
 
     def test_submission_binding_grows_scatter_before_early_launch(self):
         schedule = Mock()
@@ -817,10 +902,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             events, output = self.run_worker(compute=True, early=True, native_publication=True, native_returns=True,
                                              metadata_before_staging=True, scatter_publication="threaded",
                                              rows_per_epoch=(1, 3, 2), down_factory=self.down_factory,
-                                             up_gemm_bind_thread="submission")
+                                             up_gemm_bind_thread="submission", trace_up_launch=True)
         self.assertEqual([e for e in events if e[0] == "bind-publication"],
                          [("bind-publication", 16), ("bind-publication", 48)])
         self.assertEqual(output.count("native_local_publication_growth=1"), 1)
+        self.assertEqual(events.count(("query-state", 1)), 2)
+        self.assertEqual(output.count("publication_state_us="), 2)  # One initial query per refreshed epoch.
         self.assertLess(events.index(("bound", 1)), events.index(("bind-publication", 48)))
         self.assertLess(events.index(("bind-publication", 48)), events.index(("native-request", 1)))
         self.assertLess(events.index(("native-request", 1)), events.index(("up",), events.index(("bind", 3))))
@@ -836,6 +923,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertNotIn(("prepare", 1), events)
                 self.assertNotIn(("payload", 1), events)
                 self.assertEqual(events.count(("up",)), 1)
+                self.assertNotIn(("read-stats", 1), events)
                 self.assertIn(("close", False), events)
                 if "fail_staging" in failure:
                     self.assertNotIn(("native-request", 1), events)

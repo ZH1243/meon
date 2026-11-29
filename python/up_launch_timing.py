@@ -1,5 +1,6 @@
 """Host timing for one worker's measured up-GEMM launches."""
 
+from contextlib import ExitStack, contextmanager
 from time import perf_counter_ns
 
 
@@ -27,6 +28,20 @@ class UpLaunchTiming:
 
         return measured
 
+    def timed_context_entry(self, name, factory):
+        """Measure context creation and entry, leaving the context active for the caller."""
+        def enter(stack, argument):
+            return stack.enter_context(factory(argument))
+
+        timed_enter = self.timed(name, enter)
+
+        @contextmanager
+        def measured(argument):
+            with ExitStack() as stack:
+                yield timed_enter(stack, argument)
+
+        return measured
+
     def finish_iteration(self, extents):
         self.iterations.append((extents, self.marks))
         self.marks = {}
@@ -34,7 +49,8 @@ class UpLaunchTiming:
     def report(self, node, gpu):
         for iteration, ((source_rows, table_rows), marks) in enumerate(self.iterations):
             fields = []
-            for name in ("bind_routing", "coordinator_submit", "up_call"):
+            for name in ("bind_routing", "coordinator_submit", "up_call", "publication_state",
+                         "compute_stream_entry", "format_metadata_stats"):
                 if f"{name}_start" in marks:
                     elapsed = marks[f"{name}_end"] - marks[f"{name}_start"]
                     fields.append(f"{name}_us={elapsed / 1000:.3f}")

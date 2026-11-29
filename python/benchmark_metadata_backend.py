@@ -2,7 +2,9 @@
 
 import ctypes as C
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import timedelta
+from functools import cached_property
 import importlib.util
 import os
 from pathlib import Path
@@ -81,6 +83,45 @@ def _generation_seed(base, global_rank, iteration):
     return (base + 0x9E3779B97F4A7C15 * (iteration * 16 + global_rank)) & ((1 << 64) - 1)
 
 
+@dataclass
+class _PreparationStats:
+    started: int
+    r_ready: int
+    reuse_start: int
+    exchange_start: int
+    exchanged: int
+    collected: int
+    installed: int
+    staged: int
+    split: bool
+    counters: object
+    batched_views: bool
+    source_snapshot: bool
+    borrowed_source: bool
+    device_indices: bool
+
+    @cached_property
+    def report(self):
+        stats = {
+            "r_ready_ns": self.r_ready, "generation_elapsed_ns": self.r_ready - self.started,
+            "exchange_staging_elapsed_ns": self.staged - self.exchange_start,
+            "install_elapsed_ns": self.installed - self.exchanged, "metadata_before_staging": self.split,
+            "view_collection_elapsed_ns": self.collected - self.exchanged,
+            "route_view_mode": "batched" if self.batched_views else "per_source",
+            "r_ready_to_install_elapsed_ns": self.installed - self.r_ready,
+            "retire_elapsed_ns": self.reuse_start - self.r_ready,
+            "reuse_barrier_ns": self.exchange_start - self.reuse_start,
+            "release_barrier_ns": 0,  # Retain the timing field for older log readers.
+            "source_route": "receiver" if self.source_snapshot else "device_readback",
+            "source_route_storage": "borrowed" if self.borrowed_source else "copied",
+            "a_idx_storage": "exchange_device" if self.device_indices else "host_upload",
+            "rme2_stats": self.counters.as_dict() if self.split else self.counters,
+        }
+        if self.split:
+            stats["exchange_metadata_elapsed_ns"] = self.exchanged - self.exchange_start
+        return stats
+
+
 class BenchmarkMetadataBackend:
     """One benchmark metadata worker, IPC arena and same-index QP per meon rank."""
 
@@ -102,7 +143,7 @@ class BenchmarkMetadataBackend:
         self.batched_route_view = None
         self.wait_metadata = None
         self.device_indices = None
-        self.last_stats = {}
+        self._last_stats = {}
         self.config = BenchmarkConfig(struct_size=C.sizeof(BenchmarkConfig))
         self._bind(concurrent_compute=concurrent_compute)
         self._check(library.rdma_proxy_get_benchmark_routing_config(handle, C.byref(self.config)),
@@ -401,6 +442,12 @@ class BenchmarkMetadataBackend:
             status = self.install_host_routing(self.handle, iteration, C.byref(record), C.byref(host))
         self._check(status, "installing benchmark routing in the payload proxy")
 
+    @property
+    def last_stats(self):
+        """Materialize a successful split exchange's owned counters once, when the caller reads them."""
+        snapshot = self._last_stats
+        return snapshot.report if isinstance(snapshot, _PreparationStats) else snapshot
+
     def prepare(self, iteration, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
                 split_staging_wait=False, on_metadata_installed=None):
         """Optionally install metadata before staging completes and expose extents to an early binder."""
@@ -429,7 +476,7 @@ class BenchmarkMetadataBackend:
             if split:
                 self.session.check(self.wait_metadata(self.session.handle, iteration + 1))
             else:
-                native_stats = self.session.wait()
+                counters = self.session.wait()
             exchanged = time.perf_counter_ns()
             if trace_route_views:
                 with self.torch.cuda.nvtx.range("meon/metadata/collect_route_views"):
@@ -465,24 +512,15 @@ class BenchmarkMetadataBackend:
                 with trace_range("meon/metadata/release_staged_input"):
                     self._check(self.complete_staging(self.handle, iteration), "releasing staged benchmark input")
                 released = time.perf_counter_ns()
-                native_stats = counters.as_dict()
-            self.last_stats = {
-                "r_ready_ns": r_ready, "generation_elapsed_ns": r_ready - started,
-                "exchange_staging_elapsed_ns": staged - exchange_start, "install_elapsed_ns": installed - exchanged,
-                "metadata_before_staging": split,
-                "view_collection_elapsed_ns": collected - exchanged,
-                "route_view_mode": "batched" if self.batched_route_view is not None else "per_source",
-                "r_ready_to_install_elapsed_ns": installed - r_ready,
-                "retire_elapsed_ns": reuse_start - r_ready, "reuse_barrier_ns": exchange_start - reuse_start,
-                "release_barrier_ns": 0,  # Retain the timing field for older log readers.
-                "source_route": "receiver" if self.source_snapshot_view is not None else "device_readback",
-                "source_route_storage": ("borrowed" if self.source_snapshot_view is not None
-                                         and self.borrow_source_route else "copied"),
-                "a_idx_storage": "exchange_device" if self.device_indices is not None else "host_upload",
-                "rme2_stats": native_stats,
-            }
-            if split:
-                self.last_stats["exchange_metadata_elapsed_ns"] = exchanged - exchange_start
+            # The split wait returns a caller-owned ctypes copy. Keep that copy and
+            # scalar timing/mode values independently of the route's lifetime.
+            has_source_snapshot = self.source_snapshot_view is not None
+            snapshot = _PreparationStats(
+                started, r_ready, reuse_start, exchange_start, exchanged, collected, installed, staged,
+                split, counters, batched_views=self.batched_route_view is not None,
+                source_snapshot=has_source_snapshot, borrowed_source=has_source_snapshot and self.borrow_source_route,
+                device_indices=self.device_indices is not None)
+            self._last_stats = snapshot if split else snapshot.report
             self.next_iteration += 1
             return extents, released - started
         except BaseException:

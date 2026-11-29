@@ -45,6 +45,8 @@ On refreshed two-node benchmark routes with direct device indices and a persiste
 
 ## Up, scatter and down
 
+On the split benchmark staging path, each rank retains its iteration timestamps and a caller-owned copy of the native exchange counters. The submission thread formats them after the up launch returns and its submission timestamp is recorded. On early launches this work can overlap down preparation on the coordinator. The native publication-state check and any required scatter storage growth precede the launch. [H800 timing procedure](development.md#timing-the-release-to-bind-gap-after-h800-report-38)
+
 With dynamic routing, up-GEMM sizes its output from the longest active source
 index list, since all source lists use the same padded length. At startup and
 on growth, the worker reserves an extra 1/64 of that length per source, rounded

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 import ctypes
 from functools import cached_property, partial
 import inspect
@@ -2446,6 +2447,7 @@ def run_proxy_with_concurrent_kernel(
             if use_native_publication:
                 bind_publication_storage()
         early_metadata = use_native_publication and getattr(benchmark_metadata, "supports_metadata_before_staging", False)
+        stream_during_exchange = early_metadata and up_gemm_bind_thread == "submission"
 
         def cancel_polling_up(iteration):
             require_proxy_success(library, cancel_early(handle, iteration), "draining early up GEMM")
@@ -2558,7 +2560,7 @@ def run_proxy_with_concurrent_kernel(
             with torch.cuda.device(cuda_device_id), torch.cuda.stream(kernel_stream):
                 bind_routing(*request.result())
 
-        def queue_coordinator_setup():
+        def queue_coordinator_setup(compute_scope=None):
             nonlocal coordinator_start, prepared, publication_marks, payload, binding_job
             # The queued callable owns this generation's runner and futures.
             if use_native_publication:
@@ -2571,6 +2573,10 @@ def run_proxy_with_concurrent_kernel(
             publication_marks["submit"] = time.perf_counter_ns()
             payload = submit_coordinator(run_on_coordinator, iteration, queued_start=coordinator_start,
                                          prepare=prepare, prepared=prepared)
+            if compute_scope is not None:
+                # The exchange is already running on its own stream. Only the submission
+                # thread changes its current stream, before it waits for metadata.
+                compute_scope.enter_context(early_compute_stream(kernel_stream))
 
         coordinator = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rdma-proxy-iteration-coordinator")
         bind_routing = grouped_gemm.bind_routing
@@ -2615,33 +2621,38 @@ def run_proxy_with_concurrent_kernel(
                 # All GPU and peer readers of the previous generation have retired.
                 # Finish Python's optional checks before the native thread reuses A_idx.
                 torch.cuda.synchronize(cuda_device_id)
-                if early_metadata:
-                    if up_gemm_bind_thread == "coordinator":
-                        bind_request = Future()
-                    extents, elapsed = prepare_epoch(
-                        iteration, split_staging_wait=True, on_exchange_submitted=queue_coordinator_setup,
-                        on_metadata_installed=bind_request.set_result if bind_request is not None else None)
-                elif use_native_publication:
-                    extents, elapsed = prepare_epoch(iteration, on_exchange_submitted=queue_coordinator_setup)
-                else:
-                    extents, elapsed = prepare_epoch(iteration)
-                routing_times_ns.append(elapsed)
-                if can_launch_early and extents[1]:
-                    if use_native_publication:
-                        state = query_launch_state(iteration)
-                        armed = state == LOCAL_REQUESTED
-                        grew_slab = state == LOCAL_NEEDS_STORAGE
+                with ExitStack() as compute_scope:
+                    if early_metadata:
+                        if stream_during_exchange:
+                            on_submit = partial(queue_coordinator_setup, compute_scope)
+                        else:
+                            bind_request = Future()
+                            on_submit = queue_coordinator_setup
+                        extents, elapsed = prepare_epoch(
+                            iteration, split_staging_wait=True, on_exchange_submitted=on_submit,
+                            on_metadata_installed=bind_request.set_result if bind_request is not None else None)
+                    elif use_native_publication:
+                        extents, elapsed = prepare_epoch(iteration, on_exchange_submitted=queue_coordinator_setup)
                     else:
-                        armed_result = ctypes.c_int32()
-                        require_proxy_success(library, prepare_early(handle, iteration, int(kernel_stream.cuda_stream),
-                                                                      ctypes.byref(armed_result)), "ordering early up GEMM")
-                        armed = bool(armed_result.value)
-                    if armed or grew_slab:
-                        if armed:
-                            early_up_iteration = iteration
-                        # Keep the old runner's allocations through the setup-stream join.
-                        previous = down
-                        with early_compute_stream(kernel_stream):
+                        extents, elapsed = prepare_epoch(iteration)
+                    routing_times_ns.append(elapsed)
+                    if can_launch_early and extents[1]:
+                        if use_native_publication:
+                            state = query_launch_state(iteration)
+                            armed = state == LOCAL_REQUESTED
+                            grew_slab = state == LOCAL_NEEDS_STORAGE
+                        else:
+                            armed_result = ctypes.c_int32()
+                            require_proxy_success(library, prepare_early(handle, iteration, int(kernel_stream.cuda_stream),
+                                                                          ctypes.byref(armed_result)), "ordering early up GEMM")
+                            armed = bool(armed_result.value)
+                        if armed or grew_slab:
+                            if armed:
+                                early_up_iteration = iteration
+                            # Keep the old runner's allocations through the setup-stream join.
+                            previous = down
+                            if not stream_during_exchange:
+                                compute_scope.enter_context(early_compute_stream(kernel_stream))
                             if binding_job is None:
                                 bind_routing(*extents)
                             else:
@@ -2677,19 +2688,18 @@ def run_proxy_with_concurrent_kernel(
                                 if prepared is not None:
                                     prepared.exception()
                                 raise
-                        if prepared is not None:
-                            down, wave_views, reference_setup_ns = prepared.result()
+                    if stream_during_exchange and early_up_iteration is None:
+                        # Empty and inactive routes still bind their live extents once.
+                        bind_routing(*extents)
                 if coordinator_start is not None and not native_requested:
                     # This queued job will enter the ordinary payload barrier.
                     prepared = None
                     publication_marks = None
-                if prepared is None:
+                if prepared is not None:
+                    down, wave_views, reference_setup_ns = prepared.result()
+                else:
                     if binding_job is not None:
                         binding_job.result()
-                    elif early_metadata:
-                        # Empty or inactive split routes also refresh once on the compute stream.
-                        with torch.cuda.stream(kernel_stream):
-                            bind_routing(*extents)
                     down, wave_views, reference_setup_ns = refresh_runner(
                         iteration, down,
                         bind_extents=extents if early_up_iteration is None and not early_metadata else None)

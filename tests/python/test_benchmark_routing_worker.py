@@ -104,11 +104,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    fail_prepare=False, fail_up=False, fail_local=False, fail_bind=False, inactive_epoch=None,
                    inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False,
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
-                   fail_stats=False):
+                   fail_stats=False, fail_stream_entry=False):
         events, output = [], io.StringIO()
 
         def status(name):
             def status_call(*args):
+                if native_publication and name == "prepare":
+                    test.assertIs(current_stream(0), setup_stream)
                 events.append((name, *args[1:]))
                 return 0
             return status_call
@@ -220,6 +222,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
                         split_staging_wait=False, on_metadata_installed=None):
                 nonlocal epoch_installed, native_state
+                test.assertIs(current_stream(0), setup_stream)
                 epoch_installed = epoch
                 test.assertEqual(compute_extents, compute)
                 test.assertEqual(trace_route_views, trace_up_launch)
@@ -230,6 +233,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     events.append(("exchange-submitted", epoch))
                     on_exchange_submitted()
                     events.append(("exchange-wait", epoch))
+                    expected = stream if split_staging_wait and up_gemm_bind_thread == "submission" else setup_stream
+                    test.assertIs(current_stream(0), expected)
                 events.append(("install", epoch))
                 if epoch == fail_epoch:
                     raise RuntimeError("injected exchange failure")
@@ -274,6 +279,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 return self.stats
 
             def close(self, *, clean):
+                test.assertIs(current_stream(0), setup_stream)
                 events.append(("close", clean))
 
         class Up:
@@ -355,8 +361,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         @contextlib.contextmanager
         def use_stream(selected):
             previous = current_stream(0)
-            local.stream = selected
             main = threading.current_thread() is main_thread
+            if fail_stream_entry and epoch_installed == 1 and main and selected is stream:
+                events.append(("stream-entry-failed", epoch_installed))
+                raise RuntimeError("injected compute stream entry failure")
+            local.stream = selected
             if native_publication:
                 events.append(("enter-stream", main, selected.cuda_stream))
             try:
@@ -455,6 +464,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected exchange failure"))
             if fail_staging:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected staging failure"))
+            if fail_stream_entry:
+                stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected compute stream entry failure"))
             if fail_stats:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected stats conversion failure"))
             if fail_inter_epoch is not None:
@@ -804,7 +815,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertEqual(output.count("metadata_before_staging=0"), 1)
                 self.assertEqual(events.count(("enter-stream", False, 42)), 4 if thread == "coordinator" else 0)
                 self.assertEqual(output.count("publication_state_us="), 3)  # Nonempty native routes.
-                self.assertEqual(output.count("compute_stream_entry_us="), 2)  # Early launches.
+                self.assertEqual(output.count("compute_stream_entry_us="), 4 if thread == "submission" else 2)
                 self.assertEqual(output.count("format_metadata_stats_us="), 4)  # All refreshed split routes.
                 for epoch, rows in enumerate((3, 0, 2, 4), 1):
                     bind, staged, release, bound = (events.index(event) for event in (
@@ -815,6 +826,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                         self.assertLess(bind, staged)
                     else:
                         self.assertLess(release, bind)
+                        exchanged = events.index(("exchange-submitted", epoch))
+                        self.assertEqual(events[exchanged:bound].count(("enter-stream", True, 42)), 1)
+                        self.assertNotIn(("exit-stream", True, 42), events[exchanged:bound])
                     self.assertLess(release, bound)
                     if epoch in (1, 4):
                         request = events.index(("native-request", epoch))
@@ -834,21 +848,47 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     else:
                         self.assertLess(events.index(("up_end", epoch, 42)), formatted)
                         self.assertLess(events.index(("payload", epoch)), formatted)
+                        if thread == "submission":
+                            self.assertLess(events.index(("exit-stream", True, 42), bound),
+                                            events.index(("prepare", epoch)))
 
     def test_trace_separates_publication_query_stream_entry_and_stats(self):
         events, _ = self.run_worker(compute=True, early=True, native_publication=True, metadata_before_staging=True,
                                     rows_per_epoch=(1, 2), trace_up_launch=True, up_gemm_bind_thread="submission")
         expected = [
-            ("release", 1),
-            ("range-start", "meon/up/publication_state"), ("query-state", 1), ("range-end", "meon/up/publication_state"),
+            ("exchange-submitted", 1), ("range-end", "meon/up/coordinator_submit"),
             ("range-start", "meon/up/compute_stream_entry"), ("enter-stream", True, 42),
-            ("range-end", "meon/up/compute_stream_entry"), ("bind", 2),
+            ("range-end", "meon/up/compute_stream_entry"), ("exchange-wait", 1), ("install", 1), ("release", 1),
+            ("range-start", "meon/up/publication_state"), ("query-state", 1), ("range-end", "meon/up/publication_state"),
+            ("bind", 2),
             ("range-end", "meon/up/up_call"), ("range-start", "meon/up/format_metadata_stats"),
             ("read-stats", 1), ("range-end", "meon/up/format_metadata_stats"), ("exit-stream", True, 42),
         ]
         cursor = 0
         for event in expected:
             cursor = events.index(event, cursor) + 1
+        warm = events[events.index(("exchange-submitted", 1)):cursor]
+        self.assertEqual(warm.count(("enter-stream", True, 42)), 1)
+        self.assertEqual(warm.count(("exit-stream", True, 42)), 1)
+
+    def test_exchange_stream_entry_failure_retires_queued_coordinator(self):
+        for tracing in (False, True):
+            with self.subTest(tracing=tracing):
+                events, _ = self.run_worker(compute=True, early=True, native_publication=True, metadata_before_staging=True,
+                                            rows_per_epoch=(1, 2, 3), up_gemm_bind_thread="submission",
+                                            fail_stream_entry=True, trace_up_launch=tracing)
+                failed = events.index(("stream-entry-failed", 1))
+                self.assertLess(events.index(("exchange-submitted", 1)), failed)
+                if tracing:
+                    self.assertLess(events.index(("range-end", "meon/up/coordinator_submit"),
+                                                 events.index(("exchange-submitted", 1))), failed)
+                    self.assertLess(failed, events.index(("range-end", "meon/up/compute_stream_entry"), failed))
+                self.assertNotIn(("exchange-wait", 1), events)
+                self.assertNotIn(("prepare", 1), events)
+                self.assertNotIn(("payload", 1), events)
+                self.assertNotIn(("install", 2), events)
+                self.assertLess(failed, events.index(("join-stream",)))
+                self.assertIn(("close", False), events)
 
     def test_deferred_formatting_counts_toward_pipeline_but_ends_after_up_timestamp(self):
         from up_launch_timing import UpLaunchTiming
@@ -925,6 +965,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertEqual(events.count(("up",)), 1)
                 self.assertNotIn(("read-stats", 1), events)
                 self.assertIn(("close", False), events)
+                if thread == "submission":
+                    active = events[events.index(("exchange-submitted", 1)):events.index(("join-stream",))]
+                    self.assertEqual(active.count(("enter-stream", True, 42)), 1)
+                    self.assertEqual(active.count(("exit-stream", True, 42)), 1)
                 if "fail_staging" in failure:
                     self.assertNotIn(("native-request", 1), events)
                     if thread == "coordinator":
@@ -957,13 +1001,17 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         for tracing in (False, True):
             with self.subTest(tracing=tracing):
                 events, _ = self.run_worker(compute=True, early=True, native_publication=True,
-                                            rows_per_epoch=(1, 2), fail_up=True, trace_up_launch=tracing)
+                                            rows_per_epoch=(1, 2), fail_up=True, trace_up_launch=tracing,
+                                            up_gemm_bind_thread="submission")
                 self.assertIn(("bind-publication", 0), events)
                 requested = events.index(("native-request", 1))
                 cancelled = events.index(("cancel", 1))
                 self.assertLess(requested, cancelled)
                 self.assertLess(cancelled, events.index(("join-stream",)))
                 if tracing:
+                    # A backend with a single exchange wait enters only after arming.
+                    self.assertLess(events.index(("query-state", 1)),
+                                    events.index(("range-start", "meon/up/compute_stream_entry")))
                     self.assertLess(events.index(("range-end", "meon/up/up_call"), requested), cancelled)
 
     def test_blocking_cuda_launch_releases_the_coordinator_first(self):

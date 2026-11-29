@@ -693,7 +693,7 @@ bash scripts/run_node1_torchrun.sh "${args[@]}" --no-prepared-up-gemm --trace-up
 | `coordinator_submit_us` | Entry to return of the main thread's executor submission. The existing `local_publication_timing` line measures work on the coordinator thread. |
 | `up_call_us` | Entry to return of the up runner's launch call on the compute stream. |
 | `publication_state_us` | First native publication-state query for a nonempty refreshed route. The startup probe and the recheck after scatter slab growth are outside this interval. |
-| `compute_stream_entry_us` | Creation and entry of the submission thread's compute-stream context for an early launch. The range ends before binding or waiting for a coordinator bind. |
+| `compute_stream_entry_us` | Creating and entering the submission thread's up compute stream. With split staging and submission-thread binding this happens after the exchange is submitted on every refreshed route, including empty and inactive routes. Other early launches enter after arming or identifying scatter storage growth. |
 | `format_metadata_stats_us` | Formatting the split exchange's counters and timing dictionary after the up runner returns. Empty and inactive routes format their reports after completing the ordinary payload. |
 | `pre_key_us`, `plan_lookup_us` | Up call entry to the start of key construction, then key construction through the actual host plan-cache lookup. |
 | `plan_build_us`, `after_plan_us` | On a miss, lookup through insertion of the new plan, including any cold compilation. On a hit, build time is zero. The final span runs from the resolved plan through host return from the launch. |
@@ -853,7 +853,7 @@ bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_iterations=5 --trace-up-la
 bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_iterations=220 --log_level=warn
 ```
 
-Compare against meon `0869595` with submission-thread binding. Match node 0 GPUs and iterations 1–4 with `metadata_before_staging=1`, `up_gemm_bind_thread=submission` and `native_local_publication_growth=0`. Report 38's median gap from the end of `meon/metadata/release_staged_input` to the start of `meon/up/bind_routing` was 62.4 µs. The new `meon/up/publication_state` and `meon/up/compute_stream_entry` ranges measure two parts of that interval. `meon/up/format_metadata_stats` starts after `meon/up/up_call` ends, after the host submission timestamp and before the early path joins down preparation. The three ranges appear only with `--trace-up-launch`.
+Compare meon `9612b73` against `0869595` with submission-thread binding. Match node 0 GPUs and iterations 1–4 with `metadata_before_staging=1`, `up_gemm_bind_thread=submission` and `native_local_publication_growth=0`. Report 38's median gap from the end of `meon/metadata/release_staged_input` to the start of `meon/up/bind_routing` was 62.4 µs. On `9612b73`, the `meon/up/publication_state` and `meon/up/compute_stream_entry` ranges measured two parts of that interval. `meon/up/format_metadata_stats` starts after `meon/up/up_call` ends, after the host submission timestamp and before the early path joins down preparation. The three ranges appear only with `--trace-up-launch`.
 
 The two prelaunch ranges add host tracing overhead to the release-to-bind measurement. To compare GPU milestones with the same instrumentation on both revisions, capture both with the same Nsight settings and omit `--trace-up-launch` on both.
 
@@ -867,6 +867,33 @@ ctest --test-dir build/mock --output-on-failure
 cmake --build build/exchange-host -j4
 ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
+#### Overlapping compute-stream entry after H800 report 39
+
+Deploy the updated `python/rdma_proxy_worker.py` on both hosts with the report 39 workload, native libraries and QuACK checkout. Compare against meon `9612b73`, with `--prepared-up-gemm --up-gemm-bind-thread=submission` on both revisions. Set `launcher` to the matching node script and use the profiling section's `args` array. [Workload arguments](#profiling-up-gemm-submission-after-h800-report-29) · [Checked run](#timing-the-release-to-bind-gap-after-h800-report-38)
+
+```bash
+bind_args=(--prepared-up-gemm --up-gemm-bind-thread=submission)
+# Use the same Nsight capture settings for both five-iteration comparisons.
+bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_iterations=5 --trace-up-launch --log_level=warn
+bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_iterations=5 --log_level=warn
+# Measure throughput outside Nsight and retain both nodes' logs.
+bash "$launcher" "${args[@]}" "${bind_args[@]}" --num_iterations=220 --log_level=warn
+```
+
+In the traced run, `meon/up/compute_stream_entry` should appear once per refreshed route on the submission thread, between the end of `meon/up/coordinator_submit` and the start of `meon/metadata/collect_route_views`. On a nonempty active route, staging release still precedes the publication-state query, routing bind and up call. In report 39, stream entry took a median 38.7 µs inside the 64.9 µs release-to-bind interval. The earlier interval from coordinator submission returning to route-view collection was at least 220 µs in each of the 32 observations.
+
+Use the captures without `--trace-up-launch` for the GPU timing comparison. Pair node 0 GPUs and iterations 1–4 and measure from each GPU's local staging-graph end. Report 39's traced medians were 128.7 µs to the first local descriptor upload, 142.7 µs to local prefix completion, 202.0 µs to the first outbound staged NVLink copy, 305.2 µs to up-kernel start and 1,147.8 µs to the first usable peer prefix. The local-prefix-to-kernel median was 163.2 µs. Check that the kernel starts earlier while forwarding and the first usable peer prefix keep pace. For throughput, discard the first 20 iterations and compare the median and p95 of the remaining per-iteration maxima across all 16 ranks.
+
+Host checks used arm64 macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and Debug builds. The worker tests exercise the stream selected during exchange, binding and launch, restoration for fallback and failed iterations, and cancellation of setup queued before a failed stream entry. Both launchers accepted the checked, traced, timing and throughput arguments for all 16 rank mappings in worker dry runs. Numerical validation and latency measurements for this change remain pending on the two H800 nodes.
+
+```bash
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
 ```
 
 #### Up-GEMM gather table reuse

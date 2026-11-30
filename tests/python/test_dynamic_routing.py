@@ -110,7 +110,7 @@ class DynamicRoutingTests(unittest.TestCase):
 
     def test_initial_dynamic_reserve_and_fixed_output_shape(self):
         with self.up_runner_factory() as make_up:
-            for extents, live_rows, capacity_rows in (((128, 4), 256, 260), (None, 512, 512)):
+            for extents, live_rows, capacity_rows in (((128, 4), 256, 320), (None, 512, 512)):
                 with self.subTest(extents=extents):
                     up = make_up(activation=None, routing_extents=extents)
                     self.assertEqual(up.output.shape, (live_rows, 16))
@@ -175,7 +175,7 @@ class DynamicRoutingTests(unittest.TestCase):
             up = make_up(activation="swiglu", routing_extents=(63, 3), sm_count=12)
             trace = UpLaunchTiming(SimpleNamespace(range=lambda _: nullcontext()))
             launch = trace.timed("up_call", partial(up.launch, plan_observer=trace.mark))
-            for epoch, extents in enumerate(((63, 3), (64, 1), (1, 0), (60, 6), (70, 2))):
+            for epoch, extents in enumerate(((63, 3), (79, 1), (1, 0), (60, 6), (80, 2))):
                 if epoch:
                     up.bind_routing(*extents)
                 launch()
@@ -245,17 +245,17 @@ class DynamicRoutingTests(unittest.TestCase):
             up.launch()
             self.assertEqual(len(launches), 2)
             self.assertEqual([index.numel() for index in up.a_idx], [1, 1])
-            up.bind_routing(70, 2)
+            up.bind_routing(80, 2)
             up.launch()
             self.assertEqual(factory.call_count, 2)
             self.assertEqual(reads, [64, 1])
             self.assertIs(launches[-1][0], up.work_table)
             self.assertIs(launches[-1][1], up.output)
-            self.assertEqual(up.output.shape[0], 140)
+            self.assertEqual(up.output.shape[0], 160)
             for index, storage in zip(up.a_idx, up.index_storage):
-                self.assertEqual(index.shape, (70,))
+                self.assertEqual(index.shape, (80,))
                 self.assertEqual(index.data_ptr(), storage.data_ptr())
-            self.assertEqual(reads, [64, 1, 70])
+            self.assertEqual(reads, [64, 1, 80])
 
             first_launch()
             self.assertEqual(launches[-1][0].shape[0], 3)
@@ -286,7 +286,7 @@ class DynamicRoutingTests(unittest.TestCase):
 
         with patch.object(torch.Tensor, "new_empty", limited_allocation):
             up.bind_routing(128, 4)
-            self.assertEqual(requested, [(260, 16), (256, 16)])
+            self.assertEqual(requested, [(320, 16), (256, 16)])
             self.assertEqual(up.output.shape, (256, 16))
             bindings = ("output_storage", "output", "work_table", "a_idx", "route_weights", "route_weights_stacked")
             previous = {name: getattr(up, name) for name in bindings}

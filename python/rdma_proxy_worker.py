@@ -572,8 +572,8 @@ class GroupedGemmRunner:
         output_rows = source_index_rows * source_count
         storage = self.output_storage
         if output_rows > storage.shape[0]:
-            # One extra row per 64 live rows per source absorbs small routing fluctuations.
-            spare_per_source = (source_index_rows + 63) // 64
+            # Reserve one extra row per four live rows in each source.
+            spare_per_source = (source_index_rows + 3) // 4
             capacity_rows = min(source_index_rows + spare_per_source, max_source_rows) * source_count
             try:
                 storage = storage.new_empty((capacity_rows, storage.shape[1]))

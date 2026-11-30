@@ -49,7 +49,7 @@ On the split benchmark staging path, each rank retains its iteration timestamps 
 
 With dynamic routing, up-GEMM sizes its output from the longest active source
 index list, since all source lists use the same padded length. At startup and
-on growth, the worker reserves an extra 1/64 of that length per source, rounded
+on growth, the worker reserves an extra 1/4 of that length per source, rounded
 up and capped at the source index capacity. If the reservation runs out of GPU
 memory, the worker retries with the required size. QuACK receives a view sized
 to the current route on every iteration.

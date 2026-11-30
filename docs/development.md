@@ -174,6 +174,10 @@ For the H800 timing check, rerun the same two-node dynamic routing workload.
 On each GPU, compare the steady-state interval from the final routing-index
 upload to the kernel that zeros the combine row counts. Look for a
 `cudaMalloc` when the required up-output rows exceed the reserved capacity.
+In a host replay of H800 report 45, the 25% reserve covered all 32 steady
+routes on node 0. GPU 0's initial capacity was 5,199 rows per source, above
+the 4,261 needed in iteration 2. On the two H800 nodes, compare staging-gather
+end to up-kernel start and check for allocation inside `meon/up/bind_routing`.
 
 To check threaded CPU scatter staging on the host, run these commands from the meon root.
 

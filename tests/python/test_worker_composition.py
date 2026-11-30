@@ -185,7 +185,8 @@ class CompositionCudaTests(unittest.TestCase):
             self.skipTest("pooled up GEMM requires Hopper")
         for preparation in ("gpu", "threaded"):
             with self.subTest(preparation=preparation):
-                self._composition(128, 4, policy="distinct", preparation=preparation, pooled=True)
+                self._composition(128, 4, policy="distinct", preparation=preparation, pooled=True,
+                                  prepared_pool=preparation == "threaded")
 
     def test_end_of_iteration_reset_preserves_weighted_composition(self):
         for preparation in ("gpu", "per-batch", "deferred", "threaded"):
@@ -205,7 +206,9 @@ class CompositionCudaTests(unittest.TestCase):
     def test_hopper_drains_early_up_with_empty_descriptors(self):
         if self.arch != 9:
             self.skipTest("requires Hopper")
-        self._composition(128, 4, cancel_up=True)
+        for pooled in (False, True):
+            with self.subTest(pooled=pooled):
+                self._composition(128, 4, cancel_up=True, pooled=pooled, prepared_pool=pooled)
 
     def test_hopper_reuses_packed_down_wave_schedule(self):
         if self.arch != 9:
@@ -215,7 +218,8 @@ class CompositionCudaTests(unittest.TestCase):
 
     def _composition(self, tile_m, sm_count, policy=None, preparation="gpu",
                      publication_default=False, up_sm_counts=None, output_reset="before-down",
-                     pooled=False, defer_wave_schedule=False, external_waves=False, cancel_up=False):
+                     pooled=False, defer_wave_schedule=False, external_waves=False, cancel_up=False,
+                     prepared_pool=False):
         torch = self.torch
         single_upload = preparation in ("deferred", "threaded")
         root = Path(os.environ.get("QUACK_ROOT", PYTHON_DIR.parents[1] / "quack_for_communication_overlap"))
@@ -283,22 +287,39 @@ class CompositionCudaTests(unittest.TestCase):
             num_experts=2, output_dimension=intermediate, activation="swiglu",
             tile_m=tile_m, tile_n=tile_n, tile_k=None, cluster_m=cluster_m,
             max_swizzle_size=1, quack_root=root,
+            routing_extents=(capacity, len(rows)) if prepared_pool else None,
+            prepared_up_gemm=True if prepared_pool else None,
             sm_count=None if up_sm_counts is None else up_sm_counts[0])
+        expert_counts = [sum(values[expert] for values in counts) for expert in range(2)]
+        routes = sum(expert_counts)
+        def pooled_reference(descriptors):
+            logical = validation.route_metadata(up, routes)
+            indices = torch.tensor([source * input_rows + token for _, source, token in logical],
+                                   dtype=torch.int32, pin_memory=True)
+            table4 = torch.tensor([[r[0], sum(r[2::2]), sum(r[3::2]), r[1]] for r in descriptors],
+                                  dtype=torch.int32, pin_memory=True)
+            return indices, table4
+
+        if pooled:
+            pinned_indices, pinned_pooled = pooled_reference(rows)
+            flat_indices[:routes].copy_(pinned_indices)
+            pooled_table.copy_(pinned_pooled)
         if cancel_up:
             # Warm with valid rows, then poison the table. A cancelled launch
             # consumes empty ranges in every descriptor and leaves all output intact.
             up.launch()
             up.output.fill_(17)
-            table.fill_(-12345)
+            active_table = pooled_table if pooled else table
+            active_table.fill_(-12345)
             ready.zero_()
             consumer, publisher = torch.cuda.Stream(), torch.cuda.Stream()
-            empty_rows = torch.zeros(table.shape, dtype=torch.int32, pin_memory=True)
+            empty_rows = torch.zeros(active_table.shape, dtype=torch.int32, pin_memory=True)
             final = torch.tensor([len(rows)], dtype=torch.int32, pin_memory=True)
             torch.cuda.synchronize()
             with torch.cuda.stream(consumer):
                 up.launch()
             with torch.cuda.stream(publisher):
-                table.copy_(empty_rows, non_blocking=True)
+                active_table.copy_(empty_rows, non_blocking=True)
                 ready.copy_(final, non_blocking=True)
             consumer.synchronize()
             self.assertTrue(torch.all(up.output == 17).item())
@@ -326,20 +347,6 @@ class CompositionCudaTests(unittest.TestCase):
             self.assertEqual(status, cuda.CUresult.CUDA_SUCCESS)
             return int(pointer)
 
-        expert_counts = [sum(values[expert] for values in counts) for expert in range(2)]
-        routes = sum(expert_counts)
-        def pooled_reference(descriptors):
-            logical = validation.route_metadata(up, routes)
-            indices = torch.tensor([source * input_rows + token for _, source, token in logical],
-                                   dtype=torch.int32, pin_memory=True)
-            table4 = torch.tensor([[r[0], sum(r[2::2]), sum(r[3::2]), r[1]] for r in descriptors],
-                                  dtype=torch.int32, pin_memory=True)
-            return indices, table4
-
-        if pooled:
-            pinned_indices, pinned_pooled = pooled_reference(rows)
-            flat_indices[:routes].copy_(pinned_indices)
-            pooled_table.copy_(pinned_pooled)
         down = worker.DownProjectionRunner(torch, up, expert_counts, options,
                                            trace_configure=configure_trace, reuse_identity_indices=defer_wave_schedule)
         if preparation != "gpu":

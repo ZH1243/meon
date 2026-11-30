@@ -491,8 +491,11 @@ class ActivationCliTests(unittest.TestCase):
             result = self.run_cli(*options, flag)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn(flag, result.stdout.splitlines()[-1])
-        invalid = self.run_cli(*options, "--prepared-up-gemm", "--pooled-up-gemm")
-        self.assertIn("requires dynamic Hopper multi-buffer SwiGLU", invalid.stderr)
+        pooled = self.run_cli(*options, "--prepared-up-gemm", "--pooled-up-gemm")
+        self.assertEqual(pooled.returncode, 0, pooled.stderr)
+        self.assertIn("--router_pooled_up_gemm_enabled=true", pooled.stdout)
+        invalid = self.run_cli(*options, "--prepared-up-gemm", "--no-dynamic-routing")
+        self.assertIn("requires dynamic Hopper SwiGLU", invalid.stderr)
         self.assertNotEqual(invalid.returncode, 0)
 
     def test_up_gemm_bind_thread_is_a_worker_option(self):

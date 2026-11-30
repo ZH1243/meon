@@ -84,14 +84,20 @@ class DynamicRoutingTests(unittest.TestCase):
             up.bind_routing(capacity + 1, 1)
 
     @contextmanager
-    def up_runner_factory(self, **quack_modules):
+    def up_runner_factory(self, pooled=False, **quack_modules):
         torch = self.torch
         if torch is None:
             self.skipTest("requires PyTorch")
         buffers = worker.TorchDeviceBuffers(torch, 0, node_rank=0, local_gpu_index=0)
+        if pooled:
+            pool = torch.empty(512, 8, dtype=torch.bfloat16)
+            buffers.tensors[(worker.DEVICE_BUFFER_INPUT_POOL, -1, -1, -1)] = pool
+            buffers.tensors[(worker.DEVICE_BUFFER_POOLED_A_IDX, -1, -1, -1)] = torch.empty(512, dtype=torch.int32)
+            buffers.tensors[(worker.DEVICE_BUFFER_POOLED_GATHER_TABLE, -1, -1, -1)] = torch.empty(8, 4, dtype=torch.int32)
         for source in range(2):
             buffers.tensors[(worker.DEVICE_BUFFER_ROUTER_A_IDX, -1, 0, source)] = torch.empty(256, dtype=torch.int32)
-            buffers.tensors[(worker.DEVICE_BUFFER_NVLINK_RECEIVE, -1, 0, source)] = torch.empty(256, 8, dtype=torch.bfloat16)
+            buffers.tensors[(worker.DEVICE_BUFFER_NVLINK_RECEIVE, -1, 0, source)] = (
+                pool.narrow(0, source * 256, 256) if pooled else torch.empty(256, 8, dtype=torch.bfloat16))
         buffers.tensors[(worker.DEVICE_BUFFER_GATHER_TABLE, -1, -1, -1)] = torch.empty(8, 6, dtype=torch.int32)
         buffers.tensors[(worker.DEVICE_BUFFER_GATHER_READY_ROWS, -1, -1, -1)] = torch.zeros(1, dtype=torch.int32)
         modules = {"quack.gemm": SimpleNamespace(gemm=None),
@@ -203,9 +209,59 @@ class DynamicRoutingTests(unittest.TestCase):
                 make_up(activation="swiglu", routing_extents=(3, 1)).launch()
                 with self.assertRaisesRegex(RuntimeError, "updated QuACK"):
                     make_up(activation="swiglu", routing_extents=(3, 1), prepared_up_gemm=True)
-            with self.assertRaisesRegex(ValueError, "dynamic Hopper multi-buffer"):
+            with self.assertRaisesRegex(ValueError, "dynamic Hopper SwiGLU"):
                 make_up(activation="swiglu", routing_extents=None, prepared_up_gemm=True)
             self.assertEqual(eager.call_count, 2)
+
+    def test_prepared_pool_rebinds_flat_rows_and_replays_wide_descriptors(self):
+        eager, launch = Mock(), Mock()
+
+        def make_plan(pool, weights, *, A_idx, gather_work_table, gather_work_table_ready,
+                      postact_out, config, sm_count):
+            self.assertEqual((pool.shape[0], A_idx.numel(), gather_work_table.shape[1], sm_count),
+                             (512, 512, 4, 12))
+            def bind(extent, work):
+                return SimpleNamespace(indices=(A_idx[:extent],), table=gather_work_table[:work],
+                                       output=postact_out[:extent], launch=launch)
+            return SimpleNamespace(bind_launch=bind)
+
+        factory = Mock(side_effect=make_plan)
+        module = "quack.hopper_swiglu_gather"
+        with self.up_runner_factory(pooled=True, **{
+            "quack.gemm_interface": SimpleNamespace(gemm_act=eager),
+            module: SimpleNamespace(HopperSwiGLUGatherPlan=SimpleNamespace(from_pooled=factory)),
+        }) as make_up:
+            up = make_up(activation="swiglu", routing_extents=(3, 2), sm_count=12, prepared_up_gemm=True)
+            for i, (rows, work) in enumerate(((3, 2), (4, 1), (1, 0), (7, 3))):
+                if i:
+                    up.bind_routing(rows, work)
+                self.assertEqual(factory.call_count, 1 if rows <= 4 else 2)
+                self.assertNotIn("a_idx", up.__dict__)
+                self.assertEqual((up.pooled_a_idx.shape[0], up.output.shape[0]), (2 * rows, 2 * rows))
+                self.assertEqual((up.pooled_work_table.shape, up.work_table.shape), ((work, 4), (work, 6)))
+                self.assertEqual(up.pooled_a_idx.data_ptr(), up.pooled_index_storage.data_ptr())
+                launch.reset_mock()
+                eager.reset_mock()
+                up.launch()
+                self.assertEqual(launch.call_count, int(bool(work)))
+                eager.assert_not_called()
+                up.launch(pooled=False)
+                if work:
+                    args, kwargs = eager.call_args
+                    self.assertIs(args[0], up.x_buffers)
+                    self.assertIs(kwargs["gather_work_table"], up.work_table)
+                    self.assertIs(kwargs["gather_work_table_ready"], up.ready_rows)
+                    self.assertIs(kwargs["postact_out"], up.output)
+                    self.assertEqual([x.numel() for x in kwargs["A_idx"]], [rows, rows])
+                else:
+                    eager.assert_not_called()
+            # A checkout with multi-buffer-only plans can still launch pooled work eagerly.
+            with patch.dict(sys.modules, {module: SimpleNamespace(HopperSwiGLUGatherPlan=object)}):
+                up = make_up(activation="swiglu", routing_extents=(3, 2))
+                up.launch()
+                self.assertIs(eager.call_args[0][0], up.x_pool)
+                with self.assertRaisesRegex(RuntimeError, "updated QuACK"):
+                    make_up(activation="swiglu", routing_extents=(3, 2), prepared_up_gemm=True)
 
     def test_prepared_launch_defers_logical_indices_until_a_consumer_reads_them(self):
         reads, launches = [], []

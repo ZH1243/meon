@@ -2126,12 +2126,18 @@ void CudaBuffers::cancel_early_up(uint64_t iteration) {
     // A failed submission may have copied descriptors before failing to
     // publish their prefix. Drain that DMA before touching its pinned source.
     synchronize_cuda_stream(router_notification_publication_stream_, config_.mock_mode);
-    const auto offset = early_up_visible_rows_ * p.table_row_bytes;
-    const auto bytes = (p.table_rows - early_up_visible_rows_) * p.table_row_bytes;
-    // A valid Hopper multi-buffer row with expert zero and empty ranges
-    // reads no payload and has zero output rows. Keep all visible rows intact.
-    std::memset(static_cast<uint8_t*>(p.host_table.ptr) + offset, 0, bytes);
-    upload_publication_range(p.host_table, p.device_table, offset, bytes);
+    // Both descriptor formats encode expert zero and an empty M range with
+    // all zeros. No cancelled row reads indices or writes output. The pooled
+    // kernel polls the same prefix, so complete both uploads before releasing it.
+    const auto clear_suffix = [&](CpuPinnedBuffer& host, GpuBuffer& device, std::size_t row_bytes) {
+        const auto offset = early_up_visible_rows_ * row_bytes;
+        const auto bytes = (p.table_rows - early_up_visible_rows_) * row_bytes;
+        std::memset(static_cast<uint8_t*>(host.ptr) + offset, 0, bytes);
+        upload_publication_range(host, device, offset, bytes);
+    };
+    clear_suffix(p.host_table, p.device_table, p.table_row_bytes);
+    if (config_.router_pooled_up_gemm_enabled)
+        clear_suffix(p.host_pooled_table, p.device_pooled_table, 4 * sizeof(int32_t));
     write_gather_ready_rows(static_cast<int32_t>(p.table_rows));
     synchronize_cuda_stream(router_notification_publication_stream_, config_.mock_mode);
     early_up_visible_rows_ = p.table_rows;
@@ -2403,8 +2409,8 @@ void CudaBuffers::ingest_router_notification_completion_locked(
 // The scheduler has selected the batch using only visible receive rows. Its
 // packed interval is unique within the iteration (including across experts),
 // so DMA can read this pinned span while later selections fill other spans.
-void CudaBuffers::publish_pooled_batch(std::size_t expert, const std::vector<int32_t>& ranges,
-                                       std::size_t batch_tokens, std::size_t first_row) {
+void CudaBuffers::stage_pooled_batch(std::size_t expert, const std::vector<int32_t>& ranges,
+                                     std::size_t batch_tokens, std::size_t first_row) {
     auto& publication = router_notification_publication_buffers_;
     std::size_t packed_begin = 0;
     for (std::size_t j = 0; j < router_computation_buffer_indices_.size(); ++j)
@@ -2425,12 +2431,32 @@ void CudaBuffers::publish_pooled_batch(std::size_t expert, const std::vector<int
         row[2] = static_cast<int32_t>(packed_begin + batch_tokens);
         row[3] = static_cast<int32_t>(g) * publication.group_size;
     }
-    // Both copies precede even the first per-entry ready write on this stream.
+}
+
+void CudaBuffers::upload_pooled_batches(std::size_t first_row, std::size_t row_count) {
+    auto& publication = router_notification_publication_buffers_;
+    const auto groups = publication.n_groups_per_m_cluster;
+    const auto* table = static_cast<const int32_t*>(publication.host_pooled_table.ptr);
+    const auto stop = first_row + row_count;
     if (first_row == 0) record_router_computation_start();
-    upload_publication_range(publication.host_pooled_a_idx, publication.device_pooled_a_idx,
-                             packed_begin * sizeof(int32_t), batch_tokens * sizeof(int32_t));
+
+    // N groups repeat one packed M range. Join touching, initialized ranges
+    // in this publication only. Other experts may have unpublished gaps.
+    for (auto r = first_row; r < stop;) {
+        const auto begin = table[4 * r + 1];
+        auto end = table[4 * r + 2];
+        r += groups;
+        while (r < stop && table[4 * r + 1] == end) {
+            end = table[4 * r + 2];
+            r += groups;
+        }
+        upload_publication_range(publication.host_pooled_a_idx, publication.device_pooled_a_idx,
+                                 begin * sizeof(int32_t), (end - begin) * sizeof(int32_t));
+        ++publication.pooled_index_uploads;
+    }
     upload_publication_range(publication.host_pooled_table, publication.device_pooled_table,
-                             first_row * 4 * sizeof(int32_t), groups * 4 * sizeof(int32_t));
+                             first_row * 4 * sizeof(int32_t), row_count * 4 * sizeof(int32_t));
+    ++publication.pooled_table_uploads;
 }
 
 std::size_t
@@ -2513,8 +2539,12 @@ CudaBuffers::schedule_ready_computation_batches_for_expert_locked(
         // committed host-table prefixes on its worker outside this hot path.
         if (cpu_scatter_device_ && !cpu_scatter_active_bytes_)
             prepare_cpu_scatter_batch(ranges.data());
-        if (config_.router_pooled_up_gemm_enabled)
-            publish_pooled_batch(expert, ranges, batch_tokens, scheduler.published_rows);
+        if (config_.router_pooled_up_gemm_enabled) {
+            stage_pooled_batch(expert, ranges, batch_tokens, scheduler.published_rows);
+            // Per-entry publication can expose the first N group inside the loop below.
+            if (flush_per_entry)
+                upload_pooled_batches(scheduler.published_rows, publication.n_groups_per_m_cluster);
+        }
 
         for (std::size_t n_group = 0;
              n_group < publication.n_groups_per_m_cluster; ++n_group) {
@@ -2596,6 +2626,8 @@ void CudaBuffers::schedule_router_notification_completions_locked() {
         config_.nvlink_forward_notification_flush_per_entry_enabled;
     const auto new_rows = schedule_ready_computation_batches_locked(flush_per_entry);
     if (new_rows != 0 && !flush_per_entry) {
+        if (config_.router_pooled_up_gemm_enabled)
+            upload_pooled_batches(first_new_row, new_rows);
         flush_router_notification_publication_range(
             first_new_row *
                 router_notification_publication_buffers_.table_row_bytes,
@@ -2613,6 +2645,8 @@ CudaBuffers::router_notification_scheduling_diagnostics() const {
     result.scheduling_passes = scheduler.scheduling_passes;
     result.table_flush_count = publication.table_flush_count;
     result.ready_rows_publication_count = publication.ready_rows_publication_count;
+    result.pooled_index_uploads = publication.pooled_index_uploads;
+    result.pooled_table_uploads = publication.pooled_table_uploads;
     const auto groups = publication.n_groups_per_m_cluster;
     if (!groups || !publication.host_table.ptr) return result;
     const auto* table = static_cast<const int32_t*>(publication.host_table.ptr);

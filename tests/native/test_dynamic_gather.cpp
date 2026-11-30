@@ -170,8 +170,8 @@ static void check_gather_table_reuse(ProxyConfig config) {
     }
 }
 
-static void check_cancelled_staged_completion(ProxyConfig config, bool per_entry) {
-    config.router_pooled_up_gemm_enabled = false;
+static void check_cancelled_staged_completion(ProxyConfig config, bool per_entry, bool pooled) {
+    config.router_pooled_up_gemm_enabled = pooled;
     config.nvlink_forward_notification_flush_per_entry_enabled = per_entry;
     CudaBuffers buffers(config);
     buffers.initialize();
@@ -180,6 +180,10 @@ static void check_cancelled_staged_completion(ProxyConfig config, bool per_entry
     const auto words = pub.table_rows * pub.table_width;
     std::fill_n(static_cast<int32_t*>(pub.host_table.ptr), words, -17);
     std::fill_n(static_cast<int32_t*>(pub.device_table.ptr), words, -31);
+    if (pooled) {
+        std::fill_n(static_cast<int32_t*>(pub.host_pooled_table.ptr), 4 * pub.table_rows, -17);
+        std::fill_n(static_cast<int32_t*>(pub.device_pooled_table.ptr), 4 * pub.table_rows, -31);
+    }
     if (!buffers.prepare_early_up(0, 1)) throw std::runtime_error("expected an armed gather");
     buffers.begin_router_notification_iteration(0, true);
     buffers.process_router_notification_completion(0, 0, 0, 0, 2);
@@ -198,6 +202,12 @@ static void check_cancelled_staged_completion(ProxyConfig config, bool per_entry
     assert(*ready == 3 && buffers.router_computation_scheduler_state().published_rows == 1);
     assert(std::equal(cancelled.begin(), cancelled.end(), table_words));
     assert(std::equal(cancelled.begin(), cancelled.end(), static_cast<const int32_t*>(pub.host_table.ptr)));
+    if (pooled) {
+        const std::array<int32_t, 12> expected{0, 0, 2, 0};  // Visible local batch, then empty ranges.
+        buffers.cancel_early_up(0);
+        assert(std::equal(expected.begin(), expected.end(), static_cast<const int32_t*>(pub.device_pooled_table.ptr)));
+        assert(std::equal(expected.begin(), expected.end(), static_cast<const int32_t*>(pub.host_pooled_table.ptr)));
+    }
 }
 
 struct TestRecords {
@@ -338,7 +348,8 @@ int main(int argc, char** argv) try {
     } else {
         check_mock_gather(config);
         check_gather_table_reuse(config);
-        for (bool per_entry : {false, true}) check_cancelled_staged_completion(config, per_entry);
+        for (bool pooled : {false, true})
+            for (bool per_entry : {false, true}) check_cancelled_staged_completion(config, per_entry, pooled);
         TestRecords records;
         check_borrowed_upload(config, records);
     }

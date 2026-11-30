@@ -65,6 +65,8 @@ static void check_stream(int nodes, bool per_entry) {
     const auto id = [&](int source, int row) { return source * 11 + row; };
     for (int iteration = 0; iteration < 2; ++iteration) {
         buffers.begin_router_notification_iteration(iteration);
+        const auto index_uploads = pub.pooled_index_uploads;
+        const auto table_uploads = pub.pooled_table_uploads;
         assert(*ready == 0);
         std::fill_n(pool, sources * 11, -1.0f);
         const auto notify = [&](int source, int start, int end) {
@@ -111,10 +113,52 @@ static void check_stream(int nodes, bool per_entry) {
         }
         expected.insert(expected.end(), {id(a, 1), id(b, 6), id(c, 3)});
         check(expected, 6);
+        // The last two adjacent M ranges share one upload in aggregated mode.
+        assert(pub.pooled_index_uploads - index_uploads == (per_entry ? 3u : 2u));
+        assert(pub.pooled_table_uploads - table_uploads == (per_entry ? 3u : 2u));
     }
+}
+
+static void check_disjoint_packed_ranges() {
+    ProxyConfig config;
+    config.mock_mode = config.router_routing_enabled = config.nvlink_forwarding_enabled = true;
+    config.nvlink_forward_completion_notifications_enabled = config.router_pooled_up_gemm_enabled = true;
+    config.num_nodes = config.num_gpus_per_node = 1;
+    config.router_num_experts = config.router_top_k = 2;
+    config.num_tokens = 8;
+    config.expert_gemm_m_tile = 2;
+    config.expert_gemm_dimension = config.expert_gemm_n_tile = config.token_dimension = 1;
+    CudaBuffers buffers(config);
+    buffers.initialize();
+    RouterExpertMetadata m;
+    m.destination_node_rank = m.destination_gpu_index = m.source_node_rank = m.source_gpu_index = 0;
+    m.num_nodes = m.num_gpus_per_node = 1;
+    m.num_experts = m.experts_per_gpu = m.top_k = 2;
+    m.first_global_expert = 0;
+    m.num_tokens = 8;
+    m.expert_offsets = {0, 4, 8};
+    m.expert_token_indices = {0, 1, 6, 7, 0, 1, 2, 3};
+    buffers.install_expert_metadata(std::move(m));
+    const auto& pub = buffers.router_notification_publication_buffers();
+    auto* device = static_cast<int32_t*>(pub.device_pooled_a_idx.ptr);
+    std::fill_n(device, 8, -1);
+    std::fill_n(static_cast<int32_t*>(pub.host_pooled_a_idx.ptr), 8, -2);
+    buffers.begin_router_notification_iteration(0);
+    buffers.ingest_router_notification_completion(0, 0, 0, 0, 4);
+    assert(pub.pooled_index_uploads == 0 && pub.pooled_table_uploads == 0);
+    buffers.schedule_router_notification_completions(0);
+    const std::array<int32_t, 8> partial{0, 1, -1, -1, 0, 1, 2, 3};
+    assert(std::equal(partial.begin(), partial.end(), device));
+    assert(pub.pooled_index_uploads == 2 && pub.pooled_table_uploads == 1);
+    assert(*static_cast<const int32_t*>(pub.device_ready_rows.ptr) == 3);
+    buffers.process_router_notification_completion(0, 0, 0, 4, 4);
+    const std::array<int32_t, 8> complete{0, 1, 6, 7, 0, 1, 2, 3};
+    assert(std::equal(complete.begin(), complete.end(), device));
+    assert(pub.pooled_index_uploads == 3 && pub.pooled_table_uploads == 2);
 }
 
 int main() {
     for (int nodes : {1, 2})
         for (bool per_entry : {false, true}) check_stream(nodes, per_entry);
+    check_disjoint_packed_ranges();
 }

@@ -910,8 +910,7 @@ void Proxy::run() {
 bool Proxy::prepare_early_up(uint64_t iteration, uintptr_t stream) {
     if (!initialized_ || routing_failed_ || routing_iteration_ != iteration || iteration_prepared_)
         throw std::runtime_error("early up launch requires an installed, unprepared route");
-    if (!has_split_benchmark_route(iteration) || config_.expert_gemm_device_capacity != 9 ||
-        config_.router_pooled_up_gemm_enabled)
+    if (!has_split_benchmark_route(iteration) || config_.expert_gemm_device_capacity != 9)
         return false;
     if (!local_router_input_staged_)
         throw std::runtime_error("early up requires benchmark staging completion");
@@ -920,7 +919,7 @@ bool Proxy::prepare_early_up(uint64_t iteration, uintptr_t stream) {
 
 bool Proxy::native_local_publication_supported() const {
     return config_.router_benchmark_metadata_enabled && config_.router_local_input_early_ready_enabled &&
-        config_.expert_gemm_device_capacity == 9 && !config_.router_pooled_up_gemm_enabled &&
+        config_.expert_gemm_device_capacity == 9 &&
         !config_.router_weighted_contributions_enabled;
 }
 
@@ -7454,6 +7453,8 @@ void Proxy::wait_for_forwarding_iteration(uint64_t iteration) {
                     " policy=", config_.nvlink_forward_notification_scheduling_mode,
                     " scheduling_passes=", d.scheduling_passes,
                     " table_flush_count_total=", d.table_flush_count,
+                    " pooled_index_uploads_total=", d.pooled_index_uploads,
+                    " pooled_table_uploads_total=", d.pooled_table_uploads,
                     " ready_publications_total=", d.ready_rows_publication_count,
                     " m_clusters=", d.m_clusters, " expert_runs=", d.expert_runs,
                     " max_consecutive_m_clusters=", d.max_consecutive_m_clusters,

@@ -104,6 +104,8 @@ struct RouterNotificationPublicationBuffers {
     // metadata rows, and successfully enqueued/copied metadata transfers.
     uint64_t table_flush_count{0};
     uint64_t ready_rows_publication_count{0};
+    uint64_t pooled_index_uploads{0};
+    uint64_t pooled_table_uploads{0};
     std::atomic<uint64_t> cpu_scatter_packed_rows{0};
     // Ready-publication count observed when the last deferred packing began.
     std::atomic<uint64_t> cpu_scatter_pack_ready_publication_count{0};
@@ -157,6 +159,8 @@ struct RouterNotificationSchedulingDiagnostics {
     std::size_t max_consecutive_m_clusters{0};
     uint64_t table_flush_count{0};
     uint64_t ready_rows_publication_count{0};
+    uint64_t pooled_index_uploads{0};
+    uint64_t pooled_table_uploads{0};
 };
 
 struct NvlinkReceiveBuffer {
@@ -360,8 +364,9 @@ private:
         bool flush_per_entry);
     std::size_t schedule_ready_computation_batches_locked(bool flush_per_entry);
     void schedule_router_notification_completions_locked();
-    void publish_pooled_batch(std::size_t expert, const std::vector<int32_t>& ranges,
-                              std::size_t batch_tokens, std::size_t first_row);
+    void stage_pooled_batch(std::size_t expert, const std::vector<int32_t>& ranges,
+                            std::size_t batch_tokens, std::size_t first_row);
+    void upload_pooled_batches(std::size_t first_row, std::size_t row_count);
     void record_router_computation_start();
     void upload_publication_range(const CpuPinnedBuffer& host, GpuBuffer& device,
                                   std::size_t offset, std::size_t bytes);

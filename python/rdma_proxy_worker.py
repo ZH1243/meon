@@ -317,7 +317,7 @@ class GroupedGemmRunner:
     """Launch QuACK's readiness-gated up GEMM on the proxy's receive storage."""
 
     empty_epoch = False
-    _prepared_plan_type = None
+    _prepared_plan_factory = None
     _prepared_plan = None
     _prepared_launch = None
     _prepared_binding = None
@@ -509,22 +509,24 @@ class GroupedGemmRunner:
         if self.x_pool is not None:
             self.pooled_index_storage = self.pooled_a_idx
             self.pooled_table_storage = self.pooled_work_table
+        pooled = self.x_pool is not None
         supports_plan = (routing_extents is not None and self.device_capacity == 9
-                         and self.activation == "swiglu" and self.x_pool is None
-                         and len(self.x_buffers) > 1 and first_x.numel() > 0)
+                         and self.activation == "swiglu" and (pooled or len(self.x_buffers) > 1)
+                         and first_x.numel() > 0)
         if prepared_up_gemm and not supports_plan:
-            raise ValueError("--prepared-up-gemm requires dynamic Hopper multi-buffer SwiGLU")
+            raise ValueError("--prepared-up-gemm requires dynamic Hopper SwiGLU gather")
         if supports_plan and prepared_up_gemm is not False:
             try:
                 from quack.hopper_swiglu_gather import HopperSwiGLUGatherPlan
             except ModuleNotFoundError as error:
                 if error.name != "quack.hopper_swiglu_gather":
                     raise
-                if prepared_up_gemm:
-                    raise RuntimeError("--prepared-up-gemm requires an updated QuACK checkout "
-                                       "selected with --quack-root or QUACK_ROOT") from error
             else:
-                self._prepared_plan_type = HopperSwiGLUGatherPlan
+                self._prepared_plan_factory = (getattr(HopperSwiGLUGatherPlan, "from_pooled", None)
+                                               if pooled else HopperSwiGLUGatherPlan)
+            if prepared_up_gemm and self._prepared_plan_factory is None:
+                raise RuntimeError("--prepared-up-gemm requires an updated QuACK checkout for the "
+                                   "selected gather layout. Set --quack-root or QUACK_ROOT.")
         if routing_extents is not None:
             self.bind_routing(*routing_extents)
         self.transposed_weights = self.weights.transpose(1, 2)
@@ -535,7 +537,6 @@ class GroupedGemmRunner:
         self.max_swizzle_size = max_swizzle_size
         from quack.gemm_config import cta_tile_shape_m
         self.cta_tile_m = cta_tile_shape_m(tile_m, cluster_m, self.device_capacity)
-        pooled = self.x_pool is not None
         input_shape = self.x_pool.shape if pooled else first_x.shape
         index_shape = self.pooled_a_idx.shape if pooled else first_a_idx.shape
         table_shape = self.pooled_work_table.shape if pooled else work_table.shape
@@ -548,7 +549,7 @@ class GroupedGemmRunner:
             f"active_sources={source_pairs} X={tuple(input_shape)} "
             f"A_idx={tuple(index_shape)} W={tuple(self.weights.shape)} "
             f"output={tuple(self.output.shape)} table={tuple(table_shape)} pooled_up_gemm={pooled} "
-            f"prepared_up_gemm={self._prepared_plan_type is not None} "
+            f"prepared_up_gemm={self._prepared_plan_factory is not None} "
             f"prepared_up_launch_binding={self._prepared_binding is not None}",
             flush=True,
         )
@@ -556,6 +557,9 @@ class GroupedGemmRunner:
     @cached_property
     def a_idx(self):
         """Logical per-source views for down scatter and validation of the current route."""
+        if self.x_pool is not None:
+            rows = self.output.shape[0] // len(self.index_storage)
+            return tuple(index[:rows] for index in self.index_storage)
         return self._prepared_binding.indices
 
     def bind_routing(self, source_index_rows, table_rows):
@@ -582,17 +586,24 @@ class GroupedGemmRunner:
                     raise
                 storage = storage.new_empty((output_rows, storage.shape[1]))
 
-        if self._prepared_plan_type is not None:
+        pooled = self.x_pool is not None
+        if self._prepared_plan_factory is not None:
             plan = self._prepared_plan
             if plan is None or storage is not self.output_storage:
-                plan = self._prepared_plan_type(
-                    self.x_buffers, self.weights, A_idx=self.index_storage,
-                    gather_work_table=self.table_storage, gather_work_table_ready=self.ready_rows,
+                plan = self._prepared_plan_factory(
+                    self.x_pool if pooled else self.x_buffers, self.weights,
+                    A_idx=self.pooled_index_storage if pooled else self.index_storage,
+                    gather_work_table=self.pooled_table_storage if pooled else self.table_storage,
+                    gather_work_table_ready=self.ready_rows,
                     postact_out=storage, config=self.activation_config, sm_count=self.sm_count)
             bind_launch = getattr(plan, "bind_launch", None)
             if bind_launch is not None:
-                binding = bind_launch(source_index_rows, table_rows)
+                binding = bind_launch(output_rows if pooled else source_index_rows, table_rows)
                 table, output, launch = binding.table, binding.output, binding.launch
+                if pooled:
+                    self.pooled_a_idx, = binding.indices
+                    self.pooled_work_table = table
+                    table = self.table_storage[:table_rows]
                 self._prepared_binding = binding
                 self.__dict__.pop("a_idx", None)
             else:
@@ -603,13 +614,13 @@ class GroupedGemmRunner:
             table = self.table_storage[:table_rows]
             output = storage[:output_rows]
             self.a_idx = indices
+            if pooled:
+                self.pooled_a_idx = self.pooled_index_storage[:output_rows]
+                self.pooled_work_table = self.pooled_table_storage[:table_rows]
         self.route_weights, self.route_weights_stacked = weights, stacked_weights
         self.output_storage, self.output = storage, output
         self.work_table = table
         self.empty_epoch = table_rows == 0
-        if self.x_pool is not None:
-            self.pooled_a_idx = self.pooled_index_storage[:output_rows]
-            self.pooled_work_table = self.pooled_table_storage[:table_rows]
 
     def launch(self, *, pooled: bool | None = None, plan_observer=None) -> None:
         if pooled is None:
@@ -618,7 +629,7 @@ class GroupedGemmRunner:
             raise ValueError("pooled launch requires a pooled receive allocation")
         if self.empty_epoch:
             return
-        if self._prepared_launch is not None and not pooled:
+        if self._prepared_launch is not None and pooled == (self.x_pool is not None):
             self._prepared_launch(plan_observer=plan_observer)
             return
         x = self.x_pool if pooled else self.x_buffers
@@ -2420,7 +2431,7 @@ def run_proxy_with_concurrent_kernel(
         # gather publication. Older/eager runners can allocate or wait on CUDA.
         can_launch_early = (
             prepare_early is not None and cancel_early is not None and benchmark_metadata is not None
-            and capacity == 9 and not down_options.pooled_up_gemm
+            and capacity == 9
             and os.environ.get("CUDA_LAUNCH_BLOCKING") != "1"
             and (down is None or (down_schedule is not None and async_scatter is not None
                                   and down.kernel_options.external_scatter_addresses
@@ -3008,7 +3019,7 @@ def main() -> int:
                         help="record host up-GEMM submission and QuACK plan-cache timings and NVTX ranges, "
                              "including benchmark publication-state queries, stream entry and statistics formatting")
     parser.add_argument("--prepared-up-gemm", action=argparse.BooleanOptionalAction, default=None,
-                        help="reuse the QuACK host plan for dynamic Hopper multi-buffer SwiGLU "
+                        help="reuse the QuACK host plan for dynamic Hopper SwiGLU gather "
                              "(default: automatic when the selected QuACK supports it)")
     parser.add_argument("--up-gemm-bind-thread", choices=("coordinator", "submission"), default="coordinator",
                         help="thread that binds refreshed up-GEMM views with split benchmark staging "
@@ -3107,9 +3118,9 @@ def main() -> int:
             raise ValueError("--trace-up-launch requires --concurrent-kernel")
         if args.prepared_up_gemm and not args.concurrent_kernel:
             raise ValueError("--prepared-up-gemm requires --concurrent-kernel")
-        if args.prepared_up_gemm and (args.grouped_gemm_activation != "swiglu" or args.pooled_up_gemm
+        if args.prepared_up_gemm and (args.grouped_gemm_activation != "swiglu"
                                       or args.gemm_arch == "blackwell" or args.dynamic_routing is False):
-            raise ValueError("--prepared-up-gemm requires dynamic Hopper multi-buffer SwiGLU")
+            raise ValueError("--prepared-up-gemm requires dynamic Hopper SwiGLU gather")
         if args.up_sm_count is not None and not args.concurrent_kernel:
             raise ValueError("--up-sm-count requires --concurrent-kernel")
         validate_up_sm_count(args.up_sm_count, args.expert_gemm_cluster_m)

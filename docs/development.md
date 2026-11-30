@@ -347,7 +347,8 @@ To compare with report 19, rebuild `rdma_cpu_proxy_shared` and update the worker
 For comparison with H800 report 20, rebuild the shared library and update the Python
 worker on both nodes. Use the same launch arguments. Confirm `early_up_launch=1`
 in each nonempty steady iteration's `benchmark_metadata` line. This path requires
-Hopper multi-buffer up-GEMM, direct benchmark indices and early local readiness.
+Hopper up-GEMM, direct benchmark indices and early local readiness. Both
+multi-buffer and pooled gathers support this path.
 When running down and combine, it also requires deferred QuACK down setup,
 native threaded scatter and wave scheduling, and asynchronous combine maps.
 Empty routes, iteration zero, older libraries and synchronous CUDA launches (`CUDA_LAUNCH_BLOCKING=1`) use the ordinary launch path.
@@ -1066,6 +1067,63 @@ bash scripts/run_node1_torchrun.sh --num_tokens=1024 --num_iterations=3 --check-
 ```
 
 Each launcher should exit successfully, and every worker should print `Projection numerical checks passed: iteration=2`. The two-node run also checks the reverse RDMA path and prints `RDMA return transport check: PASSED`.
+
+## Pooled early publication on H800
+
+Report 48 used the pooled kernel with ordinary host dispatch. The following checks exercise the prepared pooled kernel, native early publication and batched pooled uploads on that workload. On both hosts, use the updated meon checkout, point `QUACK_ROOT` at the updated QuACK checkout, and rebuild the native library. The single-GPU checks cover repeated bindings, a polling kernel released with empty descriptors, and weighted projection and combine.
+
+```bash
+export QUACK_ROOT="${QUACK_ROOT:-$PWD/../quack_for_communication_overlap}"
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j8
+(cd "$QUACK_ROOT" && CUDA_VISIBLE_DEVICES=0 python -m pytest -q tests/test_gemm_gather_table.py -k prepared)
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=tests/python python -m unittest \
+    test_worker_composition.CompositionCudaTests.test_hopper_drains_early_up_with_empty_descriptors \
+    test_worker_composition.CompositionCudaTests.test_pooled_hopper_weighted_streamed_composition
+```
+
+Set `launcher=scripts/run_node0_torchrun.sh` on node 0 and `launcher=scripts/run_node1_torchrun.sh` on node 1. Run each matching command together. The first run checks the projections, metadata and return path with 1,024 tokens. Capture the second with the same Nsight Systems options and GPU metrics as report 48.
+
+```bash
+args=(--token_dimension=7168 --nvlink_forward_prepared_batch_chunks=32
+      --grouped-gemm-m-tile=128 --grouped-gemm-n-tile=256 --grouped-gemm-output-dimension=2048
+      --grouped-gemm-max-swizzle-size=1 --down-tile-m=192 --down-tile-n=128 --down-cluster-m=1
+      --down-max-swizzle-size=4 --down-sm-count=124 --intra-node-combine-ctas=8
+      --cpu-scatter-preparation --cpu-scatter-publication=threaded --router_local_input_early_ready_enabled=true
+      --nvlink_forward_notification_scheduling_mode=complete_round --down-output-reset=end-of-iteration
+      --nvlink_return_local_batch_sync_enabled=true --completion_timeout_ms=600000 --return-token-timeout=600
+      --dynamic-routing --benchmark-metadata-exchange --inter-node-combine-ctas=132 --log_level=warn
+      --prepared-up-gemm --up-gemm-bind-thread=submission)
+timing=(--num_tokens=8192 --no-check-return-token-results --no-check-intra-node-combine
+        --no-check-rdma-return-token-results --no-check-inter-node-combine --no-benchmark-metadata-validation)
+
+bash "$launcher" "${args[@]}" --pooled-up-gemm --num_tokens=1024 --num_iterations=3 \
+    --check-projections --check-intra-node-combine --check-inter-node-combine \
+    --check-return-token-results --check-rdma-return-token-results --benchmark-metadata-validation
+bash "$launcher" "${args[@]}" "${timing[@]}" --pooled-up-gemm --num_iterations=5 \
+    --trace-up-launch --benchmark-ready-up-gemm
+
+for layout in --no-pooled-up-gemm --pooled-up-gemm; do
+    bash "$launcher" "${args[@]}" "${timing[@]}" "$layout" --num_iterations=30
+done
+```
+
+On a refreshed, nonempty route look for `early_up_launch=1`, `native_local_publication=1` and, once the plan is warm, `plan_cache=prepared`. In Nsight Systems, compare local staging completion to the first positive ready write and to up-kernel start on the same GPU. Compare Tensor Active over the same part of the live kernel in each trace. The final all-ready replay times both kernels on identical input. For end-to-end performance use the untraced runs and compare the median of the slowest rank's pipeline time per iteration across both nodes, excluding iteration zero.
+
+For copy counts, repeat the traced run with `--nvlink_forward_notification_scheduling_diagnostics=true --log_level=info` appended. Subtract consecutive `pooled_table_uploads_total` and `pooled_index_uploads_total` values on the same rank. GPU 0 in report 48 iteration 2 issued 522 pooled metadata copies for 261 M batches. With the same 17 positive prefixes, the new descriptor count would be 17. The index count depends on the adjacent packed spans available in those prefixes.
+
+Host verification used a Debug mock build on Apple M1 Max, macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The meon native suite passed 47 tests and skipped six CUDA tests. The three routing and gather regressions also passed under ThreadSanitizer. The Python suite ran 150 tests with eight skips. The metadata exchange suites passed ten native and 38 Python tests. QuACK's Hopper communication benchmark passed its three host tests and skipped two GPU tests. Both node launchers accepted the four runs above in worker dry runs for all 16 rank mappings. Hopper numerical results and two-node timings require the target hardware.
+
+```bash
+cmake --build build/mock -j 6
+ctest --test-dir build/mock --output-on-failure
+cmake --build build/return-maps-tsan --target test_benchmark_routing test_dynamic_gather test_pooled_gather -j6
+ctest --test-dir build/return-maps-tsan -R '^test_(benchmark_routing|dynamic_gather|pooled_gather)$' --output-on-failure
+OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+ctest --test-dir build/exchange-host --output-on-failure
+ROUTER_METADATA_BENCH_LIBRARY="$PWD/build/exchange-cpu/librouter_metadata_bench.dylib" PYTHONDONTWRITEBYTECODE=1 \
+    /Users/zhuhao/opt/anaconda3/bin/python3 -m unittest discover -s benchmarks/router_metadata_exchange -p test_benchmark.py -v
+(cd "$QUACK_ROOT" && PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests -p test_hopper_communication_bench.py -v)
+```
 
 ## Pooled up GEMM on H200
 

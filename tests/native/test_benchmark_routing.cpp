@@ -57,6 +57,7 @@ struct Rank {
     std::vector<std::unique_ptr<uint8_t[]>> allocations;
     uint8_t* send{};
     uint8_t* rdma_receive{};
+    uint8_t* pool{};
     std::array<uint8_t*, nodes*gpus> inputs{};
     std::array<int32_t*, nodes*gpus> device_indices{};
     std::array<std::array<int32_t, experts_per_gpu+1>, nodes*gpus> offsets{};
@@ -221,6 +222,13 @@ void wait_for_staged_descriptor(const Rank& rank, int epoch, int source) {
                 for (int slot = 0; slot < nodes*gpus; ++slot)
                     if (ranges[2*slot+1] - ranges[2*slot] != (slot == source ? 1 : 0))
                         throw std::runtime_error("early gather descriptor selected the wrong staged source");
+                if (rank.pool) {
+                    const auto* pooled = static_cast<const int32_t*>(pub.device_pooled_table.ptr) + 4*row;
+                    const auto* flat = static_cast<const int32_t*>(pub.device_pooled_a_idx.ptr);
+                    if (pooled[2] != pooled[1] + 1 || flat[pooled[1]] !=
+                        source * tokens + rank.indices[source].at(ranges[2*source]))
+                        throw std::runtime_error("early pooled prefix preceded its flat source index");
+                }
             }
             if (!std::all_of(rank.inputs[source], rank.inputs[source] + row_bytes, [&](uint8_t byte) {
                     return byte == payload_value(epoch, source, 1); }))
@@ -794,7 +802,7 @@ void check_cancelled_publication(Rank& rank, int gpu, bool publish_local, bool g
 }
 
 void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = false, bool batch_sync = false,
-         bool early_rdma = true) {
+         bool early_rdma = true, bool pooled = false) {
     ProxyConfig config;
     config.num_nodes = nodes;
     config.num_gpus_per_node = gpus;
@@ -802,6 +810,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
     config.token_dimension = row_bytes / dtype_size(config.dtype);
     config.num_iterations = 4;
     config.mock_mode = true;
+    config.router_pooled_up_gemm_enabled = pooled;
     config.fill_test_data = config.validate_data = false;
     config.router_routing_enabled = config.router_dynamic_routing_enabled = true;
     config.router_benchmark_metadata_enabled = config.router_local_input_staging_enabled = true;
@@ -837,10 +846,15 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         rank.proxy = std::make_unique<Proxy>(config);
         rank.proxy->set_external_device_buffer_allocator([&rank, gpu](const DeviceBufferAllocationRequest& r) {
             const auto source = r.source_node_rank*gpus + r.source_gpu_index;
+            if (rank.pool && r.kind == DeviceBufferKind::kRdmaReceive)
+                return rank.rdma_receive = rank.pool + (r.peer_rank*gpus + gpu)*tokens*row_bytes;
+            if (rank.pool && r.kind == DeviceBufferKind::kNvlinkReceive)
+                return rank.inputs.at(source) = rank.pool + source*tokens*row_bytes;
             if (r.kind == DeviceBufferKind::kNvlinkReceive && source == gpus + gpu)
                 return rank.inputs[source] = rank.rdma_receive;
             rank.allocations.emplace_back(std::make_unique<uint8_t[]>(r.bytes));
             auto* ptr = rank.allocations.back().get();
+            if (r.kind == DeviceBufferKind::kInputPool) rank.pool = ptr;
             if (r.kind == DeviceBufferKind::kRdmaSend) rank.send = ptr;
             if (r.kind == DeviceBufferKind::kRdmaReceive) rank.rdma_receive = ptr;
             if (r.kind == DeviceBufferKind::kNvlinkReceive) rank.inputs.at(source) = ptr;
@@ -1068,4 +1082,5 @@ int main() {
     run(true, false, true, false, false, false);
     run(true, false, true, true);
     run(true, false, true, true, true);
+    run(true, false, true, true, true, true, /*pooled=*/true);
 }

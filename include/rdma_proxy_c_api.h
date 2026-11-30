@@ -379,9 +379,9 @@ RDMA_PROXY_C_API int rdma_proxy_retire_borrowed_benchmark_routing(RdmaProxyHandl
 RDMA_PROXY_C_API int rdma_proxy_get_routing_extents(
     RdmaProxyHandle* handle, uint64_t* indices_per_source, uint64_t* table_rows);
 
-/* On a refreshed, nonempty Hopper multi-buffer route with split publication,
- * reset the gather prefix and enqueue a wait on compute_stream. Set armed to 1
- * on success, or 0 when ordinary prepare_iteration is required. Call once after
+/* On a refreshed, nonempty Hopper route with split publication (multi-buffer
+ * or pooled), reset the gather prefix and enqueue a wait on compute_stream.
+ * Set armed to 1 on success or 0 when ordinary prepare_iteration is required. Call once after
  * install and before scatter configuration/prepare. The embedder must have
  * retired the previous GPU readers. On failure after arming, cancel before
  * joining the polling kernel. A cancelled iteration is only valid for teardown. */

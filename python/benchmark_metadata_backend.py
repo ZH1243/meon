@@ -479,6 +479,8 @@ class BenchmarkMetadataBackend:
                 counters = self.session.wait()
             exchanged = time.perf_counter_ns()
             if trace_route_views:
+                if split:
+                    self.torch.cuda.nvtx.mark("meon/metadata/ready")
                 with self.torch.cuda.nvtx.range("meon/metadata/collect_route_views"):
                     record, host = self._collect_route_views(iteration)
             else:

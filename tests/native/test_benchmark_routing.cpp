@@ -20,6 +20,14 @@ using namespace rdma_proxy;
 
 namespace rdma_proxy {
 struct BenchmarkRoutingTestAccess {
+    static std::pair<uint64_t, uint64_t> forward_completions(const Proxy& proxy) {
+        std::pair<uint64_t, uint64_t> counts{};
+        for (const auto& worker : proxy.peers_.at(0).workers) {
+            counts.first += worker->send_completions();
+            counts.second += worker->send_marker_completions();
+        }
+        return counts;
+    }
     static uint64_t completed_local_iterations(const Proxy& proxy) {
         return proxy.local_router_forwarding_completed_iterations_.load();
     }
@@ -785,7 +793,8 @@ void check_cancelled_publication(Rank& rank, int gpu, bool publish_local, bool g
         throw std::runtime_error("failed to release only the unpublished suffix");
 }
 
-void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = false, bool batch_sync = false) {
+void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = false, bool batch_sync = false,
+         bool early_rdma = true) {
     ProxyConfig config;
     config.num_nodes = nodes;
     config.num_gpus_per_node = gpus;
@@ -797,6 +806,9 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
     config.router_routing_enabled = config.router_dynamic_routing_enabled = true;
     config.router_benchmark_metadata_enabled = config.router_local_input_staging_enabled = true;
     config.router_benchmark_metadata_validation_enabled = validate;
+    config.router_benchmark_early_forward_rdma_enabled = early_rdma;
+    config.nvlink_forward_prepared_nvtx_enabled = prepared;
+    config.num_qps_per_peer = prepared ? 2 : 1;
     config.router_local_input_early_ready_enabled = split_transport;
     if (prepared && split_transport) config.nvlink_forward_notification_scheduling_mode = "complete_round";
     config.router_num_experts = nodes*gpus*experts_per_gpu;
@@ -841,6 +853,10 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
     for (int epoch = 0; epoch < 3; ++epoch) {
         std::atomic<int> finished_consumers{0};
         const bool hold_remote = prepared && split_transport && epoch == 2;
+        const bool send_before_staging = hold_remote && early_rdma && atomic_ring && !batch_sync;
+        std::array<std::pair<uint64_t, uint64_t>, gpus> before;
+        for (int gpu = 0; gpu < gpus; ++gpu)
+            before[gpu] = BenchmarkRoutingTestAccess::forward_completions(*ranks[gpu].proxy);
         std::atomic<int> installed{0};
         int peer_fd = -1;
         std::unique_ptr<IterationControlChannel> peer;
@@ -851,6 +867,15 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             // Every mock payload WR copies directly into the registered receive slice.
             for (auto& rank : ranks) std::memset(rank.rdma_receive, 0xee, tokens * row_bytes);
         }
+        const auto exchange = [&](const std::string& phase) {
+            const auto suffix = " gpu=0 iteration=" + std::to_string(epoch);
+            if (peer->exchange(phase + " rank=1" + suffix, 10000) != phase + " rank=0" + suffix)
+                throw std::runtime_error("wrong same-index iteration marker");
+        };
+        const auto release_peer = [&] {
+            exchange("iteration_start");
+            done_reply = std::async(std::launch::async, [&] { exchange("iteration_done"); });
+        };
         on_all_gpus([&](int gpu) {
             std::function<void()> after_install, before_staging;
             if (hold_remote && gpu != gpus - 1) after_install = [&] { ++installed; };
@@ -872,22 +897,34 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                             !std::all_of(ranks[2].inputs[1], ranks[2].inputs[1] + row_bytes,
                                          [](uint8_t byte) { return byte == 0xee; }))
                             throw std::runtime_error("peer copy or gather prefix preceded the last staged receiver");
+                        if (send_before_staging) {
+                            expect_error([&] { ranks.back().proxy->finish_run(); });
+                            release_peer();
+                            for (int i = 0; i < gpus; ++i) {
+                                while (BenchmarkRoutingTestAccess::forward_completions(*ranks[i].proxy).first ==
+                                       before[i].first) {
+                                    if (std::chrono::steady_clock::now() >= deadline)
+                                        throw std::runtime_error("forward RDMA waited for staging or down preparation");
+                                    std::this_thread::yield();
+                                }
+                                if (ranks[i].rdma_receive[0] != payload_value(epoch, i, 0))
+                                    throw std::runtime_error("early RDMA used the wrong source row");
+                            }
+                            if (ranks.back().proxy->router_computation_scheduler_state().iteration_initialized ||
+                                ranks[2].proxy->router_computation_scheduler_state().published_rows)
+                                throw std::runtime_error("early RDMA landing exposed unready gather rows");
+                        }
                     };
                     after_install = [&] {
                         // GPU 7 has installed its native binding but has not entered payload preparation.
                         // GPU 1 must now reach GPU 2 while GPU 0's remote start reply is still withheld.
                         wait_for_staged_descriptor(ranks[2], epoch, 1);
+                        if (send_before_staging) return;
                         for (const auto& rank : ranks)
                             if (!std::all_of(rank.rdma_receive, rank.rdma_receive + tokens * row_bytes,
                                              [](uint8_t byte) { return byte == 0xee; }))
                                 throw std::runtime_error("payload RDMA write preceded the remote start reply");
-                        const auto exchange = [&](const std::string& phase) {
-                            const auto suffix = " gpu=0 iteration=" + std::to_string(epoch);
-                            if (peer->exchange(phase + " rank=1" + suffix, 10000) != phase + " rank=0" + suffix)
-                                throw std::runtime_error("wrong same-index iteration marker");
-                        };
-                        exchange("iteration_start");
-                        done_reply = std::async(std::launch::async, [exchange] { exchange("iteration_done"); });
+                        release_peer();
                     };
                 }
             }
@@ -895,6 +932,14 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                                     finished_consumers, after_install, before_staging);
         });
         if (done_reply.valid()) done_reply.get();
+        uint64_t remote_chunks = 0;
+        for (int token = 0; token < tokens; ++token) remote_chunks += destination_node(epoch, token) == 1;
+        for (int i = 0; i < gpus; ++i) {
+            const auto after = BenchmarkRoutingTestAccess::forward_completions(*ranks[i].proxy);
+            if (after.first - before[i].first != remote_chunks ||
+                after.second - before[i].second != static_cast<uint64_t>(config.num_qps_per_peer))
+                throw std::runtime_error("incorrect number of forward data writes or QP markers");
+        }
         if (!epoch) {
             const auto state = ranks[0].proxy->native_local_publication_state(epoch);
             if (state != (split_transport ? RDMA_PROXY_LOCAL_UNBOUND : RDMA_PROXY_LOCAL_INACTIVE))
@@ -951,11 +996,17 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             }
         }
     }
+    std::unique_ptr<IterationControlChannel> withheld_peer;
+    int withheld_fd = -1;
     if (batch_sync) {
         // Release a staging round from ordinary preparation on eight empty destinations,
         // then shut down with the remote phase still closed.
         ranks[0].proxy->retire_borrowed_benchmark_routing(2);
+        withheld_peer = BenchmarkRoutingTestAccess::attach_peer(*ranks[0].proxy, withheld_fd);
         for (auto& rank : ranks) check_empty_device_indices(rank, 3, true);
+        pollfd waiting{withheld_fd, POLLIN, 0};
+        if (::poll(&waiting, 1, 5000) != 1 || !(waiting.revents & POLLIN))
+            throw std::runtime_error("early transport did not start on the empty route");
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         for (const auto& rank : ranks) {
             while (BenchmarkRoutingTestAccess::completed_local_iterations(*rank.proxy) != 4) {
@@ -967,14 +1018,36 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
     } else {
         check_final_borrowed_install(ranks[1], 3, {tokens}, false, validate ? "invalid token index" : nullptr);
         check_final_borrowed_install(ranks[2], 3, {0}, true, "device index slot disagrees");
+        std::unique_ptr<IterationControlChannel> wrong_peer;
+        int wrong_fd;
+        if (prepared && split_transport && early_rdma)
+            wrong_peer = BenchmarkRoutingTestAccess::attach_peer(*ranks[3].proxy, wrong_fd);
         check_empty_device_indices(ranks[3], 3, split_transport);
+        if (wrong_peer) {
+            const auto before = BenchmarkRoutingTestAccess::forward_completions(*ranks[3].proxy);
+            if (wrong_peer->exchange("iteration_start rank=1 gpu=3 iteration=2", 5000) !=
+                    "iteration_start rank=0 gpu=3 iteration=3")
+                throw std::runtime_error("missing start request for failed generation");
+            try {
+                ranks[3].proxy->run_iteration_payload(3);
+                throw std::logic_error("coordinator accepted stale peer acknowledgement");
+            } catch (const std::runtime_error& e) {
+                if (std::string(e.what()).find("expected peer marker") == std::string::npos) throw;
+            }
+            expect_error([&] { ranks[3].proxy->run_iteration_payload(3); });
+            if (BenchmarkRoutingTestAccess::forward_completions(*ranks[3].proxy) != before)
+                throw std::runtime_error("failed startup posted forward work");
+        }
         if (split_transport) {
             check_cancelled_publication(ranks[5], 5, false);
             check_cancelled_publication(ranks[6], 6, true, prepared);
         }
         check_final_borrowed_install(ranks[4], 3, {1, 0}, false, validate ? "not monotonic" : nullptr);
     }
+    const auto shutdown_start = std::chrono::steady_clock::now();
     on_all_gpus([&](int gpu) { ranks[gpu].proxy->shutdown(); });
+    if (withheld_peer && std::chrono::steady_clock::now() - shutdown_start >= std::chrono::seconds(5))
+        throw std::runtime_error("shutdown waited for an abandoned peer handshake");
     expect_error([&] { (void)ranks[0].proxy->router_expert_metadata_for_source(0, 0); });
     for (int gpu : {0, 1}) {
         ranks[gpu].poison_source_route();
@@ -992,6 +1065,7 @@ int main() {
     for (bool prepared : {false, true}) run(prepared, true, false);
     run(false, true, true);
     run(true, false, true);
+    run(true, false, true, false, false, false);
     run(true, false, true, true);
     run(true, false, true, true, true);
 }

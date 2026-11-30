@@ -484,6 +484,8 @@ private:
     uint64_t router_computation_timing_iteration_{0};
     mutable std::mutex expert_token_heads_mutex_;
     RouterComputationSchedulerState router_computation_scheduler_state_;
+    enum class RemotePrefixTrace { Off, WaitingForRows, ReadyToPublish };
+    RemotePrefixTrace remote_prefix_trace_{RemotePrefixTrace::Off};
     std::vector<std::size_t> router_computation_buffer_indices_;
 };
 

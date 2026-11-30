@@ -420,6 +420,10 @@ class ProviderTests(unittest.TestCase):
                 options = {"on_metadata_installed": bind} if callback else {"split_staging_wait": True}
                 expected = ["metadata", "install", "extents"]
                 if callback:
+                    p.torch = MagicMock()
+                    p.torch.cuda.nvtx.mark.side_effect = step
+                    options["trace_route_views"] = True
+                    expected.insert(1, "meon/metadata/ready")
                     expected.append("bind")
                 expected.extend(("staging", "release"))
                 if failure:

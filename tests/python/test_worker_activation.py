@@ -55,6 +55,7 @@ class CommunicationOnlyCliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             options = shlex.split(result.stdout)
             self.assertIn("--gemm-arch=auto", options)
+            self.assertIn("--router_benchmark_early_forward_rdma_enabled=true", options)
             self.assertIn(f"--library={ROOT}/build-hopper/librdma_cpu_proxy.so", options)
             self.assertNotIn("--down-pingpong", options)
 

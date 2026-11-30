@@ -153,10 +153,13 @@ int remaining_ms(ControlClock::time_point deadline) {
     return static_cast<int>(std::min<int64_t>(ms, std::numeric_limits<int>::max()));
 }
 
-void wait_control_fd(int fd, short events, ControlClock::time_point deadline) {
+void wait_control_fd(int fd, short events, ControlClock::time_point deadline,
+                     const std::atomic<bool>* cancelled = nullptr) {
     for (;;) {
+        if (cancelled && cancelled->load()) throw std::runtime_error("iteration control exchange cancelled");
         pollfd descriptor{fd, events, 0};
-        int rc = ::poll(&descriptor, 1, remaining_ms(deadline));
+        const int remaining = remaining_ms(deadline);
+        int rc = ::poll(&descriptor, 1, cancelled ? std::min(remaining, 10) : remaining);
         if (rc > 0) return; // recv/send/SO_ERROR diagnoses HUP/ERR.
         if (rc < 0 && errno != EINTR) throw std::runtime_error("control TCP poll failed");
     }
@@ -232,14 +235,15 @@ int open_control_fd(const PeerAddress& peer, uint16_t listen_port, bool client,
     return socket.release();
 }
 
-void receive_control_bytes(int fd, void* data, std::size_t bytes, ControlClock::time_point deadline) {
+void receive_control_bytes(int fd, void* data, std::size_t bytes, ControlClock::time_point deadline,
+                           const std::atomic<bool>* cancelled) {
     auto* ptr = static_cast<char*>(data);
     while (bytes) {
         remaining_ms(deadline);
         const auto n = ::recv(fd, ptr, bytes, 0);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            wait_control_fd(fd, POLLIN, deadline);
+            wait_control_fd(fd, POLLIN, deadline, cancelled);
             continue;
         }
         if (n <= 0) throw std::runtime_error("control TCP peer disconnected or receive failed");
@@ -248,7 +252,8 @@ void receive_control_bytes(int fd, void* data, std::size_t bytes, ControlClock::
     }
 }
 
-void send_control_frame(int fd, const std::string& payload, ControlClock::time_point deadline) {
+void send_control_frame(int fd, const std::string& payload, ControlClock::time_point deadline,
+                        const std::atomic<bool>* cancelled) {
     auto length = host_to_be64(payload.size());
     iovec parts[] = {{&length, sizeof(length)}, {const_cast<char*>(payload.data()), payload.size()}};
     msghdr message{};
@@ -264,7 +269,7 @@ void send_control_frame(int fd, const std::string& payload, ControlClock::time_p
         const auto n = ::sendmsg(fd, &message, flags);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            wait_control_fd(fd, POLLOUT, deadline);
+            wait_control_fd(fd, POLLOUT, deadline, cancelled);
             continue;
         }
         if (n <= 0) throw std::runtime_error("control TCP peer disconnected or send failed");
@@ -282,18 +287,20 @@ void send_control_frame(int fd, const std::string& payload, ControlClock::time_p
 }
 
 std::string exchange_control_frame(int fd, bool client, int peer_rank, const std::string& payload,
-                                   std::size_t maximum_payload_bytes, ControlClock::time_point deadline) {
-    if (client) send_control_frame(fd, payload, deadline);
+                                   std::size_t maximum_payload_bytes, ControlClock::time_point deadline,
+                                   const std::atomic<bool>* cancelled = nullptr) {
+    if (cancelled && cancelled->load()) throw std::runtime_error("iteration control exchange cancelled");
+    if (client) send_control_frame(fd, payload, deadline, cancelled);
     uint64_t length = 0;
-    receive_control_bytes(fd, &length, sizeof(length), deadline);
+    receive_control_bytes(fd, &length, sizeof(length), deadline, cancelled);
     length = be64_to_host(length);
     if (length > maximum_payload_bytes)
         throw std::runtime_error("control payload length=" + std::to_string(length) +
             " exceeds configured limit=" + std::to_string(maximum_payload_bytes) +
             " from peer_rank=" + std::to_string(peer_rank));
     std::string received(static_cast<std::size_t>(length), '\0');
-    receive_control_bytes(fd, received.data(), received.size(), deadline);
-    if (!client) send_control_frame(fd, payload, deadline);
+    receive_control_bytes(fd, received.data(), received.size(), deadline, cancelled);
+    if (!client) send_control_frame(fd, payload, deadline, cancelled);
     return received;
 }
 
@@ -920,14 +927,15 @@ void IterationControlChannel::close() noexcept {
     if (fd_ >= 0) ::close(std::exchange(fd_, -1));
 }
 
-std::string IterationControlChannel::exchange(const std::string& local_payload, uint64_t timeout_ms) {
+std::string IterationControlChannel::exchange(const std::string& local_payload, uint64_t timeout_ms,
+                                              const std::atomic<bool>* cancelled) {
     constexpr std::size_t maximum_marker_bytes = 4096;
     if (fd_ < 0) throw std::runtime_error("iteration control channel is closed");
     try {
         if (local_payload.size() > maximum_marker_bytes)
             throw std::runtime_error("iteration control message exceeds size limit");
         return exchange_control_frame(fd_, client_, peer_rank_, local_payload,
-                                      maximum_marker_bytes, control_deadline(timeout_ms));
+                                      maximum_marker_bytes, control_deadline(timeout_ms), cancelled);
     } catch (...) {
         close();
         throw;

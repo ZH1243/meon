@@ -1,4 +1,5 @@
 #include "qp_worker.hpp"
+#include "iteration_trace.hpp"
 
 #include "logging.hpp"
 
@@ -147,6 +148,11 @@ std::size_t DynamicChunkDistributor::chunk_count() const {
     return chunks_.size();
 }
 
+void DynamicChunkDistributor::record_first_forward_post() {
+    if (!first_post_recorded_.exchange(true, std::memory_order_relaxed))
+        mark_iteration("rdma/first_forward_post", *trace_iteration_);
+}
+
 QPWorker::QPWorker(RdmaQueuePair& qp, int poll_batch_size, int max_in_flight_chunks)
     : qp_(qp),
       poll_batch_size_(poll_batch_size),
@@ -290,6 +296,7 @@ void QPWorker::run_dynamic_iteration(const std::shared_ptr<DynamicChunkDistribut
     auto completed_count = [&] { return returning ? return_sends_.load() : send_completions_.load(); };
     uint64_t observed_send_completions = completed_count();
     bool distributor_drained = false;
+    bool trace_first_post = distributor->tracing_forward_post();
 
     auto retire_completed = [&] {
         const auto completed = completed_count();
@@ -310,6 +317,10 @@ void QPWorker::run_dynamic_iteration(const std::shared_ptr<DynamicChunkDistribut
                 break;
             }
             post_task(task);
+            if (trace_first_post) {
+                distributor->record_first_forward_post();
+                trace_first_post = false;
+            }
             ++in_flight;
         }
 

@@ -70,7 +70,8 @@ public:
     ~IterationControlChannel();
     IterationControlChannel(const IterationControlChannel&) = delete;
     IterationControlChannel& operator=(const IterationControlChannel&) = delete;
-    std::string exchange(const std::string& local_payload, uint64_t timeout_ms);
+    std::string exchange(const std::string& local_payload, uint64_t timeout_ms,
+                         const std::atomic<bool>* cancelled = nullptr);
     void close() noexcept;
 
 private:

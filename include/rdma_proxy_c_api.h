@@ -353,14 +353,17 @@ RDMA_PROXY_C_API int rdma_proxy_install_borrowed_benchmark_device_indices(
  * this GPU's own gather rows. With a native local-publication binding, installation
  * can request those rows before returning. Prepared local staging can also
  * forward to other GPUs once every receiver on this node has armed the generation.
- * Drive run_iteration concurrently with the GEMM to start payload RDMA and
+ * With router_benchmark_early_forward_rdma_enabled and prepared staging/RDMA
+ * overlap, installation can start forward writes from the registered original
+ * send buffer. Its contents must be ready before install and remain valid
+ * through payload completion. Drive run_iteration to retire the transfer and
  * publish rows from remote sources. */
 RDMA_PROXY_C_API int rdma_proxy_install_benchmark_device_indices_for_compute(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices);
 /* Optional two-phase version for a refreshed, bound direct compute route.
  * Install after metadata and device indices are visible, even while the staging
- * graph is running. The same borrowed buffer lifetimes apply. Extents can be
+ * graph is running. The same borrowed buffer and RDMA source lifetimes apply. Extents can be
  * queried immediately. The matching completion call requires a successful
  * staging wait. It enables local publication and forwarding using the bound
  * stream and scatter slab. Complete empty routes too, before payload preparation.
@@ -376,7 +379,7 @@ RDMA_PROXY_C_API int rdma_proxy_retire_borrowed_benchmark_routing(RdmaProxyHandl
 RDMA_PROXY_C_API int rdma_proxy_get_routing_extents(
     RdmaProxyHandle* handle, uint64_t* indices_per_source, uint64_t* table_rows);
 
-/* On a refreshed, nonempty Hopper multi-buffer route with deferred peer transport,
+/* On a refreshed, nonempty Hopper multi-buffer route with split publication,
  * reset the gather prefix and enqueue a wait on compute_stream. Set armed to 1
  * on success, or 0 when ordinary prepare_iteration is required. Call once after
  * install and before scatter configuration/prepare. The embedder must have

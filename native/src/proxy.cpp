@@ -249,6 +249,10 @@ struct Proxy::ForwardingPingPongState {
 
 namespace {
 
+// Transport-only arrivals are deliberately unequal to the ordinary epoch.
+// Existing readers wait for the plain value before activating NVLink or compute.
+constexpr uint64_t kTransportOnlyStart = uint64_t{1} << 63;
+
 // Static labels avoid formatting/allocation in the inter-batch timing path.
 // end() lets lock-acquisition ranges stop while the lock remains held.
 class ScopedPreparedRange {
@@ -538,6 +542,12 @@ void Proxy::initialize() {
         setup_peer(peer_buffers);
     }
     start_forwarding_thread();
+    early_forward_stop_ = false;
+    if (config_.router_benchmark_metadata_enabled && config_.router_benchmark_early_forward_rdma_enabled &&
+        config_.router_local_input_early_ready_enabled && config_.local_forwarding_rdma_overlap_enabled &&
+        config_.nvlink_forward_local_staging_prepared_enabled && !config_.fill_test_data &&
+        peers_.size() == 1 && (peers_.front().iteration_control || config_.mock_mode))
+        early_forward_thread_ = std::thread(&Proxy::early_forward_loop, this);
     initialized_ = true;
 }
 
@@ -626,14 +636,23 @@ void Proxy::install_borrowed_benchmark_route_views(uint64_t iteration, const Rdm
         throw std::runtime_error("installation before staging requires a refreshed, bound direct compute route");
     install_benchmark_routing_impl(iteration, handoff, BenchmarkBorrow::RouteViews, &host_route,
                                    device_indices, split ? mode : BenchmarkInstall::Synchronous);
-    if (mode == BenchmarkInstall::BeforeStaging)
-        local_publication_binding_.state = RDMA_PROXY_LOCAL_INACTIVE;
-    else if (split && local_publication_binding_.stream)
-        try_native_local_publication(iteration);
+    try {
+        if (split && early_forward_thread_.joinable() && iteration < kTransportOnlyStart - 1 &&
+            (!config_.rdma_qp_calibration_enabled || rdma_qp_calibration_complete_))
+            queue_early_forward(iteration);
+        if (mode == BenchmarkInstall::BeforeStaging)
+            local_publication_binding_.state = RDMA_PROXY_LOCAL_INACTIVE;
+        else if (split && local_publication_binding_.stream)
+            try_native_local_publication(iteration);
+    } catch (...) {
+        routing_failed_ = true;
+        cancel_early_forward();
+        throw;
+    }
 }
 
 void Proxy::complete_benchmark_staging(uint64_t iteration) {
-    if (routing_failed_ || !has_pending_benchmark_transport(iteration) || local_router_input_staged_)
+    if (routing_failed_ || !has_split_benchmark_route(iteration) || local_router_input_staged_)
         throw std::runtime_error("staging completion requires the matching pending benchmark route");
     local_router_input_staged_ = true;
     try_native_local_publication(iteration);
@@ -751,7 +770,7 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
             if (remote.token_indices.size() != remote.token_masks.size())
                 throw std::runtime_error("iteration receive x3/x4 length mismatch");
             if (mode != BenchmarkInstall::Synchronous)
-                pending_benchmark_receive_indices_ = std::move(remote.token_indices);
+                split_benchmark_receive_indices_ = std::move(remote.token_indices);
             else
                 configure_receive_chunks(peer, remote.token_indices);
             peer.router_x4 = std::move(remote.token_masks);
@@ -797,25 +816,52 @@ void Proxy::install_peer_forwarding_tables() {
     }
 }
 
-bool Proxy::has_pending_benchmark_transport(uint64_t iteration) const {
-    return pending_benchmark_receive_indices_.has_value() && routing_iteration_ == iteration;
+bool Proxy::has_split_benchmark_route(uint64_t iteration) const {
+    return split_benchmark_receive_indices_.has_value() && routing_iteration_ == iteration;
 }
 
-void Proxy::finish_benchmark_transport(uint64_t iteration) {
+void Proxy::prepare_benchmark_transport(uint64_t iteration) {
     ScopedPreparedRange range(config_.nvlink_forward_prepared_nvtx_enabled, "router/prepare_peer_transport");
     std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
-    if (!has_pending_benchmark_transport(iteration))
+    if (!has_split_benchmark_route(iteration))
         throw std::runtime_error("no pending benchmark transport for this iteration");
-    try {
-        configure_receive_chunks(peers_.at(0), *pending_benchmark_receive_indices_);
-        install_peer_forwarding_tables();
-        if (!config_.nvlink_forward_local_staging_prepared_enabled)
-            prepare_local_forwarding_routing_table();
-        pending_benchmark_receive_indices_.reset();
-    } catch (...) {
-        routing_failed_ = true;
-        throw;
+    configure_receive_chunks(peers_.at(0), *split_benchmark_receive_indices_);
+    install_peer_forwarding_tables();
+    if (!config_.nvlink_forward_local_staging_prepared_enabled)
+        prepare_local_forwarding_routing_table();
+}
+
+void Proxy::queue_early_forward(uint64_t iteration) {
+    std::lock_guard<std::mutex> lock(early_forward_mutex_);
+    if (early_forward_stop_ || early_forward_result_.valid())
+        throw std::runtime_error("cannot start another benchmark forward transfer");
+    early_forward_job_ = std::packaged_task<ForwardTransfer()>(
+        [this, iteration] { return prepare_forward_transfer(iteration, true); });
+    early_forward_result_ = early_forward_job_.get_future();
+    early_forward_changed_.notify_one();
+}
+
+void Proxy::early_forward_loop() {
+    std::unique_lock<std::mutex> lock(early_forward_mutex_);
+    for (;;) {
+        early_forward_changed_.wait(lock, [&] { return early_forward_stop_ || early_forward_job_.valid(); });
+        if (!early_forward_job_.valid()) return;
+        auto job = std::move(early_forward_job_);
+        lock.unlock();
+        job();  // The future carries both the distributor and setup/peer failures.
+        lock.lock();
     }
+}
+
+void Proxy::cancel_early_forward() {
+    std::lock_guard<std::mutex> lock(early_forward_mutex_);
+    early_forward_stop_ = true;
+    early_forward_changed_.notify_one();
+}
+
+void Proxy::cancel_early_up(uint64_t iteration) {
+    cuda_buffers_.cancel_early_up(iteration);
+    cancel_early_forward();
 }
 
 const RouterExpertMetadata& Proxy::router_expert_metadata_for_source(
@@ -864,7 +910,7 @@ void Proxy::run() {
 bool Proxy::prepare_early_up(uint64_t iteration, uintptr_t stream) {
     if (!initialized_ || routing_failed_ || routing_iteration_ != iteration || iteration_prepared_)
         throw std::runtime_error("early up launch requires an installed, unprepared route");
-    if (!has_pending_benchmark_transport(iteration) || config_.expert_gemm_device_capacity != 9 ||
+    if (!has_split_benchmark_route(iteration) || config_.expert_gemm_device_capacity != 9 ||
         config_.router_pooled_up_gemm_enabled)
         return false;
     if (!local_router_input_staged_)
@@ -884,7 +930,7 @@ int Proxy::native_local_publication_state(uint64_t iteration) const {
         throw std::runtime_error("native local publication requires the installed route");
     if (!local_publication_binding_.stream)
         return native_local_publication_supported() ? RDMA_PROXY_LOCAL_UNBOUND : RDMA_PROXY_LOCAL_INACTIVE;
-    return has_pending_benchmark_transport(iteration) ? local_publication_binding_.state : RDMA_PROXY_LOCAL_INACTIVE;
+    return has_split_benchmark_route(iteration) ? local_publication_binding_.state : RDMA_PROXY_LOCAL_INACTIVE;
 }
 
 void Proxy::bind_native_local_publication(uintptr_t stream, const RdmaProxyCpuScatterConfig* scatter,
@@ -894,7 +940,7 @@ void Proxy::bind_native_local_publication(uintptr_t stream, const RdmaProxyCpuSc
         !native_local_publication_supported() ||
         (scatter != nullptr) != (bytes != 0))
         throw std::runtime_error("invalid native local-publication binding");
-    if (routing_iteration_ && has_pending_benchmark_transport(*routing_iteration_) &&
+    if (routing_iteration_ && has_split_benchmark_route(*routing_iteration_) &&
         local_router_input_early_ready_requested_.load(std::memory_order_acquire) == *routing_iteration_ + 1)
         throw std::runtime_error("cannot replace an active local-publication binding");
     LocalPublicationBinding next;
@@ -914,7 +960,7 @@ void Proxy::bind_native_local_publication(uintptr_t stream, const RdmaProxyCpuSc
         next.scatter.output_bases = nullptr;
     }
     local_publication_binding_ = std::move(next);
-    if (local_router_input_staged_ && routing_iteration_ && has_pending_benchmark_transport(*routing_iteration_))
+    if (local_router_input_staged_ && routing_iteration_ && has_split_benchmark_route(*routing_iteration_))
         try_native_local_publication(*routing_iteration_);
 }
 
@@ -942,12 +988,13 @@ void Proxy::try_native_local_publication(uint64_t iteration) {
         binding.state = RDMA_PROXY_LOCAL_REQUESTED;
     } catch (...) {
         routing_failed_ = true;
+        cancel_early_forward();
         throw;
     }
 }
 
 void Proxy::prepare_gather_inputs(uint64_t iteration, bool require_early_up) {
-    if (has_pending_benchmark_transport(iteration) && !local_router_input_staged_)
+    if (has_split_benchmark_route(iteration) && !local_router_input_staged_)
         throw std::runtime_error("gather preparation requires benchmark staging completion");
     if (config_.router_local_input_early_ready_enabled) {
         const auto requested = local_router_input_early_ready_requested_.load(std::memory_order_acquire);
@@ -978,7 +1025,7 @@ void Proxy::prepare_gather_inputs(uint64_t iteration, bool require_early_up) {
 
 void Proxy::prepare_local_publication(uint64_t iteration) {
     cuda_buffers_.check_early_up_cancelled();
-    if (!initialized_ || routing_failed_ || iteration_prepared_ || !has_pending_benchmark_transport(iteration) ||
+    if (!initialized_ || routing_failed_ || iteration_prepared_ || !has_split_benchmark_route(iteration) ||
         !config_.router_local_input_early_ready_enabled)
         throw std::runtime_error("local publication requires the installed early benchmark route");
     if (local_router_input_early_ready_requested_.load(std::memory_order_acquire) == iteration + 1) return;
@@ -1018,7 +1065,7 @@ void Proxy::prepare_iteration_step(uint64_t iteration) {
         throw std::runtime_error(
             "cannot prepare a new proxy iteration while another is pending");
     }
-    const bool local_requested = has_pending_benchmark_transport(iteration) &&
+    const bool local_requested = has_split_benchmark_route(iteration) &&
         local_router_input_early_ready_requested_.load(std::memory_order_acquire) == iteration + 1;
     if (!local_requested) prepare_gather_inputs(iteration, false);
     if (config_.nvlink_return_completion_notifications_enabled) {
@@ -1031,7 +1078,7 @@ void Proxy::prepare_iteration_step(uint64_t iteration) {
     prepare_rdma_returns(iteration);
     down_ready_trace_.reset(iteration);
     iteration_prepared_ = true;
-    if (has_pending_benchmark_transport(iteration)) {
+    if (has_split_benchmark_route(iteration)) {
         try {
             if (!local_requested) request_benchmark_local_input(iteration);
         } catch (...) {
@@ -1067,6 +1114,7 @@ void Proxy::run_iteration_payload(uint64_t iteration) {
         cuda_buffers_.check_down_metadata_error();
     } catch (...) {
         payload_state_ = PayloadState::Failed;
+        if (has_split_benchmark_route(iteration)) routing_failed_ = true;
         throw;
     }
     // Routes, receive buffers and the generation remain live for the embedder.
@@ -1482,7 +1530,7 @@ void Proxy::arm_return_copies(uint64_t iteration) {
 
 void Proxy::finish_run() {
     if (!initialized_) throw std::runtime_error("proxy is not initialized");
-    if (payload_state_ != PayloadState::Pending)
+    if (payload_state_ != PayloadState::Pending || early_forward_result_.valid())
         throw std::runtime_error("cannot finish run with an incomplete iteration");
     if (config_.num_iterations != 0) {
         report_rdma_bandwidth_summary();
@@ -1490,6 +1538,9 @@ void Proxy::finish_run() {
 }
 
 void Proxy::shutdown() {
+    cancel_early_forward();
+    if (early_forward_thread_.joinable()) early_forward_thread_.join();
+    early_forward_result_ = {};
     cancel_local_nvlink_return_batch_sync();
     down_ready_trace_.cancel();
     std::exception_ptr shutdown_error;
@@ -1519,6 +1570,10 @@ void Proxy::shutdown() {
         for (auto& worker : peer.workers) {
             if (worker) worker->stop();
         }
+        // A cancelled iteration can have posted writes without a final marker.
+        // Retire the QPs before deregistering the storage those writes reference.
+        peer.workers.clear();
+        peer.qps.clear();
         rdma_context_.deregister_memory(peer.local_send_mr);
         rdma_context_.deregister_memory(peer.local_recv_mr);
         if (rdma_context2_) {
@@ -1538,7 +1593,7 @@ void Proxy::shutdown() {
         std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
         iteration_source_.reset();
         routing_iteration_.reset();
-        pending_benchmark_receive_indices_.reset();
+        split_benchmark_receive_indices_.reset();
     }
     local_publication_binding_ = {};
     completed_routing_iterations_ = 0;
@@ -3589,34 +3644,49 @@ void Proxy::nvlink_forward_notification_loop() {
     }
 }
 
-void Proxy::run_iteration(uint64_t iteration) {
-    const bool local_input_requested = has_pending_benchmark_transport(iteration);
-    if (local_input_requested) {
-        finish_benchmark_transport(iteration);
+Proxy::ForwardTransfer Proxy::prepare_forward_transfer(uint64_t iteration, bool early) {
+    if (early && early_forward_stop_) throw std::runtime_error("benchmark forward transfer cancelled");
+    if (has_split_benchmark_route(iteration)) {
+        prepare_benchmark_transport(iteration);
         if (forwarding_rounds_ && !config_.nvlink_forward_local_staging_prepared_enabled)
             forwarding_round_requested_.store(iteration + 1, std::memory_order_release);
     }
-    std::vector<std::vector<ChunkDescriptor>> chunks_by_peer;
-    chunks_by_peer.reserve(peers_.size());
-    std::size_t total_bytes = 0;
+    ForwardTransfer transfer;
+    transfer.chunks.reserve(peers_.size());
+    transfer.baselines.reserve(peers_.size());
+    transfer.dispatchers.resize(peers_.size());
     for (const auto& peer : peers_) {
-        chunks_by_peer.push_back(make_chunks(peer.peer_rank));
-        for (const auto& chunk : chunks_by_peer.back()) total_bytes += chunk.length_bytes;
+        transfer.chunks.push_back(make_chunks(peer.peer_rank));
+        for (const auto& chunk : transfer.chunks.back()) transfer.total_bytes += chunk.length_bytes;
     }
-
     fill_iteration_send_buffers(iteration);
-
-    std::vector<std::vector<QPCompletionBaseline>> baselines;
-    baselines.reserve(peers_.size());
-    for (std::size_t peer_index = 0; peer_index < peers_.size(); ++peer_index) {
-        baselines.push_back(capture_baselines(
-            peers_[peer_index], peers_[peer_index].receive_chunks));
-    }
-    synchronize_iteration_start(iteration);
-    if (config_.router_dynamic_routing_enabled) dynamic_payload_active_.store(true);
-    std::chrono::steady_clock::time_point start;
+    for (const auto& peer : peers_)
+        transfer.baselines.push_back(capture_baselines(peer, peer.receive_chunks));
+    synchronize_iteration_start(iteration, early);
     if (config_.router_local_input_early_ready_enabled)
-        start = std::chrono::steady_clock::now();
+        transfer.start = std::chrono::steady_clock::now();
+    if (early) {
+        // The split benchmark route has exactly one same-index peer. The QPs
+        // own their descriptors from here, even if Python has not released staging.
+        std::lock_guard<std::mutex> lock(early_forward_mutex_);
+        if (early_forward_stop_) throw std::runtime_error("benchmark forward transfer cancelled");
+        transfer.dispatchers[0] = enqueue_chunks(peers_[0], cuda_buffers_.peer_buffers()[0],
+                                                 std::move(transfer.chunks[0]), iteration);
+    }
+    return transfer;
+}
+
+void Proxy::run_iteration(uint64_t iteration) {
+    const bool local_input_requested = has_split_benchmark_route(iteration);
+    const bool early = early_forward_result_.valid();
+    auto transfer = early ? early_forward_result_.get() : prepare_forward_transfer(iteration, false);
+    split_benchmark_receive_indices_.reset();
+    if (early) {
+        // The earlier barrier armed the NIC. All local schedulers must also
+        // have reset before ordinary forwarding or a remote prefix is released.
+        synchronize_local_iteration_phase("iteration_start", iteration);
+    }
+    if (config_.router_dynamic_routing_enabled) dynamic_payload_active_.store(true);
     if (prepared_forwarding_ && !config_.nvlink_forward_submit_epilogue_enabled) {
         std::lock_guard<std::mutex> lock(forwarding_mutex_);
         forwarding_iteration_stats_.resize(static_cast<std::size_t>(iteration) + 1);
@@ -3631,18 +3701,20 @@ void Proxy::run_iteration(uint64_t iteration) {
 
     // Retain the existing timing boundary when early readiness is disabled.
     if (!config_.router_local_input_early_ready_enabled)
-        start = std::chrono::steady_clock::now();
-    std::vector<std::shared_ptr<DynamicChunkDistributor>> dispatchers(peers_.size());
+        transfer.start = std::chrono::steady_clock::now();
+    auto& dispatchers = transfer.dispatchers;
+    const auto& baselines = transfer.baselines;
+    const auto enqueue = [&](std::size_t i) {
+        if (!dispatchers[i])
+            dispatchers[i] = enqueue_chunks(peers_[i], cuda_buffers_.peer_buffers()[i],
+                                            std::move(transfer.chunks[i]), iteration);
+    };
     std::vector<std::size_t> sequential_order;
     if (config_.sequential_peer_transfers) {
         sequential_order = sequential_peer_order();
         if (config_.local_forwarding_rdma_overlap_enabled &&
             !sequential_order.empty()) {
-            const auto first_peer_index = sequential_order.front();
-            dispatchers[first_peer_index] = enqueue_chunks(
-                peers_[first_peer_index],
-                cuda_buffers_.peer_buffers()[first_peer_index],
-                chunks_by_peer[first_peer_index]);
+            enqueue(sequential_order.front());
         }
     }
 
@@ -3665,12 +3737,7 @@ void Proxy::run_iteration(uint64_t iteration) {
     }
     if (config_.sequential_peer_transfers) {
         for (const auto peer_index : sequential_order) {
-            if (!dispatchers[peer_index]) {
-                dispatchers[peer_index] = enqueue_chunks(
-                    peers_[peer_index],
-                    cuda_buffers_.peer_buffers()[peer_index],
-                    chunks_by_peer[peer_index]);
-            }
+            enqueue(peer_index);
             wait_for_outgoing_transfer(peers_[peer_index], baselines[peer_index], dispatchers[peer_index]);
         }
         for (std::size_t i = 0; i < peers_.size(); ++i) {
@@ -3678,8 +3745,7 @@ void Proxy::run_iteration(uint64_t iteration) {
         }
     } else {
         for (std::size_t i = 0; i < peers_.size(); ++i) {
-            dispatchers[i] = enqueue_chunks(
-                peers_[i], cuda_buffers_.peer_buffers()[i], chunks_by_peer[i]);
+            enqueue(i);
         }
         for (std::size_t i = 0; i < peers_.size(); ++i) {
             wait_for_iteration(peers_[i], baselines[i], dispatchers[i]);
@@ -3690,7 +3756,7 @@ void Proxy::run_iteration(uint64_t iteration) {
     // remaining NVLink forwarding tail from RDMA throughput, but still drain
     // forwarding before validation or any next-iteration buffer reuse.
     const auto end = std::chrono::steady_clock::now();
-    const auto seconds = std::chrono::duration<double>(end - start).count();
+    const auto seconds = std::chrono::duration<double>(end - transfer.start).count();
     wait_for_forwarding_iteration(iteration);
 
     std::vector<IterationAssignment> assignments;
@@ -3707,7 +3773,7 @@ void Proxy::run_iteration(uint64_t iteration) {
     const auto validation_errors = validate_received_data(iteration);
 
     report_iteration(
-        iteration, start, seconds, total_bytes, baselines, assignments,
+        iteration, transfer.start, seconds, transfer.total_bytes, baselines, assignments,
         verification_errors, validation_errors);
     if (verification_errors != 0) {
         RDMA_PROXY_LOG_WARN("iteration=", iteration,
@@ -3732,17 +3798,17 @@ void Proxy::fill_iteration_send_buffers(uint64_t iteration) {
     }
 }
 
-void Proxy::synchronize_iteration_start(uint64_t iteration) const {
-    synchronize_iteration_phase("iteration_start", iteration);
+void Proxy::synchronize_iteration_start(uint64_t iteration, bool transport_only) const {
+    synchronize_iteration_phase("iteration_start", iteration, transport_only);
 }
 
 void Proxy::synchronize_iteration(uint64_t iteration) const {
     synchronize_iteration_phase("iteration_done", iteration);
 }
 
-void Proxy::synchronize_iteration_phase(const std::string& phase, uint64_t iteration) const {
+void Proxy::synchronize_iteration_phase(const std::string& phase, uint64_t iteration, bool transport_only) const {
     if (peers_.empty()) {
-        synchronize_local_iteration_phase(phase, iteration);
+        synchronize_local_iteration_phase(phase, iteration, transport_only);
         return;
     }
     const auto marker = [&](int rank, int gpu) {
@@ -3754,7 +3820,8 @@ void Proxy::synchronize_iteration_phase(const std::string& phase, uint64_t itera
     for (const auto& peer : peers_) {
         std::string remote;
         if (peer.iteration_control) {
-            remote = peer.iteration_control->exchange(local, config_.completion_timeout_ms);
+            remote = peer.iteration_control->exchange(local, config_.completion_timeout_ms,
+                                                       transport_only ? &early_forward_stop_ : nullptr);
         } else {
             const auto address = std::find_if(config_.peers.begin(), config_.peers.end(), [&](const PeerAddress& p) {
                 return p.node_rank == peer.peer_rank;
@@ -3770,7 +3837,7 @@ void Proxy::synchronize_iteration_phase(const std::string& phase, uint64_t itera
         }
     }
     const auto peer_ready = std::chrono::steady_clock::now();
-    synchronize_local_iteration_phase(phase, iteration);
+    synchronize_local_iteration_phase(phase, iteration, transport_only);
     const auto local_ready = std::chrono::steady_clock::now();
     RDMA_PROXY_LOG_INFO("iteration=", iteration, " phase=", phase,
                         " peer_wait_us=", std::chrono::duration_cast<std::chrono::microseconds>(peer_ready - started).count(),
@@ -3787,7 +3854,7 @@ bool Proxy::needs_local_payload_start_barrier() const {
         !config_.nvlink_forward_preparation_enabled && !config_.nvlink_forward_local_batch_sync_enabled;
 }
 
-void Proxy::synchronize_local_iteration_phase(const std::string& phase, uint64_t iteration) const {
+void Proxy::synchronize_local_iteration_phase(const std::string& phase, uint64_t iteration, bool transport_only) const {
     const bool required = phase == "iteration_start" ? needs_local_payload_start_barrier() :
         config_.local_iteration_sync_enabled || config_.router_dynamic_routing_enabled;
     if (!required || config_.num_gpus_per_node <= 1) return;
@@ -3808,7 +3875,7 @@ void Proxy::synchronize_local_iteration_phase(const std::string& phase, uint64_t
     auto* local_slot = local_iteration_sync_slot(config_.local_gpu_index);
     atomic_store_i32(&local_slot->gpu_index, config_.local_gpu_index);
     atomic_store_i32(&local_slot->pid, current_process_id());
-    atomic_store_u64(&(local_slot->*marker_field), marker);
+    atomic_store_u64(&(local_slot->*marker_field), transport_only ? marker | kTransportOnlyStart : marker);
 
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(config_.completion_timeout_ms);
@@ -3820,6 +3887,7 @@ void Proxy::synchronize_local_iteration_phase(const std::string& phase, uint64_t
                          " gpus=", config_.num_gpus_per_node);
 
     while (true) {
+        if (early_forward_stop_) throw std::runtime_error("local iteration synchronization cancelled");
         bool complete = true;
         for (int gpu = 0; gpu < config_.num_gpus_per_node; ++gpu) {
             const auto* slot = local_iteration_sync_slot(gpu);
@@ -3833,7 +3901,7 @@ void Proxy::synchronize_local_iteration_phase(const std::string& phase, uint64_t
             } else if (slot_gpu != gpu) {
                 reason = "metadata mismatch";
                 complete = false;
-            } else if (slot_marker != marker) {
+            } else if (slot_marker != marker && !(transport_only && slot_marker == (marker | kTransportOnlyStart))) {
                 reason = process_is_alive(pid) ?
                     "waiting marker=" + std::to_string(slot_marker) :
                     "process not alive";
@@ -4315,9 +4383,9 @@ std::vector<Proxy::QPCompletionBaseline> Proxy::capture_baselines(
 std::shared_ptr<DynamicChunkDistributor> Proxy::enqueue_chunks(
     PeerState& peer,
     const PeerGpuBuffers& buffers,
-    const std::vector<ChunkDescriptor>& chunks) {
+    std::vector<ChunkDescriptor> chunks, std::optional<uint64_t> iteration) {
     auto distributor = std::make_shared<DynamicChunkDistributor>(
-        chunks,
+        std::move(chunks),
         peer.peer_rank,
         peer.workers.size(),
         reinterpret_cast<uintptr_t>(buffers.send.ptr),
@@ -4327,12 +4395,14 @@ std::shared_ptr<DynamicChunkDistributor> Proxy::enqueue_chunks(
     configure_distributor_memory(*distributor, peer.workers.size(),
         peer.local_send_mr, peer.remote_recv_mr, peer.local_send_mr2, peer.remote_recv_mr2);
 
+    if (iteration && config_.router_benchmark_metadata_enabled && config_.nvlink_forward_prepared_nvtx_enabled)
+        distributor->trace_forward_post(*iteration);
     for (std::size_t q = 0; q < peer.workers.size(); ++q) {
         SendTask task;
         task.distributor = distributor;
         peer.workers[q]->enqueue(task);
     }
-    RDMA_PROXY_LOG_INFO("started dynamic distributor for ", chunks.size(),
+    RDMA_PROXY_LOG_INFO("started dynamic distributor for ", distributor->chunk_count(),
                         " chunks peer=", peer.peer_rank,
                         " qps=", peer.workers.size());
     return distributor;
@@ -5641,7 +5711,7 @@ void Proxy::request_local_router_input_ready(uint64_t iteration) {
     if (!config_.router_local_input_early_ready_enabled) return;
     if (!config_.router_local_input_staging_enabled ||
         !config_.nvlink_forward_completion_notifications_enabled ||
-        prepared_iteration_ != iteration || (!iteration_prepared_ && !has_pending_benchmark_transport(iteration)) ||
+        prepared_iteration_ != iteration || (!iteration_prepared_ && !has_split_benchmark_route(iteration)) ||
         !local_router_input_staged_ || !local_router_staging_buffer_ ||
         !local_router_staging_buffer_->ptr) {
         throw std::runtime_error("early local input readiness requires this iteration's staged input");

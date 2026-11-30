@@ -38,6 +38,7 @@ source "${script_dir}/torchrun_common.sh"
     --top_k=8 \
     --router_seed=1234 \
     --local_forwarding_rdma_overlap_enabled=true \
+    --router_benchmark_early_forward_rdma_enabled=true \
     --nvlink_forward_notification_flush_per_entry_enabled=false \
     --sequential_peer_transfers=true \
     --nvlink_forwarding_enabled=true \

@@ -352,8 +352,8 @@ synchronization enabled, that batch uses round one. Receivers with an empty
 gather table participate during ordinary preparation. A receiver that needs
 a larger scatter slab participates after rebinding.
 The global payload start also releases the local worker when synchronous ranks
-are present. The coordinator configures the remote QPs and captures their
-baselines independently. Remote forwarding still uses the current iteration’s
+are present. When early forward RDMA is enabled, a transport worker arms the
+remote receive counters and captures their baselines at route installation. Remote forwarding still uses the current iteration’s
 receive completions. Enable `nvlink_forward_prepared_nvtx_enabled` to see the
 receiver wait as `nvlink_prepared/local_receivers_ready`.
 
@@ -967,6 +967,8 @@ The executable runs `num_iterations` measured iterations. Each iteration:
 In a two-node run with QP calibration disabled, each same-index proxy pair negotiates socket reuse during `peer_ready`. When both peers support it, they keep that TCP connection for every `iteration_start` and `iteration_done` marker. An early proxy can send its marker on the established socket and wait for its peer to arrive. This removes the per-barrier connect, accept and 20 ms failed-connect retry. Each marker identifies its phase, node, GPU and iteration. A timeout, disconnect or marker mismatch fails the iteration and closes the channel. Older peers continue to exchange markers on a fresh connection. The existing control port remains available for RDMA return setup and checks.
 
 At info log level, `iteration_control=persistent_tcp` on the peer-ready line confirms negotiation. Each iteration boundary reports `phase`, `peer_wait_us` for the cross-node exchange, and `local_wait_us` for the subsequent local gate. These are per-proxy wall times and include waiting for other proxies to arrive.
+
+For early benchmark RDMA, each worker first captures its receive baselines and exchanges the ordinary TCP start marker. It marks its local start slot as transport-ready for this epoch. A worker can post once all local slots show either transport readiness or full readiness for the same epoch. After down/return preparation the coordinator publishes the ordinary start value and waits for every local scheduler before activating remote forwarding. A rank using coordinator startup participates by publishing the ordinary value directly. The two arrivals use the existing slot, with the high bit set only for the intermediate value. The start and done TCP frames each occur once.
 
 At the end of a finite run, each GPU proxy writes its RDMA bandwidth summary to `rdma_bandwidth_summary_dir` as `rdma_bandwidth_summary_rank_<rank>_gpu_<gpu>.txt`. The file contains average, min, max, median, and variance for the per-iteration `bandwidth_gbps` samples.
 

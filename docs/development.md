@@ -308,7 +308,7 @@ Look for `a_idx_storage=exchange_device` on the per-rank timing line to confirm 
 | `routing … elapsed_us` | Entry to benchmark preparation through local installation, or through the staging release call when `metadata_before_staging=1`. Includes generation, retirement, alignment and exchange. |
 | `exchange_staging_us` | Aligned submission through return from the full wait, including the seven kernels, GPU exchange, RDMA and local gather. With a split wait, this can also include intervening host installation. With direct GPU indices, the exchange includes the remote index mirrors and their GPU visibility. Pass `--device-indices` to the standalone two-node benchmark to include those writes there. |
 | `exchange_metadata_us` | Aligned submission through return from the metadata wait. Present on iterations using the split wait. |
-| `install_us` | Return from the metadata or full wait through completion of route installation. On the split path the prefix reset, scatter registration and local-ready request follow the full staging wait. Older native publication paths perform them inside the installer when the slab fits. Peer transport preparation runs later on the coordinator. |
+| `install_us` | Return from the metadata or full wait through completion of route installation. On the split path the prefix reset, scatter registration and local-ready request follow the full staging wait. Older native publication paths perform them inside the installer when the slab fits. With early forward RDMA enabled, installation queues transport preparation on its own worker. |
 | `view_collection_us` | Portion of `install_us` until the descriptors are ready to pass to the payload installer. `route_view_mode=batched` uses one exchange call for all views. `per_source` uses the individual getters. With `--trace-up-launch`, the host NVTX range is `meon/metadata/collect_route_views`. |
 | `retire_us` | Local time to release the previous iteration's borrowed route data before entering the reuse barrier. Zero for the first iteration and for snapshot installs. |
 | `r_ready_to_up_submit_us` | Fresh R completed through host return from up-GEMM submission, including rank alignment before exchange, installation and compute setup. Available for compute iterations that submit work. Use a GPU trace to measure the actual kernel start. |
@@ -1019,6 +1019,32 @@ ctest --test-dir build/mock --output-on-failure
 cmake --build build/exchange-host -j4
 ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
+#### Timing forward RDMA after H800 report 46
+
+Rebuild the payload library on both H800 nodes with `cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4`. The two-node launchers enable early forward RDMA for refreshed direct benchmark routes. Iteration zero uses coordinator startup. For a correctness run, use the two-node benchmark metadata workload with `--check-projections` and the return/combine checks enabled.
+
+For timing, repeat the report 46 command on both nodes with the same seed, shapes and GPU placement. Keep `--trace-up-launch` and append `--nvlink_forward_prepared_nvtx_enabled=true` to both commands. Use `--router_benchmark_early_forward_rdma_enabled=false` on both nodes for the baseline and `true` for the early run. Enable CUDA and NVTX capture in Nsight Systems. On each rank, compare the following intervals for iterations 1–4 of the five-iteration run.
+
+| From | To | Measurement |
+| --- | --- | --- |
+| `meon/metadata/ready` | `rdma/first_forward_post` | Host observation of exchange completion to the first successful forward data post across this rank’s QPs. The post marker excludes metadata traffic, reverse writes and empty-transfer markers. |
+| `meon/metadata/ready` | `router/first_remote_ready_prefix` | Host submission of the first gather prefix containing a nonempty range from another node. Follow the preceding ready write on the publication stream to measure device execution. A route with no remote rows has no such marker. |
+
+Both native markers carry the zero-based iteration as the NVTX payload. Also compare local gather completion to the first local ready write and up-GEMM start on the same GPU. The complete-round schedule can continue serving local work after the first RDMA write lands.
+
+Host verification used arm64 macOS 15.6.1, Debug mock transport, and CPU PyTorch 1.13.1 with Python 3.9.12. The eight-rank mock test holds a peer reply or local staging, checks payload bytes and write/marker counts across generations, rejects a stale peer reply, and interrupts a pending peer exchange at shutdown. It also passed under ThreadSanitizer. Device publication timing, numerical checks and verbs posting latency require the two-node Hopper run.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/mock -R '^test_benchmark_routing$' --repeat until-fail:5 --output-on-failure
+cmake --build build/return-maps-tsan --target test_benchmark_routing -j4
+ctest --test-dir build/return-maps-tsan -R '^test_benchmark_routing$' --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -v
 ```
 
 ### Two-node test on Hopper

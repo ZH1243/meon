@@ -12,8 +12,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -52,7 +54,7 @@ public:
     void run();
     void run_once();
     bool prepare_early_up(uint64_t iteration, uintptr_t stream);
-    void cancel_early_up(uint64_t iteration) { cuda_buffers_.cancel_early_up(iteration); }
+    void cancel_early_up(uint64_t iteration);
     void prepare_local_publication(uint64_t iteration);
     void bind_native_local_publication(uintptr_t stream, const RdmaProxyCpuScatterConfig* scatter, std::size_t bytes);
     int native_local_publication_state(uint64_t iteration) const;
@@ -172,6 +174,24 @@ private:
         uint64_t unexpected_imms{0};
         std::vector<uint64_t> immediate_counts;
     };
+
+    struct ForwardTransfer {
+        std::vector<std::vector<ChunkDescriptor>> chunks;
+        std::vector<std::vector<QPCompletionBaseline>> baselines;
+        std::vector<std::shared_ptr<DynamicChunkDistributor>> dispatchers;
+        std::size_t total_bytes{};
+        std::chrono::steady_clock::time_point start;
+    };
+    ForwardTransfer prepare_forward_transfer(uint64_t iteration, bool early);
+    void queue_early_forward(uint64_t iteration);
+    void early_forward_loop();
+    void cancel_early_forward();
+    std::mutex early_forward_mutex_;
+    std::condition_variable early_forward_changed_;
+    std::atomic<bool> early_forward_stop_{false};
+    std::thread early_forward_thread_;
+    std::packaged_task<ForwardTransfer()> early_forward_job_;
+    std::future<ForwardTransfer> early_forward_result_;
 
     struct ForwardDestinationBufferState {
         int source_node_rank{-1};
@@ -326,11 +346,11 @@ private:
         LocalNvlinkBatchSyncPhase phase,
         uint64_t iteration) const;
     void run_iteration(uint64_t iteration);
-    void synchronize_iteration_start(uint64_t iteration) const;
+    void synchronize_iteration_start(uint64_t iteration, bool transport_only = false) const;
     void synchronize_iteration(uint64_t iteration) const;
-    void synchronize_iteration_phase(const std::string& phase, uint64_t iteration) const;
+    void synchronize_iteration_phase(const std::string& phase, uint64_t iteration, bool transport_only = false) const;
     bool needs_local_payload_start_barrier() const;
-    void synchronize_local_iteration_phase(const std::string& phase, uint64_t iteration) const;
+    void synchronize_local_iteration_phase(const std::string& phase, uint64_t iteration, bool transport_only = false) const;
     void fill_iteration_send_buffers(uint64_t iteration);
     std::vector<std::size_t> sequential_peer_order() const;
     std::vector<ChunkDescriptor> make_chunks(int peer_rank = -1) const;
@@ -340,7 +360,7 @@ private:
     std::shared_ptr<DynamicChunkDistributor> enqueue_chunks(
         PeerState& peer,
         const PeerGpuBuffers& buffers,
-        const std::vector<ChunkDescriptor>& chunks);
+        std::vector<ChunkDescriptor> chunks, std::optional<uint64_t> iteration = std::nullopt);
     void wait_for_iteration(
         const PeerState& peer,
         const std::vector<QPCompletionBaseline>& baselines,
@@ -370,8 +390,8 @@ private:
     bool native_local_publication_supported() const;
     void try_native_local_publication(uint64_t iteration);
     void prepare_gather_inputs(uint64_t iteration, bool require_early_up);
-    bool has_pending_benchmark_transport(uint64_t iteration) const;
-    void finish_benchmark_transport(uint64_t iteration);
+    bool has_split_benchmark_route(uint64_t iteration) const;
+    void prepare_benchmark_transport(uint64_t iteration);
     void configure_receive_chunks(PeerState& peer, const std::vector<std::size_t>& token_indices);
     void install_peer_forwarding_tables();
     std::shared_lock<std::shared_mutex> lock_forwarding_routes() const;
@@ -444,9 +464,9 @@ private:
     std::unique_ptr<IterationRouting> iteration_routing_;
     std::unique_ptr<RouterRouting> iteration_source_;
     std::optional<uint64_t> routing_iteration_;
-    // The exchange's remote x3/x4 are call-scoped. The coordinator owns this
-    // snapshot for the one remote peer until it installs the transport tables.
-    std::optional<std::vector<std::size_t>> pending_benchmark_receive_indices_;
+    // A split route stays eligible for staging/publication until the coordinator
+    // adopts the transfer. Its receive x3 snapshot is immutable through that join.
+    std::optional<std::vector<std::size_t>> split_benchmark_receive_indices_;
     struct LocalPublicationBinding {
         int state{RDMA_PROXY_LOCAL_INACTIVE};
         uintptr_t stream{};

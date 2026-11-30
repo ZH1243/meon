@@ -1,5 +1,6 @@
 #include "cuda_buffers.hpp"
 #include "benchmark_index_padding.hpp"
+#include "iteration_trace.hpp"
 
 #include "logging.hpp"
 
@@ -2030,6 +2031,8 @@ void CudaBuffers::reset_router_computation_iteration_locked(uint64_t iteration) 
     scheduler.final_ready_submitted = false;
     scheduler.published_batches = 0;
     scheduler.published_rows = 0;
+    remote_prefix_trace_ = config_.router_benchmark_metadata_enabled && config_.nvlink_forward_prepared_nvtx_enabled ?
+        RemotePrefixTrace::WaitingForRows : RemotePrefixTrace::Off;
     scheduler.scheduling_passes = 0;
     cpu_scatter_staged_rows_ = 0;
     cpu_scatter_submitted_ = false;
@@ -2479,6 +2482,9 @@ CudaBuffers::schedule_ready_computation_batches_for_expert_locked(
             }
             const auto available = head - tail;
             const auto selected = std::min(available, remaining);
+            if (remote_prefix_trace_ == RemotePrefixTrace::WaitingForRows && selected &&
+                buffer.source_node_rank != config_.node_rank)
+                remote_prefix_trace_ = RemotePrefixTrace::ReadyToPublish;
             const auto expert_offset = static_cast<std::size_t>(
                 buffer.expert_metadata.offsets_view()[expert]);
             if (tail > std::numeric_limits<std::size_t>::max() - expert_offset) {
@@ -2699,6 +2705,10 @@ void CudaBuffers::flush_router_notification_publication_range(
                                  table_offset, table_bytes);
     }
     write_gather_ready_rows(ready_rows);
+    if (remote_prefix_trace_ == RemotePrefixTrace::ReadyToPublish) {
+        mark_iteration("router/first_remote_ready_prefix", router_computation_scheduler_state_.iteration);
+        remote_prefix_trace_ = RemotePrefixTrace::Off;
+    }
     if (early_up_iteration_) early_up_visible_rows_ = ready_rows;
     if (table_bytes != 0) ++publication.table_flush_count;
     ++publication.ready_rows_publication_count;

@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -71,6 +72,9 @@ public:
     void make_marker(int qp_index, SendTask& task) const;
     IterationAssignment assignment() const;
     std::size_t chunk_count() const;
+    void trace_forward_post(uint64_t iteration) { trace_iteration_ = iteration; }
+    bool tracing_forward_post() const { return trace_iteration_.has_value(); }
+    void record_first_forward_post();
     // Set before publishing this distributor to workers. One entry per logical QP.
     void set_qp_memory(std::vector<std::pair<MemoryRegionInfo, MemoryRegionInfo>> memory);
 
@@ -83,6 +87,8 @@ private:
     uintptr_t remote_base_{0};
     uint32_t remote_rkey_{0};
     int64_t return_sequence_{-1};
+    std::optional<uint64_t> trace_iteration_;
+    std::atomic<bool> first_post_recorded_{false};
     std::size_t next_chunk_{0};
     IterationAssignment assignment_;
     std::vector<std::pair<MemoryRegionInfo, MemoryRegionInfo>> qp_memory_;

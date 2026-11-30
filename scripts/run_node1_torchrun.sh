@@ -56,7 +56,7 @@ source "${script_dir}/torchrun_common.sh"
     --nvlink_forward_prepared_nvtx_enabled=false \
     --nvlink_forward_notification_log_enabled=false \
     --nvlink_forward_notification_flush_only_enabled=false \
-    --nvlink_forward_local_batch_sync_enabled=false \
+    --nvlink_forward_local_batch_sync_enabled=true \
     --nvlink_forward_log_batches=false \
     --local_iteration_sync_enabled=true \
     --log_qp_reports=false \

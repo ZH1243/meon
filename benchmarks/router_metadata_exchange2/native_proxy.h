@@ -95,6 +95,15 @@ const char* rme2_error(void);
 int rme2_create(int rank, int device, int tokens, const char* shm_name,
                 double timeout_seconds, int validate_indices, int cpu_core,
                 int per_source_readback, int metadata_barrier, int nodes, int node, Rme2Proxy** out);
+/* Two-node weighted record format. All participating ranks must select this
+ * mode together. Supply distinct, contiguous device FP32 arrays with tokens*8
+ * elements in original token/slot order and packed expert-list order. Both
+ * addresses stay fixed until destroy. Produce them on the metadata stream
+ * before the exchange, and retire the previous epoch before reuse. */
+int rme2_create_weighted(int rank, int device, int tokens, const char* shm_name,
+                double timeout_seconds, int validate_indices, int cpu_core,
+                int per_source_readback, int metadata_barrier, int nodes, int node,
+                const float* local_weights, const float* expert_weights, Rme2Proxy** out);
 /* Two-node setup only, before connect/capture/submit. Descriptor is NUL-terminated.
  * init registers relay-owned HBM and final pinned host records once. */
 int rme2_rdma_init(Rme2Proxy*, const char* device, int port, int gid,
@@ -156,6 +165,8 @@ int rme2_source_snapshot_view(Rme2Proxy*, uint64_t iteration, const int32_t** no
  * Enable the source snapshot and call rme2_wait_metadata or rme2_wait successfully
  * for this 1-based iteration.
  * Supply storage for at least 16 sources and initialize both struct_size fields.
+ * In weighted mode pass the base member of RdmaProxyBenchmarkWeightedRouting
+ * with its full size to receive the pinned incoming and original FP32 weights.
  * On success routing->sources points to the supplied array, in global-rank order.
  * The exchange owns the pointed-to data until the next submit or destroy.
  * On error all caller-owned outputs retain their previous values. */

@@ -277,6 +277,19 @@ typedef struct RdmaProxyBenchmarkRouting {
     uintptr_t device_r, device_node_offsets, device_x3, device_x4;
 } RdmaProxyBenchmarkRouting;
 
+/* Required extension when router_weighted_contributions_enabled is set.
+ * Set routing.struct_size to sizeof(RdmaProxyBenchmarkWeightedRouting) and
+ * pass &routing to the same installers. All weights are host FP32. Each
+ * source_weights[i] has sources[i].count entries in expert-list order (NULL is
+ * allowed for an empty list). local_weights has num_tokens * top_k entries in
+ * the original local token/slot order. Their lifetimes match the corresponding
+ * incoming lists and outgoing assignments for the selected installer. */
+typedef struct RdmaProxyBenchmarkWeightedRouting {
+    RdmaProxyBenchmarkRouting routing;
+    const float* source_weights[16];
+    const float* local_weights;
+} RdmaProxyBenchmarkWeightedRouting;
+
 /* Current source GPU's outgoing route, in host memory. Counts are in elements.
  * node_offsets has num_nodes + 1 entries and ends at packed_count. x3 and x4
  * each contain packed_count entries. r contains num_tokens * top_k expert IDs. */
@@ -310,10 +323,10 @@ RDMA_PROXY_C_API int rdma_proxy_get_benchmark_routing_config(
 /* All input pointers are borrowed only for this synchronous call. */
 RDMA_PROXY_C_API int rdma_proxy_install_benchmark_routing(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing);
-/* Supply pinned host indices for direct GPU uploads on CUDA backends.
- * Keep the source offsets and indices readable and immutable until successful
- * retirement or successful payload proxy shutdown, including after a partial
- * installation failure. All other inputs, including the sources descriptor
+/* Supply pinned host lists for direct GPU uploads on CUDA backends.
+ * Keep the source offsets, indices and optional source_weights readable and
+ * immutable until successful retirement or successful payload proxy shutdown,
+ * including after a partial installation failure. All other inputs, including the sources descriptor
  * array, are borrowed only during this call.
  * Serialize benchmark routing control calls on each handle. */
 RDMA_PROXY_C_API int rdma_proxy_install_borrowed_benchmark_routing(
@@ -325,13 +338,13 @@ RDMA_PROXY_C_API int rdma_proxy_install_borrowed_benchmark_host_routing(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route);
 /* Borrow both the incoming expert lists and this rank's outgoing node_offsets,
- * x3, x4 and r. Keep those arrays readable and immutable until successful
- * retirement or successful shutdown, including after a partial installation
- * failure. The descriptors and remote_x3/x4 need only survive this call.
+ * x3, x4, r and optional local_weights. Keep them readable and immutable until
+ * successful retirement or successful shutdown, including after a partial
+ * installation failure. The descriptors and remote_x3/x4 need only survive this call.
  * Serialize queries and control calls with retirement, installation and shutdown.
  * Retiring this installation ends access to the outgoing route and assignments
  * until the next successful install. The host-route installer above retains
- * its call-duration lifetime for all four outgoing arrays. */
+ * its call-duration lifetime for the outgoing arrays. */
 RDMA_PROXY_C_API int rdma_proxy_install_borrowed_benchmark_route_views(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route);

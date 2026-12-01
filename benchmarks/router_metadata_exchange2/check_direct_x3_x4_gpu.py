@@ -8,16 +8,72 @@ import struct
 import sys
 from pathlib import Path
 
-from reference import make_routes, metadata_two
+from reference import make_routes, metadata_two, splitmix64
+
+
+def check_weighted_graph(torch, stream):
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+    from metadata_cute import MetadataPlan, RouteGenerator
+    from projection_validation import original_source_routes
+
+    tokens, node, gpu = 257, 1, 3
+    with torch.cuda.stream(stream):
+        r = torch.arange(8, device="cuda", dtype=torch.int32).expand(tokens, 8).clone()
+        original = torch.empty_like(r, dtype=torch.float32)
+        packed = torch.empty(tokens * 8, device="cuda", dtype=torch.float32)
+        plan = MetadataPlan(r, gpu, weights=(original, packed))
+        r_arg, w_arg = from_dlpack(r), from_dlpack(original)
+        cu_stream = cuda.CUstream(stream.cuda_stream)
+        generate = cute.compile(RouteGenerator(node, gpu), r_arg, cutlass.Uint64(0), cu_stream, w_arg)
+        generate(r_arg, cutlass.Uint64(0), cu_stream, w_arg)
+        plan.launch(stream)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        plan.launch(stream)
+    for seed, hot in ((2**64 - 1, False), (17, True), (1234, False)):
+        routes = make_routes(tokens, seed, "hot-high" if hot else "affine")
+        salt = splitmix64(seed ^ (node << 32) ^ gpu ^ 0xD1B54A32D192ED03)
+        weights = []
+        for token in range(tokens):
+            draws = [1 + (splitmix64(salt ^ splitmix64(token * 8 + k)) >> 40) for k in range(8)]
+            total = sum(draws)
+            weights.append([value / total for value in draws])
+        expected = torch.tensor(weights, dtype=torch.float32)
+        with torch.cuda.stream(stream):
+            generate(r_arg, cutlass.Uint64(seed), cu_stream, w_arg)
+            if hot:
+                r.copy_(torch.tensor(routes, dtype=torch.int32))
+            graph.replay()
+        stream.synchronize()
+        if r.cpu().tolist() != routes or not torch.equal(original.cpu(), expected):
+            raise AssertionError("generated top-8 assignments or normalized FP32 weights differ")
+        source_weights = expected.tolist()
+        expert_rows, expert_weights = [], []
+        for dest in range(16):
+            entries = original_source_routes(routes, source_weights, source_gpu=gpu,
+                                             destination_node=dest // 8, destination_gpu=dest % 8,
+                                             num_nodes=2, gpus_per_node=8, num_experts=128)
+            for _, row, weight, _ in sorted(entries):
+                expert_rows.append(row)
+                expert_weights.append(weight)
+        if plan.expert_token_indices.cpu().tolist() != expert_rows or packed.cpu().tolist() != expert_weights:
+            raise AssertionError("packed expert index/weight mismatch on weighted graph replay")
+    print("passed weighted generation and expert-list graph replay", flush=True)
 
 
 def main():
     import torch
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "metadata"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
     from metadata_cute import MetadataPlan
 
     torch.cuda.set_device(0)
     stream = torch.cuda.Stream()
+    check_weighted_graph(torch, stream)
     source = 3  # Test nonzero source-relative mask ordering on physical GPU 0.
     guard, sentinel = 64, 0xA5
     for tokens in (1, 33, 257, 8193):

@@ -46,9 +46,10 @@ struct MetadataEndpoint {
 };
 
 inline MetadataQp::WritePrefix device_index_write(uint64_t send_arena,
-        const rdma_proxy::MemoryRegionInfo& receive_indices, int node, int source, int capacity, int count) {
+        const rdma_proxy::MemoryRegionInfo& receive_indices, int node, int source, int capacity, int count,
+        bool weighted = false) {
     if (!receive_indices.addr || !count) return {};
-    const auto record = two::record_offset((1 - node) * gpus + source, capacity);
+    const auto record = two::record_offset((1 - node) * gpus + source, capacity, weighted);
     const auto values = (record + two::header_words) * sizeof(int32_t);
     const auto destination = two::remote_indices_offset(source, capacity) * sizeof(int32_t);
     return {send_arena + values, receive_indices.addr + destination,
@@ -64,17 +65,19 @@ struct MetadataRdma {
     rdma_proxy::MemoryRegionInfo device_indices_mr{}, remote_indices{};
     std::vector<rdma_proxy::Completion> completions;
     int node, gpu, capacity;
+    bool weighted;
     bool connected = false;
 
     MetadataRdma(int n, int g, int cap, const char* device, int port, int gid,
-                 void* hbm, void* dram, void* device_indices) : node(n), gpu(g), capacity(cap) {
+                 void* hbm, void* dram, void* device_indices, bool with_weights)
+        : node(n), gpu(g), capacity(cap), weighted(with_weights) {
         rdma_proxy::ProxyConfig config;
         config.node_rank = node; config.num_nodes = 2; config.local_gpu_index = gpu;
         config.rdma_device_name = device; config.rdma_port = port; config.gid_index = gid;
         config.send_queue_depth = 32; config.recv_queue_depth = 32; config.cq_depth = 64;
         context = std::make_unique<rdma_proxy::RdmaContext>(config);
         context->initialize();
-        const auto bytes = two::words(capacity) * sizeof(int32_t);
+        const auto bytes = two::words(capacity, weighted) * sizeof(int32_t);
         send_mr = context->register_memory(hbm, bytes, "metadata relay HBM");
         receive_mr = context->register_memory(dram, bytes, "metadata receive DRAM");
         if (device_indices)
@@ -103,14 +106,14 @@ struct MetadataRdma {
         connected = true;
     }
     void post(uint64_t iteration, int source, int count) {
-        const size_t from = two::record_offset((1 - node) * 8 + source, capacity) * 4;
-        const size_t to = two::record_offset(node * 8 + source, capacity) * 4;
-        const auto first = device_index_write(send_mr.addr, remote_indices, node, source, capacity, count);
+        const size_t from = two::record_offset((1 - node) * 8 + source, capacity, weighted) * 4;
+        const size_t to = two::record_offset(node * 8 + source, capacity, weighted) * 4;
+        const auto first = device_index_write(send_mr.addr, remote_indices, node, source, capacity, count, weighted);
         qp->post(two::send_id(iteration, source), send_mr.addr + from, send_mr.lkey,
-                 remote.addr + to, remote.rkey, uint32_t(two::record_bytes(count)), uint32_t(source), first);
+                 remote.addr + to, remote.rkey, uint32_t(two::record_bytes(count, weighted)), uint32_t(source), first);
     }
     void post_x3_x4(uint64_t iteration, int count) {
-        const size_t offset = two::x3_x4_offset(capacity) * sizeof(int32_t);
+        const size_t offset = two::x3_x4_offset(capacity, weighted) * sizeof(int32_t);
         qp->post(two::send_id(iteration, two::x3_x4_tag), send_mr.addr + offset,
             send_mr.lkey, remote.addr + offset, remote.rkey,
             uint32_t(two::x3_x4_bytes(count)), two::x3_x4_tag);

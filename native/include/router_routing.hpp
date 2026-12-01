@@ -26,12 +26,14 @@ public:
     // Snapshot the completed benchmark's canonical source outputs. No GPU
     // pointer is retained after this call.
     void initialize_benchmark(uintptr_t device_r, uintptr_t device_node_offsets,
-                              uintptr_t device_x3, uintptr_t device_x4);
+                              uintptr_t device_x3, uintptr_t device_x4, const float* host_weights = nullptr);
     void initialize_benchmark_host(const int32_t* r, const int32_t* node_offsets,
-                                   const int32_t* x3, const uint8_t* x4, uint64_t packed_count);
-    // The caller keeps these four host arrays immutable for this route's lifetime.
+                                   const int32_t* x3, const uint8_t* x4, uint64_t packed_count,
+                                   const float* weights = nullptr);
+    // The caller keeps the host arrays immutable for this route's lifetime.
     void borrow_benchmark_host(const int32_t* r, const int32_t* node_offsets,
-                               const int32_t* x3, const uint8_t* x4, uint64_t packed_count);
+                               const int32_t* x3, const uint8_t* x4, uint64_t packed_count,
+                               const float* weights = nullptr);
     bool has_borrowed_source_route() const { return borrowed_.r != nullptr; }
     TokenIndexView token_indices_view(int node_rank) const;
     TokenMaskView token_masks_view(int node_rank) const;
@@ -48,6 +50,7 @@ public:
     int experts_per_gpu() const;
     const std::vector<int32_t>& original_experts() const;
     const std::vector<float>& original_weights() const;
+    void copy_original_weights(float* destination) const;
     struct DeviceTables {
         const int32_t* expert_offsets{};
         const int32_t* expert_indices{};
@@ -65,7 +68,8 @@ private:
     void validate_benchmark_experts(ExpertIndexView experts) const;
     std::size_t benchmark_packed_rows(const int32_t* offsets) const;
     void copy_benchmark_nodes(const int32_t* offsets, const int32_t* x3, const uint8_t* x4);
-    void finish_benchmark_route();
+    void validate_benchmark_weights(const float* weights) const;
+    void finish_benchmark_route(const float* weights);
     void initialize_mock();
     void generate_source_weights();
     void align_expert_weights();
@@ -83,6 +87,7 @@ private:
         const int32_t* offsets{};
         const int32_t* x3{};
         const uint8_t* x4{};
+        const float* weights{};
     } borrowed_;
     std::shared_ptr<Workspace> workspace_;
     DeviceTables device_tables_{};

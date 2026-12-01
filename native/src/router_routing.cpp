@@ -3,6 +3,7 @@
 #include "logging.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -141,13 +142,12 @@ void RouterRouting::validate_benchmark_node_slice(
 }
 
 void RouterRouting::require_fresh_benchmark_route() const {
-    if (initialized_ || !config_.router_benchmark_metadata_enabled ||
-        config_.router_weighted_contributions_enabled)
-        throw std::runtime_error("benchmark source snapshot requires fresh unweighted routing");
+    if (initialized_ || !config_.router_benchmark_metadata_enabled)
+        throw std::runtime_error("benchmark source snapshot requires fresh benchmark routing");
 }
 
 void RouterRouting::initialize_benchmark(uintptr_t device_r, uintptr_t device_node_offsets,
-                                         uintptr_t device_x3, uintptr_t device_x4) {
+                                         uintptr_t device_x3, uintptr_t device_x4, const float* host_weights) {
     require_fresh_benchmark_route();
     if (!device_r || !device_node_offsets || !device_x3 || !device_x4 ||
         device_r % alignof(int32_t) || device_node_offsets % alignof(int32_t) ||
@@ -181,15 +181,16 @@ void RouterRouting::initialize_benchmark(uintptr_t device_r, uintptr_t device_no
     copy_benchmark_nodes(offsets.data(), x3.data(), x4.data());
     original_experts_.resize(config_.num_tokens * config_.router_top_k);
     read(original_experts_, device_r);
-    finish_benchmark_route();
+    finish_benchmark_route(host_weights);
 }
 
 void RouterRouting::initialize_benchmark_host(const int32_t* r, const int32_t* offsets,
-                                              const int32_t* x3, const uint8_t* x4, uint64_t packed_count) {
+                                              const int32_t* x3, const uint8_t* x4, uint64_t packed_count,
+                                              const float* weights) {
     validate_benchmark_host(r, offsets, x3, x4, packed_count);
     copy_benchmark_nodes(offsets, x3, x4);
     original_experts_.assign(r, r + config_.num_tokens * config_.router_top_k);
-    finish_benchmark_route();
+    finish_benchmark_route(weights);
 }
 
 void RouterRouting::validate_benchmark_host(const int32_t* r, const int32_t* offsets,
@@ -206,7 +207,8 @@ void RouterRouting::validate_benchmark_host(const int32_t* r, const int32_t* off
 }
 
 void RouterRouting::borrow_benchmark_host(const int32_t* r, const int32_t* offsets,
-                                         const int32_t* x3, const uint8_t* x4, uint64_t packed_count) {
+                                         const int32_t* x3, const uint8_t* x4, uint64_t packed_count,
+                                         const float* weights) {
     validate_benchmark_host(r, offsets, x3, x4, packed_count);
     for (int node = 0; node < config_.num_nodes; ++node) {
         const auto start = offsets[node];
@@ -214,7 +216,8 @@ void RouterRouting::borrow_benchmark_host(const int32_t* r, const int32_t* offse
                                       offsets[node + 1] - start);
     }
     validate_benchmark_experts({r, config_.num_tokens * config_.router_top_k});
-    borrowed_ = {r, offsets, x3, x4};
+    validate_benchmark_weights(weights);
+    borrowed_ = {r, offsets, x3, x4, weights};
     initialized_ = true;
 }
 
@@ -247,9 +250,22 @@ void RouterRouting::validate_benchmark_experts(ExpertIndexView experts) const {
             throw std::runtime_error("benchmark R contains an out-of-range expert");
 }
 
-void RouterRouting::finish_benchmark_route() {
+void RouterRouting::validate_benchmark_weights(const float* weights) const {
+    if ((weights != nullptr) != config_.router_weighted_contributions_enabled ||
+        reinterpret_cast<uintptr_t>(weights) % alignof(float))
+        throw std::runtime_error("invalid benchmark original route weights");
+    if (weights && config_.router_benchmark_metadata_validation_enabled) {
+        for (std::size_t i = 0; i < config_.num_tokens * config_.router_top_k; ++i)
+            if (!std::isfinite(weights[i]) || weights[i] < 0)
+                throw std::runtime_error("invalid benchmark original route weight");
+    }
+}
+
+void RouterRouting::finish_benchmark_route(const float* weights) {
     validate_benchmark_experts({original_experts_.data(), original_experts_.size()});
-    generate_source_weights();
+    validate_benchmark_weights(weights);
+    if (weights) original_weights_.assign(weights, weights + original_experts_.size());
+    else original_weights_.assign(original_experts_.size(), 1.0f);
     initialized_ = true;
 }
 
@@ -354,8 +370,19 @@ const std::vector<int32_t>& RouterRouting::original_experts() const {
 
 const std::vector<float>& RouterRouting::original_weights() const {
     if (!initialized_) throw std::runtime_error("router routing is not initialized");
-    if (has_borrowed_source_route()) throw std::runtime_error("borrowed benchmark route has implicit unit weights");
+    if (has_borrowed_source_route()) throw std::runtime_error("borrowed routing requires a weight copy");
     return original_weights_;
+}
+
+void RouterRouting::copy_original_weights(float* destination) const {
+    if (!has_borrowed_source_route()) {
+        const auto& weights = original_weights();
+        std::copy(weights.begin(), weights.end(), destination);
+    } else {
+        const auto count = config_.num_tokens * config_.router_top_k;
+        if (borrowed_.weights) std::copy_n(borrowed_.weights, count, destination);
+        else std::fill_n(destination, count, 1.0f);
+    }
 }
 
 void RouterRouting::generate_source_weights() {

@@ -998,9 +998,9 @@ void validate_config(const ProxyConfig& config) {
     if (config.router_benchmark_metadata_enabled &&
         (!config.router_dynamic_routing_enabled || config.num_nodes != 2 ||
          config.num_gpus_per_node != 8 || config.router_num_experts != 128 || config.router_top_k != 8 ||
-         config.router_weighted_contributions_enabled || config.num_tokens > 10000000)) {
+         config.num_tokens > 10000000)) {
         throw std::runtime_error("benchmark metadata exchange requires dynamic routing on two nodes of "
-                                 "eight GPUs, 128 experts, top-8, unweighted routes and at most 10000000 tokens");
+                                 "eight GPUs, 128 experts, top-8 and at most 10000000 tokens");
     }
     if (config.router_weighted_contributions_enabled && !config.router_routing_enabled)
         throw std::runtime_error("router_weighted_contributions_enabled requires router_routing_enabled");

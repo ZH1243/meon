@@ -90,8 +90,10 @@ int main(int argc, char** argv) {
             rejected_typo = std::string(e.what()).find("must be a boolean") != std::string::npos;
         }
         assert(rejected_typo);
+        args[3] = "--router_weighted_contributions_enabled=true";
+        assert(rdma_proxy::load_config(4, const_cast<char**>(args)).router_weighted_contributions_enabled);
         for (const auto unsupported : {"--router_dynamic_routing_enabled=false", "--num_gpus_per_node=4",
-                                       "--num_experts=256", "--top_k=4", "--router_weighted_contributions_enabled=true",
+                                       "--num_experts=256", "--top_k=4",
                                        "--num_tokens=10000001"}) {
             args[3] = unsupported;
             bool rejected = false;

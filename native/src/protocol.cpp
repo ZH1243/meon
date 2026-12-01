@@ -206,6 +206,7 @@ std::string serialize_router_expert_metadata(
     const RouterExpertMetadata& metadata) {
     const auto offsets = metadata.offsets_view();
     const auto indices = metadata.indices_view();
+    const auto weights = metadata.weights_view();
     if (metadata.experts_per_gpu <= 0 || offsets.size() !=
             static_cast<std::size_t>(metadata.experts_per_gpu) + 1) {
         throw std::runtime_error("router expert metadata offset count is invalid");
@@ -222,10 +223,10 @@ std::string serialize_router_expert_metadata(
 
     if (metadata.top_k <= 0 || metadata.top_k > metadata.num_experts)
         throw std::runtime_error("router expert metadata top_k is invalid");
-    if (metadata.expert_route_weights.size() !=
+    if (weights.size() !=
         (metadata.weighted_contributions ? indices.size() : 0))
         throw std::runtime_error("router expert weight count does not match routing mode");
-    for (float weight : metadata.expert_route_weights)
+    for (float weight : weights)
         if (!std::isfinite(weight) || weight < 0.0f)
             throw std::runtime_error("router expert weights must be finite and nonnegative");
     std::ostringstream out;
@@ -242,13 +243,13 @@ std::string serialize_router_expert_metadata(
         << metadata.num_tokens << ' '
         << indices.size() << ' '
         << (metadata.weighted_contributions ? 1 : 0) << ' '
-        << metadata.expert_route_weights.size() << ' ' << metadata.top_k;
+        << weights.size() << ' ' << metadata.top_k;
     for (const auto offset : offsets) out << ' ' << offset;
     for (const auto index : indices) out << ' ' << index;
     // Decimal uint32 bit patterns preserve every FP32 bit without text rounding.
     static_assert(sizeof(float) == sizeof(uint32_t) && std::numeric_limits<float>::is_iec559,
                   "router protocol requires IEEE binary32");
-    for (float weight : metadata.expert_route_weights) {
+    for (float weight : weights) {
         uint32_t bits;
         std::memcpy(&bits, &weight, sizeof(bits));
         out << ' ' << bits;

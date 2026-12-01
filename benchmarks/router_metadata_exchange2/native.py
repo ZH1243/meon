@@ -36,10 +36,11 @@ class Proxy:
     def __init__(self, library, rank, device, tokens, shm_name, timeout, validate, core,
                  per_source_readback=False, metadata_barrier=False, batch_payload_copy=False,
                  nodes=1, node=0, d2h_after_local_staging=False, local_staging_after_d2h=False,
-                 receiver_kernel=False, receiver_overlap_exchange=False):
+                 receiver_kernel=False, receiver_overlap_exchange=False, weights=None):
         self.experts_per_gpu = 128 // (nodes * 8)
         self.nodes = nodes
         self.tokens = tokens
+        self.weights = weights  # The exchange and captured graph borrow both device allocations.
         self.lib = C.CDLL(str(library))  # CDLL releases the GIL in native calls.
         self.handle = C.c_void_p()
         self.lib.rme2_abi_version.restype = C.c_int
@@ -83,11 +84,18 @@ class Proxy:
             self.lib.rme2_device_indices.argtypes = [
                 C.c_void_p, C.c_int, C.POINTER(C.c_void_p), C.POINTER(C.c_int)]
             self.lib.rme2_device_indices.restype = C.c_int
-        if self.lib.rme2_abi_version() != 15:
-            raise RuntimeError("native ABI mismatch; rebuild the library")
-        self.check(self.lib.rme2_create(rank, device, tokens, shm_name.encode(), timeout,
-                                       int(validate), core, int(per_source_readback), int(metadata_barrier),
-                                       nodes, node, C.byref(self.handle)))
+        create = self.lib.rme2_create
+        weight_addresses = ()
+        if weights is not None:
+            create = getattr(self.lib, "rme2_create_weighted", None)
+            if create is None:
+                raise RuntimeError("weighted routes require rebuilding librouter_metadata_exchange2")
+            create.argtypes = [*self.lib.rme2_create.argtypes[:-1], C.c_void_p, C.c_void_p, C.POINTER(C.c_void_p)]
+            create.restype = C.c_int
+            weight_addresses = tuple(w.data_ptr() for w in weights)
+        self.check(create(rank, device, tokens, shm_name.encode(), timeout, int(validate), core,
+                          int(per_source_readback), int(metadata_barrier), nodes, node,
+                          *weight_addresses, C.byref(self.handle)))
         try:
             self.check(self.lib.rme2_set_batch_payload_copy(self.handle, int(batch_payload_copy)))
             self.check(self.lib.rme2_set_d2h_after_local_staging(self.handle, int(d2h_after_local_staging)))

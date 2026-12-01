@@ -23,14 +23,14 @@ __global__ void delay(uint64_t cycles) {
 // work stream without any intervening CPU synchronization. A delayed producer
 // must not let this consumer observe stale headers or partially copied payloads.
 __global__ void consume_host(const int32_t* arena, const int32_t* host, int node,
-                              int capacity, uint64_t epoch,
+                              int capacity, uint64_t epoch, bool weighted,
                               const rme2::receiver::Result* results, int32_t* status) {
     namespace two = rme2::two;
     __shared__ int bad;
     if (threadIdx.x == 0) bad = 0;
     __syncthreads();
     for (int slot = 0; slot < rme2::receiver::records; ++slot) {
-        const size_t offset = two::directory_words + size_t(slot) * (capacity + two::header_words);
+        const size_t offset = two::record_offset(slot, capacity, weighted);
         if (threadIdx.x == 0 && (results[slot].epoch != epoch || results[slot].error))
             atomicOr(&bad, 1);
         if (threadIdx.x < two::header_words &&
@@ -38,7 +38,7 @@ __global__ void consume_host(const int32_t* arena, const int32_t* host, int node
             atomicOr(&bad, 1);
         if (slot < two::sources && slot / 8 == node) {
             const int count = arena[offset + 15];
-            for (int i = threadIdx.x; i < two::header_words + count; i += blockDim.x)
+            for (int i = threadIdx.x; i < two::header_words + count * (weighted ? 2 : 1); i += blockDim.x)
                 if (host[offset + i] != arena[offset + i]) atomicOr(&bad, 1);
         }
     }
@@ -59,17 +59,17 @@ constexpr int sentinel = -777777;
 constexpr size_t source_guard_bytes = 16;
 constexpr uint8_t source_guard = 0x5a;
 
-ReceiverSourceCopy source_copy(Device& d, int tokens) {
-    const auto input = rme2::receiver::source_snapshot(d.source_device, tokens);
+ReceiverSourceCopy source_copy(Device& d, int tokens, bool weighted) {
+    const auto input = rme2::receiver::source_snapshot(d.source_device, tokens, weighted);
     return {input.node_offsets, input.x3, input.x4, input.r,
-            rme2::receiver::source_snapshot(d.source_mapped, tokens)};
+            rme2::receiver::source_snapshot(d.source_mapped, tokens, weighted), input.weights};
 }
 
-void prepare_source(Device& d, int tokens, int source, int pattern, uint64_t epoch) {
-    const auto bytes = rme2::receiver::source_snapshot_bytes(tokens);
+void prepare_source(Device& d, int tokens, int source, int pattern, uint64_t epoch, bool weighted) {
+    const auto bytes = rme2::receiver::source_snapshot_bytes(tokens, weighted);
     // Give input tails a different value from the output guard to catch over-copies.
     d.source_cpu.assign((bytes + 3) / 4, -1);
-    const auto input = rme2::receiver::source_snapshot(d.source_cpu.data(), tokens);
+    const auto input = rme2::receiver::source_snapshot(d.source_cpu.data(), tokens, weighted);
     const int lengths[][2] = {{0, 0}, {tokens, tokens}, {tokens, 0}, {0, tokens},
                               {tokens / 2, (tokens + 1) / 2}};
     input.node_offsets[0] = 0;
@@ -82,31 +82,35 @@ void prepare_source(Device& d, int tokens, int source, int pattern, uint64_t epo
             input.x4[first + i] = uint8_t(1u << ((source + node + pattern) % 8));
         }
     }
-    for (int i = 0; i < 8 * tokens; ++i) input.r[i] = int((epoch + i + 8 * source) % 128);
+    for (int i = 0; i < 8 * tokens; ++i) {
+        input.r[i] = int((epoch + i + 8 * source) % 128);
+        if (weighted) input.weights[i] = (input.r[i] + 1) / 128.0f;
+    }
     check(cudaMemcpyAsync(d.source_device, d.source_cpu.data(), bytes, cudaMemcpyHostToDevice, d.send));
     std::memset(d.source_host, source_guard, bytes + source_guard_bytes);
 }
 
-void check_source(Device& d, int tokens, bool enabled) {
-    const auto bytes = rme2::receiver::source_snapshot_bytes(tokens);
+void check_source(Device& d, int tokens, bool enabled, bool weighted) {
+    const auto bytes = rme2::receiver::source_snapshot_bytes(tokens, weighted);
     std::vector<int32_t> expected((bytes + source_guard_bytes + 3) / 4);
     std::memset(expected.data(), source_guard, expected.size() * sizeof(int32_t));
     if (enabled) {
-        const auto input = rme2::receiver::source_snapshot(d.source_cpu.data(), tokens);
-        const auto out = rme2::receiver::source_snapshot(expected.data(), tokens);
+        const auto input = rme2::receiver::source_snapshot(d.source_cpu.data(), tokens, weighted);
+        const auto out = rme2::receiver::source_snapshot(expected.data(), tokens, weighted);
         std::copy_n(input.node_offsets, 3, out.node_offsets);
         std::copy_n(input.x3, input.node_offsets[2], out.x3);
         std::copy_n(input.x4, input.node_offsets[2], out.x4);
         std::copy_n(input.r, 8 * tokens, out.r);
+        if (weighted) std::copy_n(input.weights, 8 * tokens, out.weights);
     }
     require(std::memcmp(expected.data(), d.source_host, bytes + source_guard_bytes) == 0,
             "outgoing source snapshot, unused tail or end guard differs");
 }
 
-void run(int tokens, bool overlap_exchange) {
+void run(int tokens, bool overlap_exchange, bool weighted = false) {
     using namespace rme2;
     const int capacity = tokens * 8;
-    const size_t words = two::words(capacity);
+    const size_t words = two::words(capacity, weighted);
     std::array<Device, 8> gpu{};
     PeerArenas peers{};
     for (int g = 0; g < 8; ++g) {
@@ -116,8 +120,8 @@ void run(int tokens, bool overlap_exchange) {
         check(cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate, g));
         require(clock_rate_khz > 0, "receiver test requires a positive GPU clock rate");
         d.cycles_per_ms = static_cast<uint64_t>(clock_rate_khz);
-        check(cudaMalloc(reinterpret_cast<void**>(&d.arena), receiver::allocation_bytes(capacity)));
-        check(cudaMemset(d.arena, 0, receiver::allocation_bytes(capacity)));
+        check(cudaMalloc(reinterpret_cast<void**>(&d.arena), receiver::allocation_bytes(capacity, weighted)));
+        check(cudaMemset(d.arena, 0, receiver::allocation_bytes(capacity, weighted)));
         peers.ptr[g] = d.arena;
         check(cudaHostAlloc(reinterpret_cast<void**>(&d.host), words * 4, cudaHostAllocMapped));
         check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d.mapped), d.host, 0));
@@ -127,7 +131,7 @@ void run(int tokens, bool overlap_exchange) {
         check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d.mapped_consumer_status), d.consumer_status, 0));
         check(cudaMalloc(reinterpret_cast<void**>(&d.offsets), 129 * 4));
         check(cudaMalloc(reinterpret_cast<void**>(&d.values), capacity * 4));
-        const auto bytes = receiver::source_snapshot_bytes(tokens);
+        const auto bytes = receiver::source_snapshot_bytes(tokens, weighted);
         check(cudaMalloc(reinterpret_cast<void**>(&d.source_device), bytes));
         check(cudaHostAlloc(reinterpret_cast<void**>(&d.source_host), bytes + source_guard_bytes, cudaHostAllocMapped));
         check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d.source_mapped), d.source_host, 0));
@@ -165,7 +169,7 @@ void run(int tokens, bool overlap_exchange) {
                 // exchange_start orders all three fixture uploads before either receiver gate.
                 check(cudaMemcpyAsync(d.offsets, d.offsets_cpu.data(), 129 * 4, cudaMemcpyHostToDevice, d.send));
                 check(cudaMemcpyAsync(d.values, d.values_cpu.data(), capacity * 4, cudaMemcpyHostToDevice, d.send));
-                prepare_source(d, tokens, source, pattern, epoch);
+                prepare_source(d, tokens, source, pattern, epoch, weighted);
             }
             // Delay one producer. Early receivers must wait for its current
             // epoch rather than reading last iteration's payload or header.
@@ -177,19 +181,19 @@ void run(int tokens, bool overlap_exchange) {
                 // this iteration's peer publications. No global start barrier.
                 check(cudaEventRecord(d.exchange_start, d.send));
                 if (source == 7) delay<<<1, 1, 0, d.send>>>(d.cycles_per_ms * 5);
-                const auto local = source_copy(d, tokens);
+                const auto local = source_copy(d, tokens, weighted);
                 launch_exchange_two(peers, source, node, capacity, epoch, d.offsets, d.values,
-                                    local.node_offsets, local.x3, local.x4, false, true, d.send);
+                                    local.node_offsets, local.x3, local.x4, false, true, d.send, local.weights);
                 check(cudaGetLastError());
                 check(cudaEventRecord(d.sent, d.send));
                 check(cudaStreamWaitEvent(d.receive, overlap_exchange ? d.exchange_start : d.sent, 0));
                 launch_receiver(d.arena, d.mapped, source, node, capacity, epoch,
                                 d.cycles_per_ms * 10000, d.mapped_results, d.receive,
-                                source % 2 == 0 ? local : ReceiverSourceCopy{});
+                                source % 2 == 0 ? local : ReceiverSourceCopy{}, weighted);
                 check(cudaGetLastError());
                 check(cudaEventRecord(d.received, d.receive));
                 check(cudaStreamWaitEvent(d.send, d.received, 0));
-                consume_host<<<1, 256, 0, d.send>>>(d.arena, d.mapped, node, capacity, epoch,
+                consume_host<<<1, 256, 0, d.send>>>(d.arena, d.mapped, node, capacity, epoch, weighted,
                                                    d.mapped_results, d.mapped_consumer_status);
                 check(cudaGetLastError());
                 check(cudaEventRecord(d.consumed, d.send));
@@ -198,7 +202,7 @@ void run(int tokens, bool overlap_exchange) {
                 check(cudaSetDevice(dest));
                 auto& d = gpu[dest];
                 check(cudaEventSynchronize(d.received));
-                check_source(d, tokens, dest % 2 == 0);
+                check_source(d, tokens, dest % 2 == 0, weighted);
                 // A receiver can now finish before its local exchange. Both
                 // streams must drain before inputs/arenas are reused or freed.
                 check(cudaEventSynchronize(d.sent));
@@ -215,15 +219,19 @@ void run(int tokens, bool overlap_exchange) {
                     const int first = input.offsets_cpu[global_dest * 8];
                     const int count = input.offsets_cpu[(global_dest + 1) * 8] - first;
                     auto* out = expected.data() + slot * two::header_words;
-                    out[0] = two::magic; out[1] = two::version;
+                    out[0] = two::magic; out[1] = weighted ? two::weighted_version : two::version;
                     out[2] = int32_t(uint32_t(epoch)); out[3] = int32_t(uint32_t(epoch >> 32));
                     out[4] = node * 8 + source; out[5] = global_dest; out[6] = first;
                     for (int e = 0; e <= 8; ++e)
                         out[7 + e] = input.offsets_cpu[global_dest * 8 + e] - first;
                     if (slot / 8 == node) {
-                        auto* record = expected.data() + two::record_offset(slot, capacity);
+                        auto* record = expected.data() + two::record_offset(slot, capacity, weighted);
                         std::copy_n(out, two::header_words, record);
                         std::copy_n(input.values_cpu.data() + first, count, record + two::header_words);
+                        if (weighted) {
+                            const auto snapshot = receiver::source_snapshot(gpu[source].source_cpu.data(), tokens, true);
+                            std::memcpy(record + two::header_words + count, snapshot.weights + first, count * sizeof(float));
+                        }
                     }
                 }
                 auto* route_header = expected.data() + two::sources * two::header_words;
@@ -241,28 +249,28 @@ void run(int tokens, bool overlap_exchange) {
     }
     check(cudaSetDevice(0));
     auto& d = gpu[0];
-    const auto bad_slot = two::record_offset(8 + 1, capacity);
+    const auto bad_slot = two::record_offset(8 + 1, capacity, weighted);
     const int32_t invalid_count = capacity + 1;
     check(cudaMemcpyAsync(d.arena + bad_slot + 15, &invalid_count, sizeof(invalid_count),
                           cudaMemcpyHostToDevice, d.receive));
     std::fill(d.host, d.host + words, sentinel);
     launch_receiver(d.arena, d.mapped, 0, 1, capacity, epoch, d.cycles_per_ms * 1000,
-                    d.mapped_results, d.receive);
+                    d.mapped_results, d.receive, {}, weighted);
     check(cudaStreamSynchronize(d.receive));
     require(d.results[9].error == receiver::record_error, "invalid count was not rejected");
     require(d.host[bad_slot] == sentinel && d.host[9 * two::header_words] == sentinel, "invalid record overwrote host memory");
     // Reuse the same published inbox and replace only the source offsets.
     // Rejecting this length must happen before reading x3/x4 beyond capacity.
-    const auto local = source_copy(d, tokens);
+    const auto local = source_copy(d, tokens, weighted);
     const int32_t too_long[] = {0, tokens, 2 * tokens + 1};
-    const auto device_source = receiver::source_snapshot(d.source_device, tokens);
+    const auto device_source = receiver::source_snapshot(d.source_device, tokens, weighted);
     check(cudaMemcpyAsync(device_source.node_offsets, too_long, sizeof(too_long),
                           cudaMemcpyHostToDevice, d.receive));
-    std::memset(d.source_host, source_guard, receiver::source_snapshot_bytes(tokens) + source_guard_bytes);
+    std::memset(d.source_host, source_guard, receiver::source_snapshot_bytes(tokens, weighted) + source_guard_bytes);
     launch_receiver(d.arena, d.mapped, 0, 1, capacity, epoch, d.cycles_per_ms * 1000,
-                    d.mapped_results, d.receive, local);
+                    d.mapped_results, d.receive, local, weighted);
     check(cudaStreamSynchronize(d.receive));
-    const auto snapshot = receiver::source_snapshot(d.source_host, tokens);
+    const auto snapshot = receiver::source_snapshot(d.source_host, tokens, weighted);
     require(std::equal(too_long, too_long + 3, snapshot.node_offsets) &&
             !receiver::valid_source_offsets(snapshot.node_offsets[0], snapshot.node_offsets[1],
                                             snapshot.node_offsets[2], tokens),
@@ -274,7 +282,7 @@ void run(int tokens, bool overlap_exchange) {
             "invalid source offsets overwrote pinned x3/x4");
     std::fill(d.host, d.host + words, sentinel);
     launch_receiver(d.arena, d.mapped, 0, 1, capacity, epoch + 1, d.cycles_per_ms * 5,
-                    d.mapped_results, d.receive);
+                    d.mapped_results, d.receive, {}, weighted);
     check(cudaStreamSynchronize(d.receive));
     for (int s = 0; s < receiver::records; ++s)
         require(d.results[s].epoch == epoch + 1 && d.results[s].error == receiver::timeout_error,
@@ -315,6 +323,7 @@ int main() {
         }
         for (bool overlap : {false, true}) {
             for (int tokens : {1, 33, 257, 20480}) run(tokens, overlap);
+            run(257, overlap, true);
             std::cout << "receiver CUDA: overlap_exchange=" << overlap
                       << "; publication, self/directory readback, downstream ordering, guards and timeout passed\n";
         }

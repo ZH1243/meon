@@ -73,6 +73,7 @@ struct RoutingArrayView {
     T back() const { return entries[count - 1]; }
 };
 using ExpertIndexView = RoutingArrayView<int32_t>;
+using RouteWeightView = RoutingArrayView<float>;
 using TokenMaskView = RoutingArrayView<uint8_t>;
 
 // Native x3 rows are size_t, while the benchmark publishes validated int32 rows.
@@ -120,9 +121,11 @@ struct RouterExpertMetadata {
     // Immutable FP32 weights aligned with A_idx list positions, not token IDs.
     std::vector<float> expert_route_weights;
 
-    void borrow_expert_lists(const int32_t* offsets, const int32_t* indices, std::size_t count) {
+    void borrow_expert_lists(const int32_t* offsets, const int32_t* indices, std::size_t count,
+                             const float* weights = nullptr) {
         borrowed_offsets_ = offsets;
         borrowed_indices_ = {indices, count};
+        borrowed_weights_ = {weights, weights ? count : 0};
     }
     bool has_borrowed_expert_lists() const { return borrowed_offsets_ != nullptr; }
     ExpertIndexView offsets_view() const {
@@ -134,11 +137,16 @@ struct RouterExpertMetadata {
         if (has_borrowed_expert_lists()) return borrowed_indices_;
         return {expert_token_indices.data(), expert_token_indices.size()};
     }
+    RouteWeightView weights_view() const {
+        if (has_borrowed_expert_lists()) return borrowed_weights_;
+        return {expert_route_weights.data(), expert_route_weights.size()};
+    }
 
 private:
     // The caller keeps both spans immutable through generation retirement.
     const int32_t* borrowed_offsets_{nullptr};
     ExpertIndexView borrowed_indices_{nullptr, 0};
+    RouteWeightView borrowed_weights_{nullptr, 0};
 };
 
 // Return traffic has its own immediate namespace; forward marker remains UINT32_MAX.

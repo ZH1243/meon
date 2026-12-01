@@ -248,6 +248,13 @@ Allocate/compile once; changing R in place is supported if its contract is
 preserved. One plan's scratch/output buffers cannot be used concurrently.
 Caller-provided streams must wait for any producer that updates R.
 
+For weighted routes, pass `weights=(original, packed)` to `MetadataPlan`.
+Supply two disjoint, contiguous CUDA FP32 tensors on R's device. The source
+provides `original[T,8]` in token and top-8 slot order. The last metadata
+kernel writes `packed[T*8]` with the same expert offsets and positions as
+`plan.expert_token_indices`. Order updates to the original weights with updates
+to R and drain readers of both packed outputs before reusing the plan.
+
 Host-only contract tests (no CUDA/PyTorch dependency):
 
 ```bash

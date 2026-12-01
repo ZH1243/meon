@@ -37,6 +37,10 @@ class BenchmarkRouting(C.Structure):
     ]
 
 
+class BenchmarkWeightedRouting(BenchmarkRouting):
+    _fields_ = [("source_weights", C.POINTER(C.c_float) * 16), ("local_weights", C.POINTER(C.c_float))]
+
+
 class BenchmarkHostRoute(C.Structure):
     _fields_ = [
         ("struct_size", C.c_uint64), ("node_offset_count", C.c_uint64),
@@ -125,11 +129,12 @@ class _PreparationStats:
 class BenchmarkMetadataBackend:
     """One benchmark metadata worker, IPC arena and same-index QP per meon rank."""
 
-    def __init__(self, library, handle, torch, device_buffers, *, concurrent_compute=False):
+    def __init__(self, library, handle, torch, device_buffers, *, concurrent_compute=False, weighted=False):
         self.library = library
         self.handle = handle
         self.torch = torch
         self.device_buffers = device_buffers
+        self.weighted = weighted
         self.session = None
         self.dist = None
         self.group = None
@@ -267,12 +272,13 @@ class BenchmarkMetadataBackend:
             source, destination = self.device_buffers.benchmark_staging_buffers()
             if source.shape != destination.shape or source.dtype != destination.dtype or source.shape[0] != c.num_tokens:
                 raise ValueError("local staging buffers disagree with the routed workload")
-            return socket.gethostname(), (c.num_tokens, c.router_seed, tuple(source.shape), str(source.dtype))
+            shape = (c.num_tokens, c.router_seed, tuple(source.shape), str(source.dtype))
+            return socket.gethostname(), shape + (("weighted",) if self.weighted else ())
 
         shapes = self._all(self._setup_step("checking benchmark topology", local_setup))
         if len({shape for _, shape in shapes}) != 1 or any(
                 len({host for host, _ in shapes[n:n + 8]}) != 1 for n in (0, 8)):
-            raise ValueError("benchmark metadata token shape, seed, dtype or node rank grouping differs across ranks")
+            raise ValueError("benchmark metadata shape, seed, dtype, weight mode or node rank grouping differs across ranks")
 
         names = ["/meon_rme2_" + uuid.uuid4().hex if self.rank == 0 else None]
         dist.broadcast_object_list(names, src=0, group=self.group)
@@ -282,10 +288,16 @@ class BenchmarkMetadataBackend:
 
         def create():
             proxy_cls = _load_module("_meon_rme2_native", _BENCH / "native.py").Proxy
+            weights = None
+            if self.weighted:
+                torch = self.torch
+                device = torch.device("cuda", self.local)
+                weights = (torch.empty((c.num_tokens, 8), device=device, dtype=torch.float32),
+                           torch.empty(c.num_tokens * 8, device=device, dtype=torch.float32))
             self.session = proxy_cls(library_path, self.local, self.local, c.num_tokens, shm_name,
                                      c.completion_timeout_ms / 1000, False, -1, nodes=2, node=self.node,
                                      receiver_kernel=True, receiver_overlap_exchange=True,
-                                     local_staging_after_d2h=True)
+                                     local_staging_after_d2h=True, weights=weights)
 
         self._setup_step("creating node metadata control", lambda: create() if self.local == 0 else None)
         self._setup_step("joining node metadata control", lambda: create() if self.local != 0 else None)
@@ -346,8 +358,9 @@ class BenchmarkMetadataBackend:
             batch.restype = C.c_int
             # Each install consumes the descriptors synchronously. The pointed-to
             # records remain owned by the exchange through retirement.
+            record_type = BenchmarkWeightedRouting if self.weighted else BenchmarkRouting
             self.route_view_buffers = ((BenchmarkSource * 16)(),
-                                       BenchmarkRouting(struct_size=C.sizeof(BenchmarkRouting)),
+                                       record_type(struct_size=C.sizeof(record_type)),
                                        BenchmarkHostRoute(struct_size=C.sizeof(BenchmarkHostRoute)))
             self.batched_route_view = batch
             self.wait_metadata = getattr(self.session.lib, "rme2_wait_metadata", None)
@@ -374,15 +387,18 @@ class BenchmarkMetadataBackend:
             self.r = torch.arange(8, device=device, dtype=torch.int32).expand(self.config.num_tokens, 8).clone()
             self.plan = module.MetadataPlan(self.r, self.local,
                                             rdma_x3_x4_payload=self.session.enable_direct_x3_x4(),
-                                            remote_output_node=1 - self.node)
+                                            remote_output_node=1 - self.node, weights=self.session.weights)
             self._enable_source_snapshot()
+            if self.weighted and self.batched_route_view is None:
+                raise RuntimeError("weighted benchmark routing requires the batched host route handoff")
             self.staging = module.LocalStagingPlan(self.plan, *self.device_buffers.benchmark_staging_buffers(),
                                                   node_rank=self.node)
             self.r_argument = from_dlpack(self.r)
             self.cu_stream = cuda.CUstream(self.stream.cuda_stream)
             self.seed_type = cutlass.Uint64
-            self.generator = cute.compile(module.RouteGenerator(), self.r_argument,
-                                          self.seed_type(self.config.router_seed), self.cu_stream)
+            self.generator_weights = (from_dlpack(self.session.weights[0]),) if self.weighted else ()
+            self.generator = cute.compile(module.RouteGenerator(self.node, self.local), self.r_argument,
+                                          self.seed_type(self.config.router_seed), self.cu_stream, *self.generator_weights)
             # Prime the same operations as the benchmark, against the actual
             # payload allocation. The first measured gather overwrites its prefix.
             self._generate(0)
@@ -394,7 +410,7 @@ class BenchmarkMetadataBackend:
 
     def _generate(self, iteration):
         seed = _generation_seed(self.config.router_seed, self.rank, iteration)
-        self.generator(self.r_argument, self.seed_type(seed), self.cu_stream)
+        self.generator(self.r_argument, self.seed_type(seed), self.cu_stream, *self.generator_weights)
 
     def _collect_route_views(self, iteration):
         session = self.session

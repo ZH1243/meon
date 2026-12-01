@@ -270,7 +270,7 @@ cmake -S . -B build-hopper -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES
 cmake --build build-hopper --target rdma_cpu_proxy_shared -j4
 ```
 
-Use `--benchmark-metadata-exchange` on all ranks. The receiver requires eight visible, peer-accessible GPUs with native P2P atomics per host and CUDA ordinal equal to local rank. The meon launcher supplies 128 experts, top-8, unweighted routes and a NIC for each GPU. Each same-index pair across hosts opens one metadata RC QP on its primary NIC during setup. A persistent C++ worker per GPU drives the benchmark exchange. Gloo coordinates setup, arrival and buffer reuse. The expert records and remote x3/x4 travel over the benchmark's GPU IPC and RDMA paths.
+Use `--benchmark-metadata-exchange` on all ranks. The receiver requires two nodes with eight visible, peer-accessible GPUs and native P2P atomics per host, with CUDA ordinal equal to local rank. The meon launchers supply 128 experts, top-8 and a NIC for each GPU. Unit weights are the default. Add `--weighted-contributions` on both nodes to exchange the source's normalized FP32 weight for each expert assignment. Each same-index pair across hosts opens one metadata RC QP on its primary NIC during setup. A persistent C++ worker per GPU drives the benchmark exchange. Gloo coordinates setup, arrival and buffer reuse. The expert records and remote x3/x4 travel over the benchmark's GPU IPC and RDMA paths.
 
 First run a small numerical check, starting the two commands concurrently in the corresponding host shells.
 
@@ -279,6 +279,38 @@ First run a small numerical check, starting the two commands concurrently in the
 bash scripts/run_node0_torchrun.sh --benchmark-metadata-exchange --num_tokens=1024 --num_iterations=3 --check-projections
 # Node 1
 bash scripts/run_node1_torchrun.sh --benchmark-metadata-exchange --num_tokens=1024 --num_iterations=3 --check-projections
+```
+
+To check weighted routes with pooled up-GEMM and threaded scatter on Hopper, define this array on both hosts and run the matching launcher on each. Three iterations exercise route replacement and buffer reuse. The launchers enable the local and remote return and combine checks. Keep those defaults and metadata validation enabled for this run.
+
+```bash
+args=(--benchmark-metadata-exchange --weighted-contributions --num_tokens=1024 --num_iterations=3
+      --pooled-up-gemm --prepared-up-gemm --up-gemm-bind-thread=submission
+      --cpu-scatter-preparation --cpu-scatter-publication=threaded
+      --router_local_input_early_ready_enabled=true --nvlink_forward_notification_scheduling_mode=complete_round
+      --down-output-reset=end-of-iteration --nvlink_return_local_batch_sync_enabled=true --check-projections)
+# Node 0
+bash scripts/run_node0_torchrun.sh "${args[@]}"
+# Node 1
+bash scripts/run_node1_torchrun.sh "${args[@]}"
+```
+
+For the weight packing check on one Hopper GPU, run `python benchmarks/router_metadata_exchange2/check_direct_x3_x4_gpu.py` from the meon root. It compares generated FP32 values and expert-list rows to independent references across graph replays. The exchange's eight-GPU `receiver_kernel_cuda` test also checks weighted peer records and original assignment snapshots. The two-host run above exercises GPUDirect RDMA and the numerical projections and combines. [Receiver build and checks](../benchmarks/router_metadata_exchange2/README.md#receiver-kernel-d2h-two-nodes-opt-in)
+
+Weighted-route host verification used an Apple M1 Max on macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and Debug native builds. The mock covered original assignment queries, exact packed scatter weights, slab growth, empty expert lists, route retirement and reuse. Both Hopper launch profiles accepted 8,192 tokens, dimension 7,168, pooled up-GEMM and weighted benchmark exchange for all 16 ranks. Native handle creation used `--cpu_affinity=none` on macOS. CUDA compilation, the receiver device tests and the two-host numerical run require Hopper hardware.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/mock -R '^test_benchmark_routing$' --repeat until-fail:3 --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -v
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+cmake --build build/exchange-cpu -j4
+ctest --test-dir build/exchange-cpu --output-on-failure
+ROUTER_METADATA_BENCH_LIBRARY="$PWD/build/exchange-cpu/librouter_metadata_bench.dylib" PYTHONDONTWRITEBYTECODE=1 \
+    /Users/zhuhao/opt/anaconda3/bin/python3 -m unittest discover -s benchmarks/router_metadata_exchange -p test_benchmark.py -v
+/Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s metadata -p test_metadata_cute.py -v
 ```
 
 For the 10,240-token experiment, use the following arguments on both hosts. The payload, up/down GEMMs and return/combine stages still execute. The four switches disable the launcher's downstream numerical checks for the timing run.
@@ -297,7 +329,7 @@ Each iteration generates fresh affine R using meon's per-rank seed sequence. The
 
 Before the next exchange, each rank retires the previous route after its payload and assignment-query readers finish, then enters the Gloo reuse barrier. Once all ranks leave that barrier, the receiver may reuse its outgoing buffer and peers may write the next incoming lists. At the end of the run the worker shuts down the payload proxy before freeing the benchmark's storage.
 
-For an A/B timing run with the benchmark's generated routes, build the updated `rdma_cpu_proxy_shared` on both hosts. Run the same seed and launch arguments twice, adding `--no-benchmark-metadata-validation` to both node commands for the second run. The default checks every outgoing expert ID, checks each x3/x4 slice for duplicates, valid masks and row ordering, and checks every incoming `A_idx` for bounds and ordering within its expert. The switch skips those installation scans. The benchmark producer must supply valid values and sorted per-expert lists because QuACK reads the indices and the CPU uses their order to decide which rows are ready.
+For an A/B timing run with the benchmark's generated routes, build the updated `rdma_cpu_proxy_shared` on both hosts. Run the same seed and launch arguments twice, adding `--no-benchmark-metadata-validation` to both node commands for the second run. The default checks every outgoing expert ID, checks each x3/x4 slice for duplicates, valid masks and row ordering, and checks every incoming `A_idx` for bounds and ordering within its expert. For weighted routes, it also checks original and incoming weights for finite, nonnegative values. The switch skips those installation scans. The benchmark producer must supply valid values and sorted per-expert lists because QuACK reads the indices and the CPU uses their order to decide which rows are ready.
 
 Both modes check x3 token bounds before those IDs can become RDMA addresses. They also check source identities, pointers, offsets and storage capacities, observe exchange completion, and construct receive chunks and forwarding tables. The four `--no-check-*` result switches are independent. For a numerical comparison, run the small two-node `--check-projections` example above in both modes. For a profile comparison, examine steady `install_us`, local gather end to the first index operation, and local gather end to up-GEMM start.
 

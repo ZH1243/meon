@@ -3,6 +3,7 @@
 #include "rdma_transport.hpp"
 #include "router_routing.hpp"
 #include "logging.hpp"
+#include <cstring>
 #include <iostream>
 #include <vector>
 
@@ -12,38 +13,58 @@ template<class F> void rejects(F f) {
     try { f(); } catch (const std::runtime_error&) { rejected = true; }
     check(rejected);
 }
-void test_benchmark_route_views() {
+void test_benchmark_route_views(bool weighted) {
     using namespace rme2;
     constexpr int tokens = 32;
     const uint64_t epoch = (uint64_t{1} << 32) + 3;
-    std::array<std::array<int32_t, two::header_words + tokens>, two::sources> records{};
+    std::array<std::array<int32_t, two::header_words + 2*tokens>, two::sources> records{};
     std::array<Installed, two::sources> installed{};
     for (int rank = 0; rank < two::sources; ++rank) {
         auto* h = records[rank].data();
+        h[0] = two::magic;
+        h[1] = weighted ? two::weighted_version : two::version;
+        h[2] = int32_t(uint32_t(epoch));
+        h[3] = int32_t(epoch >> 32);
+        h[4] = rank;
         h[two::header_words - 1] = rank;
+        const auto bytes = two::record_bytes(rank, weighted);
+        two::check_received(h, tokens*8, epoch, rank, 0, bytes, weighted);
+        rejects([&] { two::check_received(h, tokens*8, epoch, rank, 0, bytes, !weighted); });
+        if (weighted && rank) {
+            rejects([&] { two::check_received(h, tokens*8, epoch, rank, 0, two::record_bytes(rank), true); });
+            std::vector<float> weights(rank, rank / 16.0f);
+            std::memcpy(h + two::header_words + rank, weights.data(), rank * sizeof(float));
+        }
         install(installed[rank], h + 6, rank ? h + two::header_words : nullptr, tokens, epoch, false, two::epg);
     }
     int32_t remote_x3[] = {2, 7};
     uint8_t remote_x4[] = {0x80, 3};
     two::InstalledX3X4 remote{remote_x3, remote_x4, 2, epoch};
-    std::vector<int32_t> storage((receiver::source_snapshot_bytes(tokens) + 3) / 4);
-    const auto local = receiver::source_snapshot(storage.data(), tokens);
+    std::vector<int32_t> storage((receiver::source_snapshot_bytes(tokens, weighted) + 3) / 4);
+    const auto local = receiver::source_snapshot(storage.data(), tokens, weighted);
     local.node_offsets[1] = 3;
     local.node_offsets[2] = 7;
     std::array<RdmaProxyBenchmarkSource, two::sources> sources{};
-    RdmaProxyBenchmarkRouting route{};
+    RdmaProxyBenchmarkWeightedRouting extended{};
+    auto& route = extended.routing;
     RdmaProxyBenchmarkHostRoute host{};
-    route.struct_size = sizeof(route);
+    const auto size = weighted ? sizeof(extended) : sizeof(route);
+    route.struct_size = size;
     host.struct_size = sizeof(host);
     auto collect = [&](uint64_t requested, int capacity = two::sources) {
         collect_benchmark_route_views(requested, tokens, installed, remote, local,
                                       sources.data(), capacity, &route, &host);
     };
     collect(epoch);
-    check(route.num_sources == two::sources && route.sources == sources.data());
+    check(route.num_sources == two::sources && route.sources == sources.data() && route.struct_size == size);
+    if (weighted) check(extended.local_weights == local.weights && !extended.source_weights[0]);
     for (int rank = 0; rank < two::sources; ++rank) {
         check(sources[rank].offsets == installed[rank].offsets && sources[rank].indices == installed[rank].indices);
         check(sources[rank].count == static_cast<uint64_t>(rank));
+        if (weighted && rank) {
+            check(extended.source_weights[rank] == reinterpret_cast<const float*>(installed[rank].indices + rank));
+            check(extended.source_weights[rank][rank - 1] == rank / 16.0f);
+        }
     }
     check(route.remote_x3 == remote_x3 && route.remote_x4 == remote_x4 && route.remote_count == 2);
     check(!route.device_r && !route.device_node_offsets && !route.device_x3 && !route.device_x4);
@@ -55,7 +76,7 @@ void test_benchmark_route_views() {
     host.struct_size = sizeof(host);
     --route.struct_size;
     rejects([&] { collect(epoch); });
-    route.struct_size = sizeof(route);
+    route.struct_size = size;
 
     // Reuse the descriptors for an empty generation. A stale last source or
     // remote slice must leave every output from the previous handoff intact.
@@ -77,10 +98,12 @@ void test_benchmark_route_views() {
     collect(epoch + 1);
     check(!route.remote_count && !route.remote_x3 && !route.remote_x4 && !host.packed_count);
     for (const auto& view : sources) check(view.offsets && !view.indices && !view.count);
+    if (weighted)
+        for (auto ptr : extended.source_weights) check(!ptr);
     rejects([&] { collect(epoch); });
 }
 
-void test_device_index_endpoint() {
+void test_device_index_endpoint(bool weighted) {
     constexpr int capacity = 256;
     const auto gpu_bytes = rme2::two::remote_indices_bytes(capacity);
     rme2::MetadataEndpoint endpoint;
@@ -112,12 +135,12 @@ void test_device_index_endpoint() {
     for (int node = 0; node < 2; ++node)
         for (int source = 0; source < 8; ++source)
             for (int count : {0, 1, capacity / 3, capacity}) {
-                const auto prefix = rme2::device_index_write(send, peer.indices, node, source, capacity, count);
+                const auto prefix = rme2::device_index_write(send, peer.indices, node, source, capacity, count, weighted);
                 check(rme2::device_index_write(send, {}, node, source, capacity, count).bytes == 0);
                 check(prefix.bytes == size_t(count) * sizeof(int32_t));
                 if (!count) continue;
                 const int outbound_slot = (node == 0 ? 8 : 0) + source;
-                const auto record = rme2::two::record_offset(outbound_slot, capacity);
+                const auto record = rme2::two::record_offset(outbound_slot, capacity, weighted);
                 check(prefix.from == send + record * sizeof(int32_t) + 64);
                 check(prefix.to == peer.indices.addr + size_t(source) * capacity * sizeof(int32_t));
                 check(prefix.rkey == peer.indices.rkey && prefix.to + prefix.bytes <= peer.indices.addr + gpu_bytes);
@@ -176,8 +199,10 @@ int main() {
         namespace two = rme2::two;
         rdma_proxy::Logger::instance().set_level(rdma_proxy::LogLevel::kError);
         constexpr int tokens = 257, capacity = tokens * 8;
-        test_device_index_endpoint();
-        test_benchmark_route_views();
+        for (bool weighted : {false, true}) {
+            test_device_index_endpoint(weighted);
+            test_benchmark_route_views(weighted);
+        }
         for (int source = 0; source < 16; ++source) {
             rdma_proxy::ProxyConfig c;
             c.num_nodes = 2; c.num_gpus_per_node = 8; c.num_tokens = tokens;

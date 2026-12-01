@@ -671,6 +671,12 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
     const int world = config_.num_nodes * config_.num_gpus_per_node;
     if (handoff.struct_size < sizeof(handoff) || handoff.num_sources != world || !handoff.sources)
         throw std::runtime_error("invalid benchmark routing descriptor or source count");
+    const RdmaProxyBenchmarkWeightedRouting* weighted = nullptr;
+    if (config_.router_weighted_contributions_enabled) {
+        if (handoff.struct_size < sizeof(RdmaProxyBenchmarkWeightedRouting))
+            throw std::runtime_error("weighted benchmark routing requires FP32 weights from the metadata exchange");
+        weighted = reinterpret_cast<const RdmaProxyBenchmarkWeightedRouting*>(&handoff);
+    }
     if (host_route && (host_route->struct_size < sizeof(*host_route) ||
                        host_route->node_offset_count != static_cast<uint64_t>(config_.num_nodes) + 1 ||
                        host_route->assignment_count != config_.num_tokens * config_.router_top_k))
@@ -716,22 +722,28 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
         table.first_global_expert = (config_.node_rank * config_.num_gpus_per_node + config_.local_gpu_index) * experts;
         table.num_tokens = config_.num_tokens;
         table.top_k = config_.router_top_k;
+        table.weighted_contributions = weighted != nullptr;
+        const float* weights = weighted ? weighted->source_weights[source] : nullptr;
+        if ((weighted && view.count && !weights) || reinterpret_cast<uintptr_t>(weights) % alignof(float))
+            throw std::runtime_error("invalid benchmark expert weight address");
         if (borrow != BenchmarkBorrow::None) {
-            table.borrow_expert_lists(view.offsets, view.indices, view.count);
+            table.borrow_expert_lists(view.offsets, view.indices, view.count, weights);
         } else {
             table.expert_offsets.assign(view.offsets, view.offsets + experts + 1);
             if (view.count) table.expert_token_indices.assign(view.indices, view.indices + view.count);
+            if (weights && view.count) table.expert_route_weights.assign(weights, weights + view.count);
         }
     }
+    const float* local_weights = weighted ? weighted->local_weights : nullptr;
     if (borrow == BenchmarkBorrow::RouteViews) {
         route.source->borrow_benchmark_host(host_route->r, host_route->node_offsets, host_route->x3,
-                                           host_route->x4, host_route->packed_count);
+                                           host_route->x4, host_route->packed_count, local_weights);
     } else if (host_route) {
         route.source->initialize_benchmark_host(host_route->r, host_route->node_offsets, host_route->x3,
-                                                host_route->x4, host_route->packed_count);
+                                                host_route->x4, host_route->packed_count, local_weights);
     } else {
         route.source->initialize_benchmark(handoff.device_r, handoff.device_node_offsets, handoff.device_x3,
-                                           handoff.device_x4);
+                                           handoff.device_x4, local_weights);
     }
     // From this point a partial install may already have retained source pointers.
     // Shutdown retires these as well if the installation fails.
@@ -919,8 +931,7 @@ bool Proxy::prepare_early_up(uint64_t iteration, uintptr_t stream) {
 
 bool Proxy::native_local_publication_supported() const {
     return config_.router_benchmark_metadata_enabled && config_.router_local_input_early_ready_enabled &&
-        config_.expert_gemm_device_capacity == 9 &&
-        !config_.router_weighted_contributions_enabled;
+        config_.expert_gemm_device_capacity == 9;
 }
 
 int Proxy::native_local_publication_state(uint64_t iteration) const {
@@ -970,19 +981,24 @@ void Proxy::try_native_local_publication(uint64_t iteration) {
     if (!local_router_input_staged_) throw std::runtime_error("local benchmark staging is incomplete");
     try {
         auto scatter = binding.scatter;
-        const auto row_bytes = (scatter.tile_n ? 2 : 1) * sizeof(int64_t);
+        ScatterSlabLayout layout{};
+        uintptr_t packed_weights = 0;
         if (binding.slab_bytes) {
             scatter.source_pairs = binding.sources.data();
             scatter.output_bases = binding.bases.data();
             scatter.routes = cuda_buffers_.router_computation_num_tokens();
-            if (scatter.routes > binding.slab_bytes / row_bytes) {
+            layout = scatter_slab_layout(scatter.routes, scatter.tile_n ? 2 : 1,
+                                         config_.router_weighted_contributions_enabled);
+            if (layout.total_bytes > binding.slab_bytes) {
                 binding.state = RDMA_PROXY_LOCAL_NEEDS_STORAGE;
                 return;
             }
+            if (config_.router_weighted_contributions_enabled)
+                packed_weights = scatter.scatter_addresses + layout.weight_offset;
         }
         if (!prepare_early_up(iteration, binding.stream)) return;
         if (binding.slab_bytes)
-            configure_cpu_scatter_async(scatter, 0, scatter.routes * row_bytes);
+            configure_cpu_scatter_async(scatter, packed_weights, layout.total_bytes);
         prepare_local_publication(iteration);
         binding.state = RDMA_PROXY_LOCAL_REQUESTED;
     } catch (...) {
@@ -1252,13 +1268,7 @@ void Proxy::copy_original_router_assignments(int32_t* experts, float* weights, u
     if (!experts) return;
     if (capacity < ids.size()) throw std::runtime_error("original router assignment capacity too small");
     std::copy(ids.begin(), ids.end(), experts);
-    if (route.has_borrowed_source_route()) {
-        // The benchmark's unweighted route has an implicit unit weight per slot.
-        std::fill_n(weights, ids.size(), 1.0f);
-    } else {
-        const auto& source = route.original_weights();
-        std::copy(source.begin(), source.end(), weights);
-    }
+    route.copy_original_weights(weights);
 }
 
 std::vector<int32_t> Proxy::original_router_experts() const {
@@ -1270,9 +1280,9 @@ std::vector<int32_t> Proxy::original_router_experts() const {
 std::vector<float> Proxy::original_router_weights() const {
     auto lock = lock_forwarding_routes();
     const auto& route = active_routing();
-    if (route.has_borrowed_source_route())
-        return std::vector<float>(route.original_experts_view().size(), 1.0f);
-    return route.original_weights();
+    std::vector<float> weights(route.original_experts_view().size());
+    route.copy_original_weights(weights.data());
+    return weights;
 }
 
 uintptr_t Proxy::configure_down_ready_trace(int groups) {

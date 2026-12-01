@@ -104,7 +104,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    fail_prepare=False, fail_up=False, fail_local=False, fail_bind=False, inactive_epoch=None,
                    inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False,
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
-                   fail_stats=False, fail_stream_entry=False):
+                   fail_stats=False, fail_stream_entry=False, weighted_routes=False):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -213,10 +213,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         class Provider:
             supports_metadata_before_staging = metadata_before_staging
 
-            def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute):
+            def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute, weighted):
                 self.device_indices = object() if native_publication else None
                 test.assertIs(device_buffers, buffers)
                 test.assertEqual(concurrent_compute, compute)
+                test.assertEqual(weighted, weighted_routes)
                 events.append(("provider",))
 
             def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
@@ -380,7 +381,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             Event=lambda **_: SimpleNamespace(record=lambda _: None, synchronize=lambda: None),
             device=lambda _: contextlib.nullcontext(), stream=use_stream, current_stream=current_stream,
             synchronize=lambda _: events.append(("device-sync",)), nvtx=SimpleNamespace(range=nvtx_range)))
-        options = SimpleNamespace(pooled_up_gemm=False, down_projection2=scatter_publication is not None,
+        options = SimpleNamespace(pooled_up_gemm=False, weighted_contributions=weighted_routes,
+                                  down_projection2=scatter_publication is not None,
                                   cpu_scatter_preparation=scatter_publication is not None,
                                   cpu_scatter_publication=scatter_publication, down_n_tile_major_output=tile_major,
                                   down_pingpong=None, down_gather_table_wave_barrier=True,
@@ -629,7 +631,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     events, output = self.run_worker(compute=True, scatter_publication="threaded",
                                                 rows_per_epoch=rows_per_epoch, down_factory=factory,
                                                 native_returns=native_returns, early=early,
-                                                concurrent_publication=concurrent)
+                                                concurrent_publication=concurrent, weighted_routes=concurrent)
                 self.assertEqual(output.count("concurrent_local_publication=1"), 2 if concurrent else 0)
                 self.assertEqual(events.count(("reserve-down-indices",)), 1)
                 self.assertLess(events.index(("reserve-down-indices",)), events.index(("up",)))

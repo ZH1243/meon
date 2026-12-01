@@ -17,6 +17,8 @@ class ProviderTests(unittest.TestCase):
         p.handle = 3
         p.closed = p.failed = p.owns_group = p.exposed = p.connected = False
         p.next_iteration = 0
+        p.weighted = False
+        p.generator_weights = ()
         p.retire_routing = None
         p.install_host_routing = p.source_snapshot_view = None
         p.batched_route_view = None
@@ -37,9 +39,16 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(backend._generation_seed(2**64-1, 0, 1), (16 * 0x9e3779b97f4a7c15 - 1) % 2**64)
 
     def test_capture_uses_registered_remote_slice_and_real_local_payload(self):
+        for weighted in (False, True):
+            with self.subTest(weighted=weighted):
+                self.check_capture(weighted)
+
+    def check_capture(self, weighted):
         p = self.provider()
+        p.weighted = weighted
         p.node, p.local, p.rank = 1, 3, 11
         p.torch, p.session, p.device_buffers = MagicMock(), MagicMock(), MagicMock()
+        p.session.weights = (object(), object()) if weighted else None
         p.install_host_routing = MagicMock()
         p.session.lib.rme2_enable_source_snapshot.return_value = 0
         source, destination = object(), object()
@@ -52,13 +61,17 @@ class ProviderTests(unittest.TestCase):
         with patch.dict(sys.modules, imports), patch.object(backend, "_load_module", return_value=cute_metadata):
             p._capture()
         cute_metadata.MetadataPlan.assert_called_once_with(
-            p.r, 3, rdma_x3_x4_payload=2**40, remote_output_node=0)
+            p.r, 3, rdma_x3_x4_payload=2**40, remote_output_node=0, weights=p.session.weights)
+        cute_metadata.RouteGenerator.assert_called_once_with(1, 3)
+        self.assertIsInstance(p.route_view_buffers[1],
+                              backend.BenchmarkWeightedRouting if weighted else backend.BenchmarkRouting)
         cute_metadata.LocalStagingPlan.assert_called_once_with(
             p.plan, source, destination, node_rank=1)
         p.session.capture_metadata.assert_called_once_with(p.plan, p.stream, launch_barrier=True)
         p.session.lib.rme2_enable_source_snapshot.assert_called_once_with(p.session.handle, p.r.data_ptr())
         p.session.capture_staging.assert_called_once_with(p.staging, p.stream)
-        p.generator.assert_called_once_with(p.r_argument, backend._generation_seed(0, 11, 0), p.cu_stream)
+        extra = (cutlass.cute.runtime.from_dlpack.return_value,) if weighted else ()
+        p.generator.assert_called_once_with(p.r_argument, backend._generation_seed(0, 11, 0), p.cu_stream, *extra)
 
     def test_source_snapshot_requires_support_in_both_libraries(self):
         enable, view = MagicMock(return_value=0), MagicMock()

@@ -148,11 +148,7 @@ std::size_t dynamic_indices_per_source(const ProxyConfig& config, std::size_t lo
     return config.num_tokens * fanout;
 }
 
-struct ScatterSlabLayout {
-    std::size_t scatter_bytes;
-    std::size_t weight_offset;
-    std::size_t total_bytes;
-};
+}  // namespace
 
 ScatterSlabLayout scatter_slab_layout(std::size_t routes, std::size_t columns, bool weighted) {
     const auto limit = std::numeric_limits<std::size_t>::max();
@@ -167,8 +163,6 @@ ScatterSlabLayout scatter_slab_layout(std::size_t routes, std::size_t columns, b
         throw std::runtime_error("CPU scatter weight staging size overflows");
     return {scatter_bytes, weight_offset, weight_offset + routes * sizeof(float)};
 }
-
-}  // namespace
 
 #if RDMA_PROXY_HAVE_CUDA
 void launch_copy_tokens_kernel(void* dst, const void* src, std::size_t bytes);
@@ -713,13 +707,13 @@ void CudaBuffers::validate_expert_metadata(const RouterExpertMetadata& metadata,
     if ((metadata.top_k != 0 && metadata.top_k != config_.router_top_k) ||
         (metadata.weighted_contributions && metadata.top_k != config_.router_top_k) ||
         metadata.weighted_contributions != config_.router_weighted_contributions_enabled ||
-        metadata.expert_route_weights.size() !=
+        metadata.weights_view().size() !=
             (metadata.weighted_contributions ? indices.size() : 0))
         throw std::runtime_error("expert metadata weighted configuration or length mismatch");
-    for (float weight : metadata.expert_route_weights)
-        if (!std::isfinite(weight) || weight < 0.0f)
-            throw std::runtime_error("expert metadata weights must be finite and nonnegative");
     if (validate_indices) {
+        for (float weight : metadata.weights_view())
+            if (!std::isfinite(weight) || weight < 0.0f)
+                throw std::runtime_error("expert metadata weights must be finite and nonnegative");
         for (int expert = 0; expert < expected_experts_per_gpu; ++expert) {
             const auto begin = offsets[expert];
             const auto end = offsets[expert + 1];
@@ -973,9 +967,9 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
     BenchmarkIndexPadding padding{};
     uint32_t max_padding = 0;
     if (device_indices) {
-        if (receive_buffer_count != BenchmarkIndexPadding::sources || config_.router_weighted_contributions_enabled ||
+        if (receive_buffer_count != BenchmarkIndexPadding::sources ||
             a_idx_capacity > std::numeric_limits<uint32_t>::max())
-            throw std::runtime_error("benchmark device indices require 16 unweighted source lists");
+            throw std::runtime_error("benchmark device indices require 16 source lists with a uint32 extent");
         padding.common_count = static_cast<uint32_t>(a_idx_capacity);
     }
     for (const auto buffer_index : router_computation_buffer_indices_) {
@@ -991,7 +985,7 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
                 allocate_buffer(device, DeviceBufferAllocationRequest{
                     kind, type, -1, buffer.source_node_rank, buffer.source_gpu_index,
                     storage_indices * sizeof(Value), {storage_indices}});
-            if (device_indices) {
+            if (device_indices && kind == DeviceBufferKind::kRouterAIdx) {
                 const auto source = buffer.source_node_rank * config_.num_gpus_per_node + buffer.source_gpu_index;
                 if (!device.is_externally_owned || reinterpret_cast<uintptr_t>(device.ptr) != device_indices->indices[source] ||
                     device.bytes < storage_indices * sizeof(int32_t))
@@ -1040,7 +1034,7 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
         upload(buffer.expert_token_indices_device, indices,
                DeviceBufferKind::kRouterAIdx, DeviceBufferElementType::kInt32);
         if (config_.router_weighted_contributions_enabled)
-            upload(buffer.expert_route_weights_device, buffer.expert_metadata.expert_route_weights,
+            upload(buffer.expert_route_weights_device, buffer.expert_metadata.weights_view(),
                    DeviceBufferKind::kRouterRouteWeights, DeviceBufferElementType::kFP32);
     }
     // Verify all aliases before touching any slot. The NIC/IPC producer has
@@ -1532,8 +1526,9 @@ std::pair<std::size_t, std::size_t> CudaBuffers::pack_cpu_scatter_batch(const in
         weight_destination = static_cast<float*>(weight_staging) + base;
         auto* weight_cursor = weight_destination;
         for (std::size_t j = 0; j < cpu_scatter_lookup_.size(); ++j) {
-            const auto& weights = nvlink_recv_buffers_[router_computation_buffer_indices_[j]]
-                                      .expert_metadata.expert_route_weights;
+            if (ranges[2*j] == ranges[2*j+1]) continue;
+            const auto weights = nvlink_recv_buffers_[router_computation_buffer_indices_[j]]
+                                     .expert_metadata.weights_view();
             weight_cursor = std::copy(weights.begin() + ranges[2*j],
                                       weights.begin() + ranges[2*j+1], weight_cursor);
         }

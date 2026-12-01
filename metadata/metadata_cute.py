@@ -7,6 +7,8 @@ This implementation uses bitmap ranks instead of CUB radix sorts. No QuACK
 checkout is needed. Compile/allocate once; launch repeatedly on the chosen stream.
 """
 
+from typing import Optional
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -29,14 +31,18 @@ class RouteGenerator:
     128 is odd, so rounding an even candidate up replaces the GCD loop.
     """
 
+    def __init__(self, node_rank=0, local_gpu_id=0):
+        self.weight_salt = (node_rank << 32) ^ local_gpu_id ^ 0xD1B54A32D192ED03
+
     @cute.jit
-    def __call__(self, r: cute.Tensor, seed: cutlass.Uint64, stream: cuda.CUstream):
-        self.generate_routes(r, seed).launch(
+    def __call__(self, r: cute.Tensor, seed: cutlass.Uint64, stream: cuda.CUstream,
+                 weights: Optional[cute.Tensor] = None):
+        self.generate_routes(r, seed, weights).launch(
             grid=(cute.ceil_div(r.shape[0], 256), 1, 1),
             block=(256, 1, 1), stream=stream)
 
     @cute.kernel
-    def generate_routes(self, r: cute.Tensor, seed: cutlass.Uint64):
+    def generate_routes(self, r: cute.Tensor, seed: cutlass.Uint64, weights: Optional[cute.Tensor]):
         thread, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
         token = block * 256 + thread
@@ -49,6 +55,17 @@ class RouteGenerator:
                 stride += 1
             for k in cutlass.range_constexpr(8):
                 r[token, k] = (start + k * stride) % 128
+            if cutlass.const_expr(weights is not None):
+                # Same draws and FP64 normalization as RouterRouting::generate_source_weights.
+                source_seed = _splitmix64(seed ^ cutlass.Uint64(self.weight_salt))
+                draws = cute.make_rmem_tensor((8,), cutlass.Int32)
+                total = cutlass.Int32(0)
+                for k in cutlass.range_constexpr(8):
+                    bits = _splitmix64(source_seed ^ _splitmix64(cutlass.Uint64(token * 8 + k)))
+                    draws[k] = cutlass.Int32(bits >> 40) + 1
+                    total += draws[k]
+                for k in cutlass.range_constexpr(8):
+                    weights[token, k] = cutlass.Float32(cutlass.Float64(draws[k]) / cutlass.Float64(total))
 
 
 @cute.jit
@@ -103,7 +120,7 @@ class MetadataKernels:
 
     @cute.jit
     def __call__(self, r: cute.Tensor, b: tuple, rdma_payload: cutlass.Uint64,
-                 stream: cuda.CUstream):
+                 weights: Optional[cute.Tensor], expert_weights: Optional[cute.Tensor], stream: cuda.CUstream):
         (masks, bits, counts, prefixes, mask_offsets, expert_offsets,
          x3, x4, node_offsets, reordered_bits, reordered_counts,
          reordered_prefixes, values, input_totals) = b
@@ -121,7 +138,7 @@ class MetadataKernels:
         self.scan_reordered(reordered_counts, reordered_prefixes).launch(
             grid=(18, 1, 1), block=(256, 1, 1), stream=stream)
         self.scatter_experts(r, x3, node_offsets, reordered_bits, reordered_prefixes,
-                             expert_offsets, values).launch(
+                             expert_offsets, values, weights, expert_weights).launch(
             grid=(self.chunks, 2, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
@@ -310,7 +327,8 @@ class MetadataKernels:
     @cute.kernel
     def scatter_experts(self, r: cute.Tensor, x3: cute.Tensor, node_offsets: cute.Tensor,
                         bits: cute.Tensor, prefixes: cute.Tensor,
-                        expert_offsets: cute.Tensor, values: cute.Tensor):
+                        expert_offsets: cute.Tensor, values: cute.Tensor,
+                        weights: Optional[cute.Tensor], expert_weights: Optional[cute.Tensor]):
         thread, _, _ = cute.arch.thread_idx()
         chunk, node, _ = cute.arch.block_idx()
         position = chunk * 256 + thread
@@ -329,6 +347,8 @@ class MetadataKernels:
                         index = prefixes[node, chunk, 64 + gpu] + _bitmap_rank(
                             bits[node, chunk, None, None], 64 + gpu, thread)
                     values[dst] = index
+                    if cutlass.const_expr(weights is not None):
+                        expert_weights[dst] = weights[token, k]
 
 
 class LocalStagingKernel:
@@ -492,9 +512,12 @@ class MetadataPlan:
     at least 5*T bytes on R's device, kept alive by the caller through all launches.
     With remote_output_node=0 or 1, kernel 4 also writes that node's compact slice
     there; the canonical outputs and seven-kernel sequence are preserved.
+    Optional weights=(original, packed) pairs FP32 [T,8] inputs with a disjoint
+    [T*8] output. Kernel 7 writes the original slot's weight for each expert row.
     """
 
-    def __init__(self, r, local_gpu_id=0, *, rdma_x3_x4_payload=0, remote_output_node=-1):
+    def __init__(self, r, local_gpu_id=0, *, rdma_x3_x4_payload=0, remote_output_node=-1,
+                 weights=None):
         import torch
 
         if (not r.is_cuda or r.dtype != torch.int32 or r.ndim != 2
@@ -516,6 +539,16 @@ class MetadataPlan:
         self.local_gpu_id = local_gpu_id
         tokens = r.shape[0]
         chunks = (tokens + 255) // 256
+        # The exchange borrows these fixed addresses. The final scatter writes
+        # exactly one expert-major weight alongside each live index.
+        self.weights = weights
+        if weights is not None:
+            original, packed = weights
+            if (original.shape != r.shape or packed.shape != (tokens * 8,)
+                    or any(w.dtype != torch.float32 or w.device != r.device or not w.is_contiguous()
+                           for w in weights)
+                    or abs(original.data_ptr() - packed.data_ptr()) < tokens * 8 * 4):
+                raise ValueError("weights require distinct contiguous CUDA FP32 [T,8] input and [T*8] output")
 
         def allocate(shape, dtype=torch.int32):
             return torch.empty(shape, dtype=dtype, device=r.device)
@@ -535,6 +568,7 @@ class MetadataPlan:
         with torch.cuda.device(r.device):
             self.arguments = (from_dlpack(r), tuple(from_dlpack(b) for b in self.buffers),
                               cutlass.Uint64(rdma_x3_x4_payload))
+            self.arguments += tuple(from_dlpack(w) for w in weights) if weights is not None else (None, None)
             stream = cuda.CUstream(torch.cuda.current_stream(r.device).cuda_stream)
             self.compiled = cute.compile(MetadataKernels(tokens, local_gpu_id, remote_output_node),
                                          *self.arguments, stream)

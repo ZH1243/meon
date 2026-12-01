@@ -7,19 +7,33 @@
 namespace rme2::two {
 constexpr int nodes = 2, sources = 16, epg = 8;
 constexpr int magic = 0x524d4532, version = 2, header_words = 16;
+constexpr int weighted_version = 3;
 constexpr int x3_x4_magic = 0x58335834, x3_x4_tag = 8, messages = 9;
 constexpr int directory_words = (sources + 1) * header_words;
 // Record: magic, version, epoch low/high, original global source, global
 // destination, absolute source begin, then nine normalized expert offsets.
 // A contiguous directory duplicates the small headers for one D2H submission.
-inline size_t stride(int capacity) { return size_t(header_words) + capacity; }
+// Weighted expert records append count FP32 values immediately after the live indices.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline size_t stride(int capacity, bool weighted = false) {
+    return header_words + size_t(capacity) * (weighted ? 2 : 1);
+}
 // One additional same-index source record: 64-byte header, count int32 x3
 // entries, then count uint8 x4 masks. Only the valid prefix goes over RDMA.
-inline size_t x3_x4_offset(int capacity) { return directory_words + sources * stride(capacity); }
+inline size_t x3_x4_offset(int capacity, bool weighted = false) {
+    return directory_words + sources * stride(capacity, weighted);
+}
 inline size_t x3_x4_bytes(int count) { return header_words * sizeof(int32_t) + size_t(count) * 5; }
-inline size_t words(int capacity) { return x3_x4_offset(capacity) + (x3_x4_bytes(capacity / 8) + 3) / 4; }
-inline size_t record_offset(int slot, int capacity) {
-    return directory_words + size_t(slot) * stride(capacity);
+inline size_t words(int capacity, bool weighted = false) {
+    return x3_x4_offset(capacity, weighted) + (x3_x4_bytes(capacity / 8) + 3) / 4;
+}
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline size_t record_offset(int slot, int capacity, bool weighted = false) {
+    return directory_words + size_t(slot) * stride(capacity, weighted);
 }
 // The remote half of the IPC allocation stages OUTGOING RDMA. Incoming NIC
 // writes use a separate allocation of eight headerless int32 index lists.
@@ -33,18 +47,20 @@ inline uint64_t epoch(const int32_t* h) {
     return uint64_t(uint32_t(h[2])) | (uint64_t(uint32_t(h[3])) << 32);
 }
 inline int check_record(const int32_t* h, int capacity, uint64_t iteration,
-                        int source, int destination) {
-    if (h[0] != magic || h[1] != version || epoch(h) != iteration ||
+                        int source, int destination, bool weighted = false) {
+    if (h[0] != magic || h[1] != (weighted ? weighted_version : version) || epoch(h) != iteration ||
         h[4] != source || h[5] != destination)
         throw std::runtime_error("two-node metadata identity/epoch mismatch");
     return rme2::check_header(h + 6, capacity, epg);
 }
-inline size_t record_bytes(int count) { return (size_t(header_words) + count) * sizeof(int32_t); }
+inline size_t record_bytes(int count, bool weighted = false) {
+    return stride(count, weighted) * sizeof(int32_t);
+}
 inline void check_received(const int32_t* h, int capacity, uint64_t iteration,
-                           int source, int destination, size_t bytes) {
-    if (bytes < record_bytes(0) || bytes > record_bytes(capacity))
+                           int source, int destination, size_t bytes, bool weighted = false) {
+    if (bytes < record_bytes(0) || bytes > record_bytes(capacity, weighted))
         throw std::runtime_error("invalid RDMA record length");
-    if (record_bytes(check_record(h, capacity, iteration, source, destination)) != bytes)
+    if (record_bytes(check_record(h, capacity, iteration, source, destination, weighted), weighted) != bytes)
         throw std::runtime_error("RDMA record length/count mismatch");
 }
 // x3/x4 header: magic, version, epoch low/high, source, destination, count,

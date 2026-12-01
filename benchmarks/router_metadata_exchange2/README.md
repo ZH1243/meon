@@ -8,8 +8,17 @@ options across ranks. `python3 benchmark.py --help` lists the complete CLI.
 
 To run this two-node metadata graph, receiver and RDMA transport inside meon
 with fresh routes and the real payload buffers, pass `--benchmark-metadata-exchange`
-to both runtime launchers. The runtime reports exchange/staging and installation
-separately. [Runtime launch and timing guide](../../docs/development.md#benchmark-metadata-backend)
+to both runtime launchers. Add `--weighted-contributions` on both hosts for
+normalized FP32 routing weights. The runtime reports exchange/staging and installation
+separately. [Runtime launch and weighted numerical check](../../docs/development.md#benchmark-metadata-backend)
+
+In weighted mode the embedding passes the original top-8 weight tensor and an
+expert-major output tensor to `rme2_create_weighted`. The final metadata kernel
+places each weight at its expert row's position. The expert record uses version 3
+and carries a 64-byte header, its live int32 indices, then the same number of
+FP32 weights. This adds four bytes per live assignment on IPC and RDMA. Both
+peers must select the same mode. Unweighted expert records and x3/x4 records
+use version 2. The direct GPU index mirror carries the index prefix in both modes.
 
 ## Device index views for up-GEMM
 
@@ -38,8 +47,8 @@ with a destination-GPU kernel writing mapped pinned host memory. It copies the
 1,088-byte directory and all eight local-source expert records, **including self**.
 There are no CPU-submitted directory or payload D2H copies in this mode. The
 nonreceiver path remains available by omitting the flag. Update Python and rebuild
-the native library on both machines for **ABI 15 / JSON schema 16**; RDMA wire
-format 2 is unchanged.
+the native library on both machines for **ABI 15 / JSON schema 16**. Standalone
+benchmark runs use wire format 2.
 
 Each source exchange CTA publishes an aligned 64-bit epoch in the destination's
 GPU arena after all its writers system-fence and synchronize. There are 17 flags
@@ -61,9 +70,10 @@ It fills the caller's meon descriptors under one lock. The exchange owns the
 underlying arrays through the next submission or destruction.
 Meon can retain read-only views of x3, x4 and R through the payload iteration.
 It retires those views before the next submission reuses the buffer. At 20,480 tokens
-it reserves 860,192 bytes per rank. This option adds local GPU-to-host traffic
-within the receiver event and leaves the RDMA message sizes unchanged. The
-standalone benchmark runs with the option disabled.
+the unweighted snapshot reserves 860,192 bytes per rank. A weighted snapshot
+also stores the eight original FP32 weights per token, adding 655,360 bytes at
+that size. The snapshot uses local GPU-to-host traffic within the receiver event.
+The standalone benchmark runs with the snapshot disabled.
 
 With a captured staging graph and source snapshot, an embedding can call
 `rme2_wait_metadata(proxy, epoch)` immediately after submission. This optional
@@ -140,7 +150,7 @@ ctest --test-dir build --output-on-failure
 
 `receiver_kernel_cuda` exercises both exchange-end and exchange-start receiver
 gates, actual peer stores/acquires, delayed producers,
-reused epochs, both node banks, empty/full/changing records, untouched host guards,
+reused epochs, both node banks, weighted records and source snapshots, empty/full/changing records, untouched host guards,
 invalid counts, bounded waits for missing producers, and a downstream GPU consumer
 ordered after receiver completion without CPU synchronization. It skips without eight
 compatible GPUs. This local CUDA test does not replace the cross-process/RDMA test:

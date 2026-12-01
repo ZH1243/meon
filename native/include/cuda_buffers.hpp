@@ -27,6 +27,13 @@
 
 namespace rdma_proxy {
 
+struct ScatterSlabLayout {
+    std::size_t scatter_bytes;
+    std::size_t weight_offset;
+    std::size_t total_bytes;
+};
+ScatterSlabLayout scatter_slab_layout(std::size_t routes, std::size_t columns, bool weighted);
+
 struct GpuBuffer {
     void* ptr{nullptr};
     std::size_t bytes{0};

@@ -1193,13 +1193,33 @@ sqlite3 -readonly -header -column node0.sqlite '.read scripts/staging_release.sq
 
 The query ranks absolute timestamps on that node and shows the matching CUDA device. Check `ranks_seen` against the eight expected ranks for this workload. Equal latest timestamps produce a row for each tied rank. Optional phases have blank timings. Use `boundary_ns` to locate the wake in the trace and compare it with the start of the first local descriptor upload, its positive ready write, the first outbound staged peer copy, and up-GEMM start.
 
-On a full older capture, the query can use the Python staging-release return as the rank boundary. It numbers the refreshed releases starting at iteration 1. On that rank, `legacy_wait_to_sync_us` spans the host interval from the end of `cudaStreamWaitEvent` to the start of `cudaStreamSynchronize`. This includes scatter setup, scheduler preparation, and their intervening host work. In report 55, the last returning GPUs for iterations 1–4 were 4, 4, 7 and 4. Their release calls took 142.0, 77.2, 64.4 and 50.7 µs, with 91.9, 51.4, 37.0 and 18.7 µs in that interval. Separate H800 scatter and reset timings require a capture with the updated library.
+On a full older capture, the query can use the Python staging-release return as the rank boundary. It numbers the refreshed releases starting at iteration 1. On that rank, `legacy_wait_to_sync_us` spans the host interval from the end of `cudaStreamWaitEvent` to the start of `cudaStreamSynchronize`. This includes scatter setup, scheduler preparation, and their intervening host work. In report 55, the last returning GPUs for iterations 1–4 were 4, 4, 7 and 4. Their release calls took 142.0, 77.2, 64.4 and 50.7 µs, with 91.9, 51.4, 37.0 and 18.7 µs in that interval.
 
 Local verification used arm64 macOS 15.6.1, CPU PyTorch, and the Debug mock build. All six targeted native tests passed. The Python suite passed 147 tests and skipped eight. The SQL regression exercises iteration payloads, incomplete requests and the older capture format.
 
 ```bash
 cmake --build build/mock -j4
 ctest --test-dir build/mock -R '^test_(config|benchmark_routing|cpu_scatter|dynamic_gather|pooled_gather|prepared_forwarding)$' --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
+### Measuring the scatter route lock after H800 report 57
+
+In report 57, CPU scatter setup on the last rank to wake forwarding took 62.3, 5.4, 19.8 and 39.9 µs in iterations 1–4 on node 0. To measure how much of that time goes into acquiring `forwarding_routes_mutex_`, rebuild the native library on both H800 nodes with `cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4`. Repeat the report 57 run with its existing `--trace-up-launch`, 64-chunk batches and check settings. Export the node 0 capture and run [the same SQLite query](../scripts/staging_release.sql).
+
+| Column | What the last rank was doing |
+|---|---|
+| `scatter_route_lock_wait_us` | Acquiring the shared route lock in `configure_cpu_scatter_async`. The query matches the `router/scatter_route_lock_wait` range to its enclosing scatter setup on the submitting thread. |
+| `scatter_after_route_lock_us` | Finishing registration and returning to the caller, from acquisition completion to the end of `scatter_setup`. The scatter worker builds the lookup independently. |
+| `peer_transport_overlap_us` | Portion of the acquisition interval during which peer transport held the same mutex exclusively. The `router/peer_transport_route_lock_held` range on the transport thread covers protected work after acquisition and carries the iteration number. |
+
+A long acquisition with a similarly long overlap identifies peer transport as a candidate for narrowing the lock scope. A blank overlap means the capture lacks a complete matching measurement. A measured overlap below 0.05 µs rounds to 0.0. Reports 55 and 57 predate the lock ranges and retain their original timings with these three columns blank.
+
+Host verification used arm64 macOS 15.6.1, a Debug mock build and CPU PyTorch 1.13.1. The native suite passed 47 tests and skipped seven CUDA tests. The Python suite passed 148 and skipped eight. Measuring contention on H800 requires the new node 0 capture.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 

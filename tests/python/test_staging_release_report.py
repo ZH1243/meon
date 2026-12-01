@@ -20,9 +20,12 @@ class StagingReleaseReportTests(unittest.TestCase):
             INSERT INTO StringIds VALUES (1, 'cudaStreamWaitEvent_v3020'), (2, 'cudaStreamSynchronize_v3020');
         """)
 
-    def phase(self, process, iteration, name, start, end=None):
+    def event(self, process, iteration, name, start, end=None, thread=1):
         self.db.execute("INSERT INTO NVTX_EVENTS VALUES (?, ?, ?, NULL, ?, ?)",
-                        ((process << 24) + 1, iteration, "router/staging_release/" + name, start, end))
+                        ((process << 24) + thread, iteration, name, start, end))
+
+    def phase(self, process, iteration, name, start, end=None):
+        self.event(process, iteration, "router/staging_release/" + name, start, end)
 
     def test_last_successful_wake_uses_absolute_time_and_iteration_payload(self):
         self.phase(8, 5, "scatter_setup", 1000, 20000)
@@ -40,8 +43,33 @@ class StagingReleaseReportTests(unittest.TestCase):
         self.assertEqual((first["scatter_setup_us"], first["scheduler_reset_us"]), (1.2, 5.3))
         self.assertEqual((first["stream_sync_us"], first["sync_end_to_wake_us"]), (2.4, 1.3))
         self.assertIsNone(first["wait_previous_local_us"])
+        self.assertIsNone(first["scatter_route_lock_wait_us"])  # Report 57 has only the enclosing range.
+        self.assertIsNone(first["scatter_after_route_lock_us"])
+        self.assertIsNone(first["peer_transport_overlap_us"])
         self.assertEqual((second["last_gpu"], second["iteration"], second["ranks_seen"]), (4, 6, 1))
         self.assertIsNone(second["scatter_setup_us"])
+
+    def test_scatter_lock_wait_and_peer_writer_overlap(self):
+        wait = "router/scatter_route_lock_wait"
+        held = "router/peer_transport_route_lock_held"
+        for iteration, start in [(5, 10000), (6, 50000), (7, 90000)]:
+            self.phase(9, iteration, "scatter_setup", start, start + 6000)
+            self.event(9, None, wait, start + 100, start + 4100)
+            self.phase(9, iteration, "input_requested", start + 7000)
+        self.event(9, None, wait, 10200, 13800, thread=3)  # Concurrent call on another thread.
+        self.event(9, None, wait, 18000, 19500)  # Same thread, outside the release.
+        self.event(8, 5, held, 10000, 14000, thread=2)  # Other rank's mutex.
+        self.event(9, 4, held, 10000, 14000, thread=2)  # Other iteration.
+        self.event(9, 5, held, 9000, 12600, thread=2)  # Overlaps 2500 ns of the acquisition.
+        self.event(9, 6, held, 55000, 57000, thread=2)  # Writer observed, disjoint.
+        self.event(9, 7, held, 90500, thread=2)  # Writer range missing its end.
+        rows = self.db.execute(REPORT).fetchall()
+        self.assertEqual([r["iteration"] for r in rows], [5, 6, 7])
+        for row in rows:
+            self.assertEqual(row["scatter_setup_us"], 6.0)
+            self.assertEqual(row["scatter_route_lock_wait_us"], 4.0)
+            self.assertEqual(row["scatter_after_route_lock_us"], 1.9)
+        self.assertEqual([r["peer_transport_overlap_us"] for r in rows], [2.5, 0.0, None])
 
     def test_older_report_finds_the_api_gap_on_the_releasing_thread(self):
         self.db.executescript("""
@@ -57,3 +85,4 @@ class StagingReleaseReportTests(unittest.TestCase):
         self.assertEqual((row["legacy_release_us"], row["legacy_wait_to_sync_us"]), (20.0, 8.0))
         self.assertIsNone(row["scatter_setup_us"])
         self.assertIsNone(row["scheduler_reset_us"])
+        self.assertIsNone(row["scatter_route_lock_wait_us"])

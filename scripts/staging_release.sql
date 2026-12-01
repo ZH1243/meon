@@ -8,7 +8,8 @@ WITH workers AS (
     FROM NVTX_EVENTS AS n
     LEFT JOIN StringIds AS s ON s.id = n.textId
     WHERE coalesce(n.text, s.value) GLOB 'router/staging_release/*'
-       OR coalesce(n.text, s.value) = 'meon/metadata/release_staged_input'
+       OR coalesce(n.text, s.value) IN ('meon/metadata/release_staged_input',
+                                        'router/scatter_route_lock_wait', 'router/peer_transport_route_lock_held')
 ), releases AS (
     SELECT process, iteration,
            max(CASE WHEN name = 'router/staging_release/input_requested' THEN start END) AS wake,
@@ -37,6 +38,18 @@ WITH workers AS (
     FROM boundaries JOIN workers USING (process)
 ), latest AS (
     SELECT * FROM ranked WHERE release_order = 1
+), scatter_lock AS (
+    -- Scatter can also be configured outside staging release. Match the acquisition to its caller.
+    SELECT l.process, l.iteration, w.end - w.start AS wait_ns, setup.end - w.end AS after_lock_ns,
+           (SELECT sum(max(0, min(w.end, held.end) - max(w.start, held.start)))
+            FROM events AS held
+            WHERE held.name = 'router/peer_transport_route_lock_held' AND held.end IS NOT NULL
+              AND held.process = l.process AND held.iteration = l.iteration) AS peer_overlap_ns
+    FROM latest AS l
+    JOIN events AS setup ON setup.process = l.process AND setup.iteration = l.iteration
+                        AND setup.name = 'router/staging_release/scatter_setup' AND setup.end <= l.boundary
+    JOIN events AS w ON w.thread = setup.thread AND w.name = 'router/scatter_route_lock_wait'
+                    AND w.start >= setup.start AND w.end <= setup.end
 ), legacy_gap AS (
     -- Only attribute a gap when this release contains one wait and one sync, in order.
     SELECT l.process, l.iteration,
@@ -61,8 +74,12 @@ SELECT l.iteration, l.ranks_seen, l.gpu AS last_gpu,
        round(sync / 1000.0, 1) AS stream_sync_us,
        round((wake - sync_end) / 1000.0, 1) AS sync_end_to_wake_us,
        round((l.boundary - l.legacy_start) / 1000.0, 1) AS legacy_release_us,
-       round(gap / 1000.0, 1) AS legacy_wait_to_sync_us
+       round(gap / 1000.0, 1) AS legacy_wait_to_sync_us,
+       round(wait_ns / 1000.0, 1) AS scatter_route_lock_wait_us,
+       round(after_lock_ns / 1000.0, 1) AS scatter_after_route_lock_us,
+       round(peer_overlap_ns / 1000.0, 1) AS peer_transport_overlap_us
 FROM latest AS l
 LEFT JOIN releases USING (process, iteration)
 LEFT JOIN legacy_gap USING (process, iteration)
+LEFT JOIN scatter_lock USING (process, iteration)
 ORDER BY l.iteration, l.gpu;

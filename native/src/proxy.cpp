@@ -854,6 +854,8 @@ bool Proxy::has_split_benchmark_route(uint64_t iteration) const {
 void Proxy::prepare_benchmark_transport(uint64_t iteration) {
     ScopedPreparedRange range(config_.nvlink_forward_prepared_nvtx_enabled, "router/prepare_peer_transport");
     std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+    ScopedPreparedRange held(config_.router_benchmark_staging_release_nvtx_enabled,
+                             "router/peer_transport_route_lock_held", iteration);
     if (!has_split_benchmark_route(iteration))
         throw std::runtime_error("no pending benchmark transport for this iteration");
     configure_receive_chunks(peers_.at(0), *split_benchmark_receive_indices_);
@@ -1258,7 +1260,11 @@ void Proxy::configure_cpu_scatter(const RdmaProxyCpuScatterConfig& config) {
 
 void Proxy::configure_cpu_scatter_async(const RdmaProxyCpuScatterConfig& config,
                                         uintptr_t packed_weights, std::size_t slab_bytes) {
+    // The enclosing staging-release range identifies the iteration before we can read the locked route.
+    ScopedPreparedRange wait(config_.router_benchmark_staging_release_nvtx_enabled,
+                             "router/scatter_route_lock_wait");
     auto lock = lock_forwarding_routes();
+    wait.end();
     if (!initialized_ || !config_.router_dynamic_routing_enabled || iteration_prepared_ ||
         routing_failed_ || routing_iteration_ != completed_routing_iterations_.load())
         throw std::runtime_error("async CPU scatter requires a freshly installed idle dynamic route");

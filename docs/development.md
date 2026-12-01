@@ -1303,6 +1303,70 @@ ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
+### Profiling scatter registration after H800 report 61
+
+In report 61, GPU 4 made the last local input request in iteration 4, 84.2 µs after the next rank. Its CPU scatter registration took 119.2 µs, including 118.1 µs after acquiring the shared forwarding-route lock. Under `--trace-up-launch`, five NVTX ranges now measure that part of registration on the submitting thread. Each carries the installed route's iteration number. The scatter worker builds the actual lookup and packs rows on its own thread.
+
+| Range under `router/scatter_setup/` | Interval measured |
+|---|---|
+| `expert_lock_wait` | Acquisition of `expert_token_heads_mutex_`, ending as soon as the submitting thread has the lock. |
+| `lookup_job` | Validate the scatter binding, construct the worker's lookup job and bind the live scatter addresses and weights. |
+| `slab_setup` | Configure the threaded scatter slab, including worker startup if needed. |
+| `worker_lock_wait` | Acquisition of `cpu_scatter_worker_mutex_`. |
+| `enqueue_and_notify` | Check worker state, queue the lookup job and notify the worker while holding its mutex. |
+
+Use the same site environment on each H800 node as in report 61. Rebuild the shared library in the launcher's build directory on both hosts. The Bash array reproduces the worker arguments from that capture.
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+
+args=(
+    --num_iterations=5 --num_tokens=8192 --token_dimension=7168
+    --nvlink_forward_prepared_batch_chunks=64
+    --grouped-gemm-m-tile=128 --grouped-gemm-n-tile=256
+    --grouped-gemm-output-dimension=2048 --grouped-gemm-max-swizzle-size=1
+    --down-tile-m=192 --down-tile-n=128 --down-cluster-m=1 --down-max-swizzle-size=4
+    --down-sm-count=124 --intra-node-combine-ctas=8
+    --cpu-scatter-preparation --cpu-scatter-publication=threaded
+    --router_local_input_early_ready_enabled=true --nvlink_forward_notification_scheduling_mode=complete_round
+    --down-output-reset=end-of-iteration --nvlink_return_local_batch_sync_enabled=true
+    --completion_timeout_ms=600000 --return-token-timeout=600 --dynamic-routing --benchmark-metadata-exchange
+    --no-check-return-token-results --no-check-intra-node-combine --inter-node-combine-ctas=132
+    --no-check-rdma-return-token-results --no-check-inter-node-combine --no-benchmark-metadata-validation
+    --trace-up-launch --up-gemm-bind-thread=submission --prepared-up-gemm --pooled-up-gemm
+    --weighted-contributions --log_level=warn
+)
+```
+
+On node 0, enable process-tree CPU scheduling in the Nsight capture. This includes the torchrun workers and their native threads. The command retains GPU 0 Tensor Active sampling at 10 kHz and graph-level CUDA tracing. On node 1, run its usual launcher with the same array. [Nsight Systems CLI options](https://docs.nvidia.com/nsight-systems/UserGuide/#cli-profile-command-switch-options)
+
+```bash
+# Node 0
+nsys profile --trace=cuda,nvtx --cuda-graph-trace=graph --sample=none --cpuctxsw=process-tree \
+    --gpu-metrics-devices=0 --gpu-metrics-frequency=10000 --output=h800-scatter-node0 \
+    bash scripts/run_node0_torchrun.sh "${args[@]}"
+
+# Node 1
+bash scripts/run_node1_torchrun.sh "${args[@]}"
+```
+
+Export the node 0 capture and run the last-rank query from the checkout.
+
+```bash
+nsys export --type sqlite --output h800-scatter-node0.sqlite h800-scatter-node0.nsys-rep
+sqlite3 -readonly -header -column h800-scatter-node0.sqlite '.read scripts/staging_release.sql'
+```
+
+For iterations 1–4, check that `ranks_seen` is eight. The five `scatter_*_us` phase columns measure elapsed host time. `scatter_other_after_route_lock_us` is the rest of the post-lock interval and is blank if any phase is missing. In the Nsight timeline, select the CPU thread `scatter_tid` at `scatter_setup_start_ns` and align its scheduling track with the nested ranges. A long lock acquisition can include time the submitter spent off CPU. Compare the last request with the first outbound NVLink copy, the first positive local gather-ready write and the up-GEMM launch and kernel start. [Last-rank query](../scripts/staging_release.sql)
+
+Local verification used arm64 macOS 15.6.1, Debug mock transport and CPU PyTorch. The native suite passed 47 tests with seven CUDA skips. The Python suite passed 152 tests with eight skips. A host NVTX recorder observed the five phases in order in 19 split-route registrations. In the weighted scatter test it also observed the slab range close on an invalid size and all five phases on retry. The query reproduced all 17 previous output columns for reports 55 and 57–61. The H800 scheduling measurement requires a new node 0 capture.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
 ## Pooled up GEMM on H200
 
 Use eight H200s per host. Start in the Meon checkout with the GPU/NIC maps and CUDA 12.9 environment from the [Hopper quick start](#hopper-h100-quick-start). The paired runs use one build and QuACK checkout. The pooled reference was inspected at QuACK revision `05e4efc4bb70fed084b3e2f8488f3ed316b1838b`. Run this setup on each host.

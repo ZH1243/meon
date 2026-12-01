@@ -282,7 +282,7 @@ public:
     std::size_t dynamic_computation_route_capacity() const;
     void configure_cpu_scatter(const RdmaProxyCpuScatterConfig& config);
     void configure_cpu_scatter_async(const RdmaProxyCpuScatterConfig& config,
-                                     uintptr_t packed_weights, std::size_t bytes);
+                                     uintptr_t packed_weights, std::size_t bytes, uint64_t iteration);
     void configure_cpu_route_weights(uintptr_t packed_weights, std::size_t routes);
     void configure_cpu_scatter_deferred(std::size_t bytes);
     void configure_cpu_scatter_threaded(std::size_t bytes);

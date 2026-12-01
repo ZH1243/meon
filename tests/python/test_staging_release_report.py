@@ -125,6 +125,49 @@ class StagingReleaseReportTests(unittest.TestCase):
             self.assertEqual(row["scatter_after_route_lock_us"], 1.9)
         self.assertEqual([r["peer_transport_overlap_us"] for r in rows], [2.5, 0.0, None])
 
+    def test_scatter_registration_phases_belong_to_the_last_requesting_thread(self):
+        trace = "router/scatter_setup/"
+        wait = "router/scatter_route_lock_wait"
+        self.phase(8, 5, "input_requested", 31000)
+        self.phase(9, 5, "scatter_setup", 1000, 8000)  # Previous attempt.
+        self.event(9, None, wait, 1100, 1500)
+        self.event(9, 5, trace + "lookup_job", 1600, 7000)
+        self.phase(9, 5, "scatter_setup", 10000, 30000)
+        self.event(9, None, wait, 10100, 12100)
+        self.event(9, 5, trace + "expert_lock_wait", 12300, 14000)
+        self.event(9, 5, trace + "lookup_job", 14500, 16700)
+        self.event(9, 5, trace + "slab_setup", 17000, 20200)
+        self.event(9, 5, trace + "worker_lock_wait", 20600, 24600)
+        self.db.executescript("""
+            INSERT INTO StringIds VALUES (3, 'router/scatter_setup/enqueue_and_notify');
+            INSERT INTO NVTX_EVENTS VALUES ((9 << 24) + 1, 5, NULL, 3, 25000, 27800);
+        """)
+        self.phase(9, 5, "input_requested", 32000)
+        self.event(9, 5, "router/staging_release/scatter_setup", 11000, 31500, thread=2)
+        self.event(9, 5, trace + "slab_setup", 13000, 28000, thread=2)
+        self.event(9, 4, trace + "slab_setup", 13000, 28000)  # Different iteration.
+        self.event(9, 5, trace + "slab_setup", 11000, 16000)  # Starts before the route lock was acquired.
+        self.event(9, 5, trace + "slab_setup", 28000, 33000)  # Crosses the end of registration.
+
+        row, = self.db.execute(REPORT)
+        self.assertEqual((row["last_gpu"], row["scatter_tid"], row["scatter_setup_start_ns"]), (7, 1, 10000))
+        self.assertEqual((row["scatter_setup_us"], row["scatter_after_route_lock_us"]), (20.0, 17.9))
+        for name, duration in [("expert_lock_wait", 1.7), ("lookup_job", 2.2), ("slab_setup", 3.2),
+                               ("worker_lock_wait", 4.0), ("enqueue_and_notify", 2.8),
+                               ("other_after_route_lock", 4.0)]:
+            self.assertEqual(row["scatter_" + name + "_us"], duration, name)
+
+    def test_incomplete_scatter_phase_leaves_its_duration_and_remainder_unknown(self):
+        self.phase(9, 6, "scatter_setup", 1000, 15000)
+        self.event(9, None, "router/scatter_route_lock_wait", 1110, 1210)
+        self.event(9, 6, "router/scatter_setup/expert_lock_wait", 1300, 1300)
+        self.event(9, 6, "router/scatter_setup/lookup_job", 1400)
+        self.phase(9, 6, "input_requested", 17000)
+        row, = self.db.execute(REPORT)
+        self.assertEqual(row["scatter_expert_lock_wait_us"], 0.0)
+        self.assertIsNone(row["scatter_lookup_job_us"])
+        self.assertIsNone(row["scatter_other_after_route_lock_us"])
+
     def test_older_report_finds_the_api_gap_on_the_releasing_thread(self):
         self.db.executescript("""
             INSERT INTO StringIds VALUES (3, 'meon/metadata/release_staged_input');

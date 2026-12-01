@@ -610,6 +610,7 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
     c.router_routing_enabled = c.router_dynamic_routing_enabled = true;
     c.router_weighted_contributions_enabled = c.nvlink_forwarding_enabled = true;
     c.nvlink_forward_completion_notifications_enabled = true;
+    c.router_benchmark_staging_release_nvtx_enabled = async_lookup && reserve_at_startup;
     c.num_nodes = 1;
     c.num_gpus_per_node = c.router_num_experts = 2;
     c.router_top_k = 1;
@@ -728,8 +729,8 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
         if (async_lookup && !per_batch) {
             if (epoch == 1) setup.output_to_input = nullptr;  // Counts suffice for unchecked returns.
             if (pause_lookup) lookup_gate.arm();
-            rejects([&] { buffers.configure_cpu_scatter_async(setup, weights, active_bytes - 1); });
-            buffers.configure_cpu_scatter_async(setup, weights, active_bytes);
+            rejects([&] { buffers.configure_cpu_scatter_async(setup, weights, active_bytes - 1, epoch); });
+            buffers.configure_cpu_scatter_async(setup, weights, active_bytes, epoch);
             if (pause_lookup) {
                 lookup_gate.wait_entered();
                 // Pair IDs and numerical bases belong to the caller only through configure.
@@ -853,7 +854,7 @@ static void test_async_scatter_lookup_retirement(bool fail) {
     });
     RdmaProxyCpuScatterConfig setup{sizeof(setup), 2, 2, c.num_tokens, 1, 0, 2,
         reinterpret_cast<uintptr_t>(destination), pairs, bases, counts, nullptr};
-    buffers.configure_cpu_scatter_async(setup, 0, sizeof(destination));
+    buffers.configure_cpu_scatter_async(setup, 0, sizeof(destination), 0);
     gate.wait_entered();
     if (fail) {
         buffers.begin_router_notification_iteration(0);

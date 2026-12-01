@@ -1322,8 +1322,13 @@ void CudaBuffers::configure_cpu_scatter(const RdmaProxyCpuScatterConfig& c) {
 }
 
 void CudaBuffers::configure_cpu_scatter_async(const RdmaProxyCpuScatterConfig& c,
-                                              uintptr_t packed_weights, std::size_t bytes) {
+                                              uintptr_t packed_weights, std::size_t bytes, uint64_t iteration) {
+    const bool trace = config_.router_benchmark_staging_release_nvtx_enabled;
+    ScopedPreparedRange expert_wait(trace, "router/scatter_setup/expert_lock_wait", iteration);
     std::lock_guard<std::mutex> scheduler_lock(expert_token_heads_mutex_);
+    expert_wait.end();
+
+    ScopedPreparedRange lookup(trace, "router/scatter_setup/lookup_job", iteration);
     if (!config_.router_dynamic_routing_enabled || !metadata_generations_installed_ ||
         (packed_weights != 0) != config_.router_weighted_contributions_enabled)
         throw std::runtime_error("asynchronous CPU scatter requires an installed dynamic route and matching weights");
@@ -1332,9 +1337,16 @@ void CudaBuffers::configure_cpu_scatter_async(const RdmaProxyCpuScatterConfig& c
     cpu_scatter_routes_ = c.routes;
     cpu_scatter_device_ = c.scatter_addresses;
     cpu_route_weights_device_ = packed_weights;
+    lookup.end();
     try {
-        configure_cpu_scatter_threaded_locked(bytes);
+        {
+            ScopedPreparedRange slab(trace, "router/scatter_setup/slab_setup", iteration);
+            configure_cpu_scatter_threaded_locked(bytes);
+        }
+        ScopedPreparedRange worker_wait(trace, "router/scatter_setup/worker_lock_wait", iteration);
         std::lock_guard<std::mutex> worker_lock(cpu_scatter_worker_mutex_);
+        worker_wait.end();
+        ScopedPreparedRange enqueue(trace, "router/scatter_setup/enqueue_and_notify", iteration);
         if (cpu_scatter_worker_error_) std::rethrow_exception(cpu_scatter_worker_error_);
         if (cpu_scatter_worker_stop_) throw std::runtime_error("CPU scatter worker is stopped");
         cpu_scatter_pending_lookup_.emplace(std::move(job));

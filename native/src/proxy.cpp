@@ -1270,7 +1270,7 @@ void Proxy::configure_cpu_scatter_async(const RdmaProxyCpuScatterConfig& config,
     if (!initialized_ || !config_.router_dynamic_routing_enabled || iteration_prepared_ ||
         routing_failed_ || routing_iteration_ != completed_routing_iterations_.load())
         throw std::runtime_error("async CPU scatter requires a freshly installed idle dynamic route");
-    cuda_buffers_.configure_cpu_scatter_async(config, packed_weights, slab_bytes);
+    cuda_buffers_.configure_cpu_scatter_async(config, packed_weights, slab_bytes, *routing_iteration_);
 }
 
 void Proxy::configure_cpu_route_weights(uintptr_t packed_weights, std::size_t routes) {

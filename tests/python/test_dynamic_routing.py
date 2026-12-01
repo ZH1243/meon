@@ -60,11 +60,20 @@ class DynamicRoutingTests(unittest.TestCase):
         up.x_pool = object()
         up.pooled_index_storage = torch.empty(2 * capacity, dtype=torch.int32)
         up.pooled_table_storage = torch.empty((8, 4), dtype=torch.int32)
-        epochs = ((64, 4), (65, 4), (1, 0), (129, 8), (130, 8), (2, 2))
+        epochs = ((64, 4), (65, 4), (1, 0), (129, 8), (130, 8), (2, 2), (2, 2))
         for epoch, (indices, rows) in enumerate(epochs):
             old_storage = up.output_storage
             up.weight_storage[0].fill_(epoch)
-            up.bind_routing(indices, rows)
+            with patch.object(torch, "stack", wraps=torch.stack) as stack:
+                up.bind_routing(indices, rows)
+                if not rows:
+                    up.launch()
+                self.assertEqual(up.route_weights[0].data_ptr(), up.weight_storage[0].data_ptr())
+                self.assertEqual(up.route_weights[0].tolist(), [epoch] * indices)
+                stack.assert_not_called()
+                weights = up.route_weights_stacked
+                self.assertIs(up.route_weights_stacked, weights)
+                stack.assert_called_once_with(up.route_weights)
             self.assertEqual(tuple(up.output.shape), (2 * indices, 16))
             self.assertEqual(up.output.data_ptr(), up.output_storage.data_ptr())
             if epoch in (0, 3):
@@ -76,15 +85,13 @@ class DynamicRoutingTests(unittest.TestCase):
             self.assertEqual(up.pooled_work_table.shape[0], rows)
             self.assertEqual(up.pooled_a_idx.numel(), 2 * indices)
             self.assertEqual(up.a_idx[0].numel(), indices)
-            self.assertEqual(up.route_weights_stacked[0].tolist(), [epoch] * indices)
+            self.assertEqual(weights.tolist(), [[epoch] * indices, list(range(indices))])
             self.assertEqual(up.empty_epoch, not rows)
-            if up.empty_epoch:
-                up.launch()
         with self.assertRaises(ValueError):
             up.bind_routing(capacity + 1, 1)
 
     @contextmanager
-    def up_runner_factory(self, pooled=False, **quack_modules):
+    def up_runner_factory(self, pooled=False, weighted=False, **quack_modules):
         torch = self.torch
         if torch is None:
             self.skipTest("requires PyTorch")
@@ -98,6 +105,9 @@ class DynamicRoutingTests(unittest.TestCase):
             buffers.tensors[(worker.DEVICE_BUFFER_ROUTER_A_IDX, -1, 0, source)] = torch.empty(256, dtype=torch.int32)
             buffers.tensors[(worker.DEVICE_BUFFER_NVLINK_RECEIVE, -1, 0, source)] = (
                 pool.narrow(0, source * 256, 256) if pooled else torch.empty(256, 8, dtype=torch.bfloat16))
+            if weighted:
+                buffers.tensors[(worker.DEVICE_BUFFER_ROUTER_ROUTE_WEIGHTS, -1, 0, source)] = torch.zeros(
+                    256, dtype=torch.float32)
         buffers.tensors[(worker.DEVICE_BUFFER_GATHER_TABLE, -1, -1, -1)] = torch.empty(8, 6, dtype=torch.int32)
         buffers.tensors[(worker.DEVICE_BUFFER_GATHER_READY_ROWS, -1, -1, -1)] = torch.zeros(1, dtype=torch.int32)
         modules = {"quack.gemm": SimpleNamespace(gemm=None),
@@ -121,6 +131,36 @@ class DynamicRoutingTests(unittest.TestCase):
                     up = make_up(activation=None, routing_extents=extents)
                     self.assertEqual(up.output.shape, (live_rows, 16))
                     self.assertEqual(up.output_storage.shape, (capacity_rows, 16))
+                    self.assertIsNone(up.route_weights_stacked)
+
+    def test_weight_lookup_first_used_by_gpu_scatter(self):
+        with self.up_runner_factory(weighted=True) as make_up:
+            torch = self.torch
+            up = make_up(activation=None)
+            up.work_table = torch.tensor([[0, 0, 0, 2, 0, 2]], dtype=torch.int32)
+            # Each source routes its token twice with distinct assignment weights.
+            for indices, weights, values in zip(up.a_idx, up.route_weights, ([0.25, 0.75], [0.5, 0.125])):
+                indices.zero_()
+                weights[:2] = torch.tensor(values)
+            down = Mock(up=up, routes=4, combine=True, cpu_scatter=True, combine_n_groups=1,
+                        combine_rows=4, combine_tile_n=None, combine_addresses=torch.arange(8),
+                        route_weights=torch.zeros(4), output_reset_policy="before-down",
+                        return_exchange=None, intra_node_combine=None, _trace_first_combine_launch=False)
+            down._prepare_combine = partial(worker.DownProjectionRunner._prepare_combine, down)
+            worker.DownProjectionRunner.warmup(down)
+            self.assertEqual(down.route_weights.tolist(), [0.0] * 4)
+            packed = torch.tensor([0.25, 0.75, 0.5, 0.125])
+            down.route_weights.copy_(packed)  # Native publication supplies these before down.
+            worker.DownProjectionRunner.launch(down)
+            self.assertNotIn("route_weights_stacked", vars(up))
+            torch.testing.assert_close(down.route_weights, packed)
+
+            down.cpu_scatter = False
+            for combine in (True, False):
+                down.combine = combine
+                down.route_weights.zero_()
+                worker.DownProjectionRunner.launch(down)
+                torch.testing.assert_close(down.route_weights, packed)
 
     def test_eager_down_identity_indices_across_packed_output_growth(self):
         torch = self.torch

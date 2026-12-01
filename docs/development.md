@@ -1166,6 +1166,18 @@ ROUTER_METADATA_BENCH_LIBRARY="$PWD/build/exchange-cpu/librouter_metadata_bench.
 (cd "$QUACK_ROOT" && PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests -p test_hopper_communication_bench.py -v)
 ```
 
+### Weighted up-GEMM binding after H800 report 54
+
+For the two-node timing comparison, deploy the updated Python worker on both hosts and repeat the 8,192-token weighted run with threaded CPU scatter, 64-chunk forwarding, submission-thread binding and the same validation settings as report 54. With `--trace-up-launch`, inspect the CUDA launches inside `meon/up/bind_routing` for the disappearance of the weight stack's `CatArrayBatchedCopy` kernel. Across the eight node 0 GPUs in iterations 1–4, report 54 measured a median of 276 µs from the first positive local ready write to up-GEMM start and 506 µs from staging completion to up-GEMM start. The effect on these intervals requires a fresh H800 capture.
+
+Host verification used arm64 macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. The routing tests exercise CPU-scatter warmup, both GPU-scatter weight lookups and cache invalidation when consecutive routes have the same extents.
+
+```bash
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+cmake --build build/mock -j4
+ctest --test-dir build/mock -R '^(test_cpu_scatter|test_route_weights|test_dynamic_gather|test_benchmark_routing)$' --output-on-failure
+```
+
 ## Pooled up GEMM on H200
 
 Use eight H200s per host. Start in the Meon checkout with the GPU/NIC maps and CUDA 12.9 environment from the [Hopper quick start](#hopper-h100-quick-start). The paired runs use one build and QuACK checkout. The pooled reference was inspected at QuACK revision `05e4efc4bb70fed084b3e2f8488f3ed316b1838b`. Run this setup on each host.

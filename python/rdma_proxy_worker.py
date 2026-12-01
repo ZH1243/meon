@@ -505,9 +505,6 @@ class GroupedGemmRunner:
             if any(weight.shape != index.shape or weight.dtype != torch_module.float32
                    for weight, index in zip(self.route_weights, self.a_idx)):
                 raise RuntimeError("routing weights must be FP32 and aligned with each source A_idx")
-        # Static routing keeps one stacked lookup. Dynamic routing rebuilds it from each live prefix.
-        self.route_weights_stacked = (torch_module.stack(self.route_weights)
-                                      if self.route_weights is not None and routing_extents is None else None)
         torch_module.cuda.synchronize(cuda_device_id)
         self.work_table = work_table
         self.ready_rows = ready_rows
@@ -570,16 +567,22 @@ class GroupedGemmRunner:
             return tuple(index[:rows] for index in self.index_storage)
         return self._prepared_binding.indices
 
+    @cached_property
+    def route_weights_stacked(self):
+        """GPU scatter looks up each packed row by source and expert-list position."""
+        if self.route_weights is None:
+            return None
+        return self.torch.stack(self.route_weights)
+
     def bind_routing(self, source_index_rows, table_rows):
         """Bind QuACK to live prefixes. Padding is storage, never scheduler work."""
         max_source_rows = self.index_storage[0].numel()
         if (not 1 <= source_index_rows <= max_source_rows
                 or not 0 <= table_rows <= self.table_storage.shape[0]):
             raise ValueError("native routing extents exceed their allocated storage")
-        weights = stacked_weights = None
+        weights = None
         if self.weight_storage is not None:
             weights = tuple(t[:source_index_rows] for t in self.weight_storage)
-            stacked_weights = self.torch.stack(weights)
         source_count = len(self.index_storage)
         output_rows = source_index_rows * source_count
         storage = self.output_storage
@@ -625,7 +628,8 @@ class GroupedGemmRunner:
             if pooled:
                 self.pooled_a_idx = self.pooled_index_storage[:output_rows]
                 self.pooled_work_table = self.pooled_table_storage[:table_rows]
-        self.route_weights, self.route_weights_stacked = weights, stacked_weights
+        self.route_weights = weights
+        self.__dict__.pop("route_weights_stacked", None)
         self.output_storage, self.output = storage, output
         self.work_table = table
         self.empty_epoch = table_rows == 0
@@ -1520,7 +1524,8 @@ class DownProjectionRunner:
             torch, work_table, len(a_idx), self.routes, self.combine_n_groups,
             trace=self._log_combine_startup if self._trace_first_combine_launch else None)
         mapping = torch.stack((source, torch.stack(a_idx)[source, index].long()), dim=1)
-        if self.route_weights is not None:
+        # CPU scatter also warms up these addresses, using its zero-initialized packed weights.
+        if self.route_weights is not None and not self.cpu_scatter:
             self.route_weights.copy_(self.up.route_weights_stacked[source, index])
         self._log_combine_startup("route mapping submitted; compaction begin")
         mapping, valid_rows, output_to_input = compact_combine_mapping(

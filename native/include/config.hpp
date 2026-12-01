@@ -68,6 +68,7 @@ struct ProxyConfig {
     bool router_benchmark_metadata_enabled{false};
     bool router_benchmark_metadata_validation_enabled{true};
     bool router_benchmark_early_forward_rdma_enabled{false};
+    bool router_benchmark_staging_release_nvtx_enabled{false};
     bool router_weighted_contributions_enabled{false};
     int router_num_experts{0};
     int router_top_k{0};

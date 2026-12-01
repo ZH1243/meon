@@ -479,11 +479,13 @@ class ActivationCliTests(unittest.TestCase):
         result = self.run_cli("--concurrent-kernel", "--trace-up-launch")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("--trace-up-launch", result.stdout.splitlines()[-1])
+        self.assertIn("--router_benchmark_staging_release_nvtx_enabled=true", result.stdout.splitlines()[-1])
         result = self.run_cli("--trace-up-launch")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--trace-up-launch requires --concurrent-kernel", result.stderr)
         result = self.run_cli("--trace-up-launch", "--communication-only")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--router_benchmark_staging_release_nvtx_enabled", result.stdout.splitlines()[-1])
 
     def test_prepared_up_gemm_is_a_worker_option(self):
         options = ("--concurrent-kernel", "--dynamic-routing", "--grouped-gemm-activation=swiglu")

@@ -933,6 +933,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
     config.router_benchmark_metadata_validation_enabled = validate;
     config.router_benchmark_early_forward_rdma_enabled = early_rdma;
     config.nvlink_forward_prepared_nvtx_enabled = prepared;
+    config.router_benchmark_staging_release_nvtx_enabled = split_transport;
     config.num_qps_per_peer = prepared ? 2 : 1;
     config.router_local_input_early_ready_enabled = split_transport;
     if (prepared && split_transport) config.nvlink_forward_notification_scheduling_mode = "complete_round";

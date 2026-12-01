@@ -2,6 +2,7 @@
 #include "benchmark_index_padding.hpp"
 #include "forwarding_rounds.hpp"
 #include "iteration_routing_internal.hpp"
+#include "iteration_trace.hpp"
 
 #include "logging.hpp"
 
@@ -262,6 +263,17 @@ public:
         if (active_) nvtxRangePushA(name);
 #else
         (void)name;
+#endif
+    }
+    ScopedPreparedRange(bool enabled, const char* name, uint64_t iteration) : active_(enabled) {
+#if RDMA_PROXY_HAVE_CUDA
+        if (active_) {
+            const auto event = iteration_event_attributes(name, iteration);
+            nvtxRangePushEx(&event);
+        }
+#else
+        (void)name;
+        (void)iteration;
 #endif
     }
     ~ScopedPreparedRange() { end(); }
@@ -1003,9 +1015,15 @@ void Proxy::try_native_local_publication(uint64_t iteration) {
             if (config_.router_weighted_contributions_enabled)
                 packed_weights = scatter.scatter_addresses + layout.weight_offset;
         }
-        if (!prepare_early_up(iteration, binding.stream)) return;
-        if (binding.slab_bytes)
+        const bool trace = config_.router_benchmark_staging_release_nvtx_enabled;
+        {
+            ScopedPreparedRange arm(trace, "router/staging_release/arm_up", iteration);
+            if (!prepare_early_up(iteration, binding.stream)) return;
+        }
+        if (binding.slab_bytes) {
+            ScopedPreparedRange scatter_setup(trace, "router/staging_release/scatter_setup", iteration);
             configure_cpu_scatter_async(scatter, packed_weights, layout.total_bytes);
+        }
         prepare_local_publication(iteration);
         binding.state = RDMA_PROXY_LOCAL_REQUESTED;
     } catch (...) {
@@ -1016,20 +1034,29 @@ void Proxy::try_native_local_publication(uint64_t iteration) {
 }
 
 void Proxy::prepare_gather_inputs(uint64_t iteration, bool require_early_up) {
+    const bool trace = require_early_up && config_.router_benchmark_staging_release_nvtx_enabled;
     if (has_split_benchmark_route(iteration) && !local_router_input_staged_)
         throw std::runtime_error("gather preparation requires benchmark staging completion");
     if (config_.router_local_input_early_ready_enabled) {
         const auto requested = local_router_input_early_ready_requested_.load(std::memory_order_acquire);
-        if (requested) wait_for_local_router_input_ready(requested - 1);
+        if (requested) {
+            ScopedPreparedRange wait(trace, "router/staging_release/wait_previous_local", iteration);
+            wait_for_local_router_input_ready(requested - 1);
+        }
     }
     if (forwarding_rounds_ && forwarding_round_requested_.load(std::memory_order_acquire) !=
         forwarding_round_completed_.load(std::memory_order_acquire))
         throw std::runtime_error("cannot reset while forwarding rounds are pending");
-    cuda_buffers_.begin_router_notification_iteration(iteration, require_early_up);
-    // begin_router_notification_iteration publishes ready_rows=0 on the
-    // proxy's private stream. Up-GEMM may poll it immediately. Only the GPU
-    // reset needs to finish here; CPU scatter serves a later consumer.
-    cuda_buffers_.synchronize_router_notification_stream();
+    {
+        ScopedPreparedRange reset(trace, "router/staging_release/scheduler_reset", iteration);
+        cuda_buffers_.begin_router_notification_iteration(iteration, require_early_up);
+    }
+    // The publication stream owns ready_rows=0. On the early path prepare_early_up
+    // already queued it. Join that reset before requesting local input.
+    {
+        ScopedPreparedRange sync(trace, "router/staging_release/stream_sync", iteration);
+        cuda_buffers_.synchronize_router_notification_stream();
+    }
     if (config_.router_local_input_staging_enabled && !local_router_input_staged_) {
         const auto& local_x3 =
             router_routing_.token_indices_for_node(config_.node_rank);
@@ -1053,6 +1080,8 @@ void Proxy::prepare_local_publication(uint64_t iteration) {
     if (local_router_input_early_ready_requested_.load(std::memory_order_acquire) == iteration + 1) return;
     prepare_gather_inputs(iteration, true);
     request_benchmark_local_input(iteration);
+    if (config_.router_benchmark_staging_release_nvtx_enabled)
+        mark_iteration("router/staging_release/input_requested", iteration);
 }
 
 void Proxy::request_benchmark_local_input(uint64_t iteration) {

@@ -1168,7 +1168,7 @@ ROUTER_METADATA_BENCH_LIBRARY="$PWD/build/exchange-cpu/librouter_metadata_bench.
 
 ### Weighted up-GEMM binding after H800 report 54
 
-For the two-node timing comparison, deploy the updated Python worker on both hosts and repeat the 8,192-token weighted run with threaded CPU scatter, 64-chunk forwarding, submission-thread binding and the same validation settings as report 54. With `--trace-up-launch`, inspect the CUDA launches inside `meon/up/bind_routing` for the disappearance of the weight stack's `CatArrayBatchedCopy` kernel. Across the eight node 0 GPUs in iterations 1–4, report 54 measured a median of 276 µs from the first positive local ready write to up-GEMM start and 506 µs from staging completion to up-GEMM start. The effect on these intervals requires a fresh H800 capture.
+For the two-node timing comparison, deploy the updated Python worker on both hosts and repeat the 8,192-token weighted run with threaded CPU scatter, 64-chunk forwarding, submission-thread binding and the same validation settings as report 54. With `--trace-up-launch`, inspect the CUDA launches inside `meon/up/bind_routing` for the disappearance of the weight stack's `CatArrayBatchedCopy` kernel. Across the eight node 0 GPUs in iterations 1–4, report 55 recorded zero weight-stack launches and a median of 158 µs from the first positive local ready write to up-GEMM start, compared with 32 launches and 276 µs in report 54. Measured from the later of the host metadata-ready marker and the end of local GPU staging, the median up-GEMM start moved from 502 to 355 µs and the first outbound NVLink copy from 226 to 227 µs.
 
 Host verification used arm64 macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. The routing tests exercise CPU-scatter warmup, both GPU-scatter weight lookups and cache invalidation when consecutive routes have the same extents.
 
@@ -1176,6 +1176,31 @@ Host verification used arm64 macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 cmake --build build/mock -j4
 ctest --test-dir build/mock -R '^(test_cpu_scatter|test_route_weights|test_dynamic_gather|test_benchmark_routing)$' --output-on-failure
+```
+
+### Timing the last local staging release after H800 report 55
+
+On each Hopper node, update the Python worker and rebuild the payload library with `cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4`. Repeat the report 55 launch with `--trace-up-launch`, 64 chunks, and the same check settings. Capture CUDA and NVTX on node 0. The worker enables the native release ranges independently of the detailed per-batch NVLink tracing.
+
+The `router/staging_release/` NVTX labels carry the zero-based iteration. `arm_up` covers the ready-row reset and ordering the compute stream after its event. `scatter_setup` times the submitting thread inside `configure_cpu_scatter_async`. Packing continues on its worker. `wait_previous_local` times a previous local request when present. `scheduler_reset` and `stream_sync` time the scheduler begin/reset and the publication-stream synchronization separately. The `input_requested` marker follows the successful local gather request and, in the prepared forwarding configuration, the NVLink producer wake.
+
+From the repository root, export one node's capture and print the timings on the last GPU to reach that marker in each iteration. Replace `node0.nsys-rep` with the capture filename.
+
+```bash
+nsys export --type sqlite --output node0.sqlite node0.nsys-rep
+sqlite3 -readonly -header -column node0.sqlite '.read scripts/staging_release.sql'
+```
+
+The query ranks absolute timestamps on that node and shows the matching CUDA device. Check `ranks_seen` against the eight expected ranks for this workload. Equal latest timestamps produce a row for each tied rank. Optional phases have blank timings. Use `boundary_ns` to locate the wake in the trace and compare it with the start of the first local descriptor upload, its positive ready write, the first outbound staged peer copy, and up-GEMM start.
+
+On a full older capture, the query can use the Python staging-release return as the rank boundary. It numbers the refreshed releases starting at iteration 1. On that rank, `legacy_wait_to_sync_us` spans the host interval from the end of `cudaStreamWaitEvent` to the start of `cudaStreamSynchronize`. This includes scatter setup, scheduler preparation, and their intervening host work. In report 55, the last returning GPUs for iterations 1–4 were 4, 4, 7 and 4. Their release calls took 142.0, 77.2, 64.4 and 50.7 µs, with 91.9, 51.4, 37.0 and 18.7 µs in that interval. Separate H800 scatter and reset timings require a capture with the updated library.
+
+Local verification used arm64 macOS 15.6.1, CPU PyTorch, and the Debug mock build. All six targeted native tests passed. The Python suite passed 147 tests and skipped eight. The SQL regression exercises iteration payloads, incomplete requests and the older capture format.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock -R '^test_(config|benchmark_routing|cpu_scatter|dynamic_gather|pooled_gather|prepared_forwarding)$' --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
 ## Pooled up GEMM on H200

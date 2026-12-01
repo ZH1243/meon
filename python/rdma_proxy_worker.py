@@ -1746,6 +1746,8 @@ def build_proxy_argv(
         generated_args.append(f"--num_experts={args.num_experts}")
     if getattr(args, "pooled_up_gemm", None) is not None:
         generated_args.append(f"--router_pooled_up_gemm_enabled={str(args.pooled_up_gemm).lower()}")
+    if getattr(args, "trace_up_launch", False):
+        generated_args.append("--router_benchmark_staging_release_nvtx_enabled=true")
     dynamic = getattr(args, "dynamic_routing", None)
     if getattr(args, "benchmark_metadata_exchange", None):
         if dynamic is False:
@@ -3033,7 +3035,8 @@ def main() -> int:
                              "up kernels and compare their outputs and timings")
     parser.add_argument("--trace-up-launch", action="store_true",
                         help="record host up-GEMM submission and QuACK plan-cache timings and NVTX ranges, "
-                             "including benchmark publication-state queries, stream entry and statistics formatting")
+                             "including benchmark staging release, publication-state queries, stream entry "
+                             "and statistics formatting")
     parser.add_argument("--prepared-up-gemm", action=argparse.BooleanOptionalAction, default=None,
                         help="reuse the QuACK host plan for dynamic Hopper SwiGLU gather "
                              "(default: automatic when the selected QuACK supports it)")

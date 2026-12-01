@@ -41,6 +41,8 @@ public:
     void copy_benchmark_node_slice(const int32_t* x3, const uint8_t* x4, std::size_t count,
                                    std::vector<std::size_t>& indices,
                                    std::vector<uint8_t>& masks) const;
+    void copy_split_benchmark_receive_slice(const int32_t* x3, const uint8_t* x4, std::size_t count,
+                                            std::vector<int32_t>& indices, std::vector<uint8_t>& masks) const;
     const std::vector<std::size_t>& token_indices_for_node(int node_rank) const;
     const std::vector<uint8_t>& token_masks_for_node(int node_rank) const;
     const RouterExpertMetadata& expert_metadata_for_gpu(

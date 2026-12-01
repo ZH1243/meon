@@ -670,21 +670,19 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
                                config_.router_benchmark_staging_release_nvtx_enabled;
     IterationRouteData route;
     route.source = std::make_unique<RouterRouting>(config_);
-    const int other = 1 - config_.node_rank;
-    auto remote = iteration_node_record(config_, other, config_.node_rank);
     ScopedPreparedRange remote_route(trace_install, "router/route_install/remote_x3_x4", iteration);
-    route.source->copy_benchmark_node_slice(handoff.remote_x3, handoff.remote_x4, handoff.remote_count,
-                                            remote.token_indices, remote.token_masks);
-    // In the eight-GPU layout any nonzero byte is a valid mask. The synchronous
-    // installer checks this when normalizing masks; keep that error before an
-    // external GPU consumer may start polling for the current iteration.
-    if (mode != BenchmarkInstall::Synchronous) {
-        const auto& masks = remote.token_masks;
-        if (std::find(masks.begin(), masks.end(), uint8_t{0}) != masks.end())
-            throw std::runtime_error("router x4 contains an invalid GPU mask");
+    if (mode == BenchmarkInstall::Synchronous) {
+        const int other = 1 - config_.node_rank;
+        auto remote = iteration_node_record(config_, other, config_.node_rank);
+        route.source->copy_benchmark_node_slice(handoff.remote_x3, handoff.remote_x4, handoff.remote_count,
+                                                remote.token_indices, remote.token_masks);
+        route.incoming_nodes.emplace(other, std::move(remote));
+    } else {
+        route.source->copy_split_benchmark_receive_slice(
+            handoff.remote_x3, handoff.remote_x4, handoff.remote_count,
+            split_benchmark_receive_.indices, split_benchmark_receive_.next_masks);
     }
     remote_route.end();
-    route.incoming_nodes.emplace(other, std::move(remote));
     ScopedPreparedRange expert_views(trace_install, "router/route_install/expert_views", iteration);
     route.incoming_experts.reserve(world);
     for (int source = 0; source < world; ++source) {
@@ -768,25 +766,27 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
     try {
         // Return-map construction borrows both the local route and peer x4 storage.
         cuda_buffers_.retire_return_maps();
-        if (!route.source || route.incoming_nodes.size() != peers_.size())
+        const bool split = mode != BenchmarkInstall::Synchronous;
+        const auto incoming_peers = split ? 1 : route.incoming_nodes.size();
+        if (!route.source || incoming_peers != peers_.size())
             throw std::runtime_error("iteration route is missing source or peer metadata");
-        for (auto& peer : peers_) {
-            auto& remote = route.incoming_nodes.at(peer.peer_rank);
-            if (remote.token_indices.size() != remote.token_masks.size())
-                throw std::runtime_error("iteration receive x3/x4 length mismatch");
-            if (mode != BenchmarkInstall::Synchronous) {
-                split_benchmark_receive_indices_ = std::move(remote.token_indices);
-            } else {
+        if (split) {
+            peers_.front().router_x4.swap(split_benchmark_receive_.next_masks);
+        } else {
+            for (auto& peer : peers_) {
+                auto& remote = route.incoming_nodes.at(peer.peer_rank);
+                if (remote.token_indices.size() != remote.token_masks.size())
+                    throw std::runtime_error("iteration receive x3/x4 length mismatch");
                 auto chunks = make_receive_chunks(remote.token_indices);
                 swap_receive_chunks(peer, chunks);
+                peer.router_x4 = std::move(remote.token_masks);
             }
-            peer.router_x4 = std::move(remote.token_masks);
         }
         iteration_source_ = std::move(route.source);
         if (config_.nvlink_forwarding_enabled) {
             cuda_buffers_.install_iteration_expert_metadata(std::move(route.incoming_experts), iteration,
                                                            device_indices, trace_install);
-            if (mode != BenchmarkInstall::Synchronous) {
+            if (split) {
                 // The allocation is stable during the gather. Publication also
                 // requires this iteration's staging completion.
                 local_router_staging_buffer_ = &cuda_buffers_.nvlink_receive_buffer_for_source(
@@ -799,6 +799,7 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
         }
         local_router_input_staged_ = config_.router_local_input_staging_enabled && mode != BenchmarkInstall::BeforeStaging;
         routing_iteration_ = iteration;
+        split_benchmark_receive_.transport_pending = split;
     } catch (...) {
         // Some peers may already have published the generation. Retrying a
         // partially installed iteration on this handle would reuse its epoch.
@@ -809,8 +810,8 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
     }
 }
 
-std::vector<ChunkDescriptor> Proxy::make_receive_chunks(const std::vector<std::size_t>& token_indices) const {
-    return compute_chunks_from_token_indices(token_indices, config_.token_dimension,
+std::vector<ChunkDescriptor> Proxy::make_receive_chunks(TokenIndexView token_indices) const {
+    return compute_chunks_from_token_index_view(token_indices, config_.token_dimension,
         dtype_size(config_.dtype), config_.tokens_per_chunk, config_.num_qps_per_peer);
 }
 
@@ -829,7 +830,7 @@ void Proxy::reset_peer_forwarding_progress() {
 }
 
 bool Proxy::has_split_benchmark_route(uint64_t iteration) const {
-    return split_benchmark_receive_indices_.has_value() && routing_iteration_ == iteration;
+    return split_benchmark_receive_.transport_pending && routing_iteration_ == iteration;
 }
 
 Proxy::BenchmarkPeerTables Proxy::build_benchmark_peer_tables(uint64_t iteration) const {
@@ -839,8 +840,8 @@ Proxy::BenchmarkPeerTables Proxy::build_benchmark_peer_tables(uint64_t iteration
     // The split two-node route has one same-index peer. Both tables own their rows
     // before the read lock releases the installed x3 and x4.
     const auto& peer = peers_.at(0);
-    const auto& indices = *split_benchmark_receive_indices_;
-    BenchmarkPeerTables tables{iteration, make_receive_chunks(indices),
+    const auto& indices = split_benchmark_receive_.indices;
+    BenchmarkPeerTables tables{iteration, make_receive_chunks({indices.data(), indices.size()}),
                                make_peer_forwarding_masks(peer, indices.size())};
     if (tables.receive_chunks.size() > peer.receive_chunks.size()) {
         // Grow storage without changing the live QP counters or their extent.
@@ -1645,7 +1646,7 @@ void Proxy::shutdown() {
         std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
         iteration_source_.reset();
         routing_iteration_.reset();
-        split_benchmark_receive_indices_.reset();
+        split_benchmark_receive_ = {};
     }
     local_publication_binding_ = {};
     completed_routing_iterations_ = 0;
@@ -3728,7 +3729,7 @@ void Proxy::run_iteration(uint64_t iteration) {
     const bool local_input_requested = has_split_benchmark_route(iteration);
     const bool early = early_forward_result_.valid();
     auto transfer = early ? early_forward_result_.get() : prepare_forward_transfer(iteration, false);
-    split_benchmark_receive_indices_.reset();
+    split_benchmark_receive_.transport_pending = false;
     if (early) {
         // The earlier barrier armed the NIC. All local schedulers must also
         // have reset before ordinary forwarding or a remote prefix is released.

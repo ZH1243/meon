@@ -18,6 +18,13 @@
 
 using namespace rdma_proxy;
 
+namespace {
+template<class F> void expect_error(F operation) {
+    try { operation(); } catch (const std::runtime_error&) { return; }
+    throw std::runtime_error("accepted invalid benchmark routing operation");
+}
+}
+
 namespace rdma_proxy {
 struct BenchmarkRoutingTestAccess {
     static std::pair<uint64_t, uint64_t> forward_completions(const Proxy& proxy) {
@@ -52,13 +59,22 @@ struct BenchmarkRoutingTestAccess {
         std::vector<std::size_t> rows;
         for (const auto& chunk : tables.receive_chunks)
             rows.insert(rows.end(), chunk.source_token_indices.begin(), chunk.source_token_indices.end());
-        if (rows.empty() || rows != *proxy.split_benchmark_receive_indices_ || tables.forwarding_masks != peer.router_x4)
+        // In epoch one GPU 0 receives both remote tokens, in order, on its own GPU.
+        if (rows != std::vector<std::size_t>{0, 1} || tables.forwarding_masks != std::vector<uint8_t>{1, 1})
             throw std::runtime_error("private peer tables lost incoming token rows or forwarding masks");
         // Epoch zero had no remote rows. Growing QP storage for epoch one must
         // leave that published route and its counter extents intact.
         if (!peer.receive_chunks.empty() || !peer.forwarding_routing_table.empty() || qp_counts() != previous_counts)
             throw std::runtime_error("peer table construction changed the published route");
-        return [&proxy, tables = std::move(tables)]() mutable { proxy.install_benchmark_peer_tables(std::move(tables)); };
+        const auto* indices = proxy.split_benchmark_receive_.indices.data();
+        const auto* masks = peer.router_x4.data();
+        return [&proxy, tables = std::move(tables), indices, masks]() mutable {
+            // Epoch two has fewer rows. Its published masks use the other buffer.
+            if (proxy.split_benchmark_receive_.indices.data() != indices ||
+                proxy.split_benchmark_receive_.next_masks.data() != masks)
+                throw std::runtime_error("split refresh discarded the previous receive allocation");
+            expect_error([&] { proxy.install_benchmark_peer_tables(std::move(tables)); });
+        };
     }
 
     // Use the real start/done framing with mock QPs. The test controls exactly
@@ -159,13 +175,48 @@ template<class F> void on_all_gpus(F work) {
     for (auto& job : jobs) job.get();
 }
 
-template<class F> void expect_error(F operation) {
-    try { operation(); } catch (const std::runtime_error&) { return; }
-    throw std::runtime_error("accepted invalid benchmark routing operation");
-}
-
 bool borrow_source(int epoch, int gpu) {
     return (epoch == 1 && gpu % 3 == 0) || (epoch == 2 && gpu % 2 == 0);
+}
+
+void check_split_receive_copy(bool validate) {
+    ProxyConfig config;
+    config.num_tokens = 4;
+    config.num_gpus_per_node = gpus;
+    config.router_benchmark_metadata_validation_enabled = validate;
+    RouterRouting route(config);
+    std::array<int32_t, 4> x3{2, 0, 1, 3};
+    std::array<uint8_t, 4> x4{0x80, 3, 3, 1};
+    std::vector<int32_t> indices;
+    std::vector<uint8_t> masks;
+    const auto copy = [&](std::size_t count) {
+        route.copy_split_benchmark_receive_slice(x3.data(), x4.data(), count, indices, masks);
+    };
+    copy(x3.size());
+    const auto* index_storage = indices.data();
+    const auto* mask_storage = masks.data();
+    x3.back() = 0;
+    x4.back() = 2;
+    if (indices != std::vector<int32_t>{2, 0, 1, 3} || masks != std::vector<uint8_t>{0x80, 3, 3, 1})
+        throw std::runtime_error("split receive rows or masks still reference the caller");
+    if (validate) expect_error([&] { copy(4); });  // Duplicate token across masks.
+    else copy(4);
+    x3.back() = 3;
+    x4.back() = 4;
+    if (validate) expect_error([&] { copy(4); });  // Increasing mask.
+    else copy(4);
+    x4.back() = 1;
+    expect_error([&] { copy(5); });
+    expect_error([&] { route.copy_split_benchmark_receive_slice(nullptr, x4.data(), 1, indices, masks); });
+    expect_error([&] { route.copy_split_benchmark_receive_slice(x3.data(), nullptr, 1, indices, masks); });
+    route.copy_split_benchmark_receive_slice(nullptr, nullptr, 0, indices, masks);
+    if (!indices.empty() || !masks.empty()) throw std::runtime_error("empty split route retained live rows");
+    copy(2);
+    copy(4);
+    if (indices.data() != index_storage || masks.data() != mask_storage ||
+        !std::equal(x3.begin(), x3.end(), indices.begin(), indices.end()) ||
+        !std::equal(x4.begin(), x4.end(), masks.begin(), masks.end()))
+        throw std::runtime_error("split receive storage was not reused across an empty route and regrowth");
 }
 
 void check_borrowed_source_views(const ProxyConfig& config) {
@@ -467,10 +518,22 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
                     weight_addresses[0] = saved;
                 }
                 if (split_transport && !remote_masks.empty()) {
-                    const auto mask = remote_masks.front();
-                    remote_masks.front() = 0;
-                    expect_error([&] { direct_install(views); });
-                    remote_masks.front() = mask;
+                    const auto previous_masks = rank.proxy->intra_node_source_masks(1);
+                    const auto reject_remote = [&] {
+                        expect_error([&] { direct_install(views); });
+                        if (rank.proxy->intra_node_source_masks(1) != previous_masks)
+                            throw std::runtime_error("rejected split install changed published peer masks");
+                    };
+                    const auto token = remote_rows.back();
+                    for (int32_t bad : {-1, tokens}) {
+                        remote_rows.back() = bad;
+                        reject_remote();
+                    }
+                    remote_rows.back() = token;
+                    const auto mask = remote_masks.back();
+                    remote_masks.back() = 0;
+                    reject_remote();
+                    remote_masks.back() = mask;
                 }
                 // A canary in one live device prefix distinguishes direct consumption
                 // from a redundant host copy. Restore it before normal consumers run.
@@ -482,6 +545,8 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
                 const bool automatic = split_transport && gpu != 5 && (epoch == 2 || prebound);
                 if (automatic && !prebound) rank.bind_scatter(sizeof(rank.scatter_slab));
                 direct_install(views);
+                std::fill(remote_rows.begin(), remote_rows.end(), -1);
+                std::fill(remote_masks.begin(), remote_masks.end(), 0);
                 if (direct_weights) {
                     if (rank.device_weights[live][0] != -11.f)
                         throw std::runtime_error("direct weight installation overwrote a live device weight");
@@ -1014,7 +1079,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         });
     }
     on_all_gpus([&](int gpu) { ranks[gpu].proxy->initialize(); });
-    std::function<void()> install_previous_peer_tables;
+    std::function<void()> check_previous_peer_tables;
     for (int epoch = 0; epoch < 3; ++epoch) {
         std::atomic<int> finished_consumers{0};
         const bool hold_remote = prepared && split_transport && epoch == 2;
@@ -1046,10 +1111,10 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             if (gpu == 0 && prepared && split_transport && !early_rdma && epoch > 0) {
                 before_staging = [&] {
                     if (epoch == 1)
-                        install_previous_peer_tables = BenchmarkRoutingTestAccess::prepare_peer_tables_with_reader(
+                        check_previous_peer_tables = BenchmarkRoutingTestAccess::prepare_peer_tables_with_reader(
                             *ranks[0].proxy, epoch);
                     else
-                        expect_error([&] { install_previous_peer_tables(); });
+                        check_previous_peer_tables();
                 };
             }
             if (hold_remote && gpu != gpus - 1) after_install = [&] { ++installed; };
@@ -1237,6 +1302,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
 
 int main() {
     Logger::instance().set_level(LogLevel::kError);
+    for (bool validate : {false, true}) check_split_receive_copy(validate);
     for (bool prepared : {false, true}) run(prepared, true, false);
     run(false, true, true);
     run(true, false, true);

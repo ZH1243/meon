@@ -35,6 +35,12 @@ int gcd(int a, int b) {
     return a;
 }
 
+void check_benchmark_slice_extent(const int32_t* x3, const uint8_t* x4, std::size_t count,
+                                  std::size_t num_tokens) {
+    if (count > num_tokens || (count && (!x3 || !x4)))
+        throw std::runtime_error("invalid benchmark x3/x4 slice length or address");
+}
+
 #if RDMA_PROXY_HAVE_CUDA
 constexpr std::size_t kKernelChunkTokens = 256;
 
@@ -119,8 +125,7 @@ void RouterRouting::copy_benchmark_node_slice(
 
 void RouterRouting::validate_benchmark_node_slice(
     const int32_t* x3, const uint8_t* x4, std::size_t count) const {
-    if (count > config_.num_tokens || (count && (!x3 || !x4)))
-        throw std::runtime_error("invalid benchmark x3/x4 slice length or address");
+    check_benchmark_slice_extent(x3, x4, count, config_.num_tokens);
     if (!count) return;
     if (!config_.router_benchmark_metadata_validation_enabled) {
         // Token IDs become byte addresses in RDMA scatter/gather entries.
@@ -138,6 +143,38 @@ void RouterRouting::validate_benchmark_node_slice(
             (i && (x4[i] > x4[i - 1] || (x4[i] == x4[i - 1] && token <= x3[i - 1]))))
             throw std::runtime_error("invalid benchmark x3 token, x4 mask or row order");
         seen[token] = true;
+    }
+}
+
+void RouterRouting::copy_split_benchmark_receive_slice(
+    const int32_t* x3, const uint8_t* x4, std::size_t count,
+    std::vector<int32_t>& indices, std::vector<uint8_t>& masks) const {
+    check_benchmark_slice_extent(x3, x4, count, config_.num_tokens);
+    indices.resize(count);
+    masks.resize(count);
+    if (!count) return;
+    // The split route has eight GPUs per node. Every nonzero byte is a valid
+    // mask, and every token will become an RDMA address. Reduce the bounds
+    // while copying so the compiler can vectorize the entire row loop.
+    auto* copied_indices = indices.data();
+    auto* copied_masks = masks.data();
+    auto min_token = x3[0], max_token = x3[0];
+    auto min_mask = x4[0];
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto token = x3[i];
+        const auto mask = x4[i];
+        copied_indices[i] = token;
+        copied_masks[i] = mask;
+        min_token = std::min(min_token, token);
+        max_token = std::max(max_token, token);
+        min_mask = std::min(min_mask, mask);
+    }
+    if (config_.router_benchmark_metadata_validation_enabled) {
+        validate_benchmark_node_slice(copied_indices, copied_masks, count);
+    } else if (min_token < 0 || static_cast<std::size_t>(max_token) >= config_.num_tokens) {
+        throw std::runtime_error("invalid benchmark x3 token");
+    } else if (!min_mask) {
+        throw std::runtime_error("router x4 contains an invalid GPU mask");
     }
 }
 

@@ -1270,13 +1270,35 @@ nsys export --type sqlite --output node0.sqlite node0.nsys-rep
 sqlite3 -readonly -header -column node0.sqlite '.read scripts/route_install.sql'
 ```
 
-The query prints one row per closed `install_before_staging` range. `install_start_ns` locates the call in the timeline. Compare the phase columns with `before_first_cuda_us`. The `other_before_cuda_us` column measures the part of that interval outside the captured phases. A blank indicates unavailable data or an optional worker. For older captures, the query can recover the iteration from the same thread’s following staging release. Report 59 provides the total and first-API baseline for all 32 installs. Measuring the native phase durations on H800 requires a fresh capture.
+The query prints one row per closed `install_before_staging` range. `install_start_ns` locates the call in the timeline. Compare the phase columns with `before_first_cuda_us`. The `other_before_cuda_us` column measures the part of that interval outside the captured phases. A blank indicates unavailable data or an optional worker. For older captures, the query can recover the iteration from the same thread’s following staging release. Report 59 provides the total and first-API baseline for all 32 installs. Report 60 captured all seven phases.
 
 On arm64 macOS 15.6.1 with Debug mock transport and CPU PyTorch 1.13.1, the native suite passed 47 tests with seven CUDA skips, and the Python suite passed 150 with eight skips. A host NVTX callback recorder observed all seven phase labels with iteration payloads across the mock routing and scatter tests. The report regression checks thread and iteration attribution, optional phases and intervals crossing the first CUDA API.
 
 ```bash
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
+### Comparing the incoming peer copy with H800 report 60
+
+Report 60 measured a median of 12.9 µs in `remote_x3_x4` across the eight GPUs on node 0 and refreshed iterations 1–4. The rank that made the last local input request in each iteration spent 11.4–14.2 µs there. With `--no-benchmark-metadata-validation`, the split installer now checks token bounds and nonzero masks while copying the incoming rows into reusable storage. It keeps x3 in the exchange’s 32-bit format until the transport worker builds its chunks. Full metadata validation also checks uniqueness and row order. [Receive copy](../native/src/router_routing.cpp) · [Routing regression](../tests/native/test_benchmark_routing.cpp)
+
+For the hardware comparison, rebuild the payload library on both H800 nodes and repeat the report 60 launch with its 64-chunk batches, weighted contributions, existing check settings and `--trace-up-launch`. In the new node 0 export, compare `remote_x3_x4_us` across ranks and on the last rank identified by `staging_release.sql`. From the later of each GPU’s local staging completion and host metadata readiness, report 60 medians were 183.1 µs to the first local descriptor upload, 192.7 µs to its ready write, 201.8 µs to the first outbound staged NVLink copy, 320.1 µs to the up-GEMM launch API and 334.4 µs to kernel start. These are the baseline for the outstanding two-node measurement. [Route installer timings](../scripts/route_install.sql) · [Last local request](../scripts/staging_release.sql)
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+```
+
+Local verification used arm64 macOS 15.6.1, Debug mock transport and CPU PyTorch 1.13.1. The native suite passed 47 tests with seven CUDA skips. The exchange host suite passed all ten tests, the Python suite passed 150 with eight skips, and the routing regression passed under ThreadSanitizer. The regression covers both validation modes, caller buffer overwrite after installation, rejection followed by retry, reuse across route sizes, and mask publication across generations.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake --build build/return-maps-tsan --target test_benchmark_routing -j4
+ctest --test-dir build/return-maps-tsan -R '^test_benchmark_routing$' --output-on-failure
+cmake --build build/exchange-host -j4
 ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```

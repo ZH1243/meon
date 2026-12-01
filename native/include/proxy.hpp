@@ -399,7 +399,7 @@ private:
     };
     BenchmarkPeerTables build_benchmark_peer_tables(uint64_t iteration) const;
     void install_benchmark_peer_tables(BenchmarkPeerTables tables);
-    std::vector<ChunkDescriptor> make_receive_chunks(const std::vector<std::size_t>& token_indices) const;
+    std::vector<ChunkDescriptor> make_receive_chunks(TokenIndexView token_indices) const;
     std::vector<uint8_t> make_peer_forwarding_masks(const PeerState& peer, std::size_t token_count) const;
     static void swap_receive_chunks(PeerState& peer, std::vector<ChunkDescriptor>& chunks);
     void reset_peer_forwarding_progress();
@@ -473,9 +473,13 @@ private:
     std::unique_ptr<IterationRouting> iteration_routing_;
     std::unique_ptr<RouterRouting> iteration_source_;
     std::optional<uint64_t> routing_iteration_;
-    // A split route stays eligible for staging/publication until the coordinator
-    // adopts the transfer. Its receive x3 snapshot is immutable through that join.
-    std::optional<std::vector<std::size_t>> split_benchmark_receive_indices_;
+    struct SplitBenchmarkReceive {
+        // The coordinator joins the last transport reader before the next install.
+        std::vector<int32_t> indices;
+        // Swapped with the live peer masks only after return-map readers retire.
+        std::vector<uint8_t> next_masks;
+        bool transport_pending{false};
+    } split_benchmark_receive_;
     struct LocalPublicationBinding {
         int state{RDMA_PROXY_LOCAL_INACTIVE};
         uintptr_t stream{};

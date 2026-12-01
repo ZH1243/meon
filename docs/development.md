@@ -1247,6 +1247,40 @@ ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
+### Timing native route installation after H800 report 59
+
+In report 59, each local staging graph had finished when its rank entered `meon/metadata/install_before_staging`. Across eight node 0 GPUs and iterations 1–4, that call took a median of 74.6 µs. The first traced CUDA API on the submitting thread began 36.4 µs after entry.
+
+With `--trace-up-launch`, the refreshed before-staging installer emits the following host NVTX ranges under `router/route_install/`. Each carries the current iteration number.
+
+| Range | Measured work |
+|---|---|
+| `remote_x3_x4` | Validate and copy the incoming same-index peer’s token IDs and GPU masks, including the split path’s mask check. |
+| `expert_views` | Check the incoming expert-list descriptors and build their host views across all sources. |
+| `source_route_validation` | Validate and borrow the local GPU’s outgoing host route. |
+| `route_lock_wait`, `expert_lock_wait` | Acquire the exclusive forwarding route mutex and the expert token-head mutex, respectively. Each range ends at acquisition. |
+| `down_worker_wait`, `scatter_worker_wait` | Quiesce the previous down-wave and threaded CPU scatter workers during install. Each range measures the call, including its mutex and bookkeeping, when that worker is configured. |
+
+Rebuild the payload library on both H800 nodes and repeat the report 59 launch with its 64-chunk batches, existing check settings and `--trace-up-launch`. Export the node 0 capture and run the per-GPU query from the repository root. [Route install query](../scripts/route_install.sql)
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+# After the two-node run, substitute the node 0 capture filename.
+nsys export --type sqlite --output node0.sqlite node0.nsys-rep
+sqlite3 -readonly -header -column node0.sqlite '.read scripts/route_install.sql'
+```
+
+The query prints one row per closed `install_before_staging` range. `install_start_ns` locates the call in the timeline. Compare the phase columns with `before_first_cuda_us`. The `other_before_cuda_us` column measures the part of that interval outside the captured phases. A blank indicates unavailable data or an optional worker. For older captures, the query can recover the iteration from the same thread’s following staging release. Report 59 provides the total and first-API baseline for all 32 installs. Measuring the native phase durations on H800 requires a fresh capture.
+
+On arm64 macOS 15.6.1 with Debug mock transport and CPU PyTorch 1.13.1, the native suite passed 47 tests with seven CUDA skips, and the Python suite passed 150 with eight skips. A host NVTX callback recorder observed all seven phase labels with iteration payloads across the mock routing and scatter tests. The report regression checks thread and iteration attribution, optional phases and intervals crossing the first CUDA API.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
 ## Pooled up GEMM on H200
 
 Use eight H200s per host. Start in the Meon checkout with the GPU/NIC maps and CUDA 12.9 environment from the [Hopper quick start](#hopper-h100-quick-start). The paired runs use one build and QuACK checkout. The pooled reference was inspected at QuACK revision `05e4efc4bb70fed084b3e2f8488f3ed316b1838b`. Run this setup on each host.

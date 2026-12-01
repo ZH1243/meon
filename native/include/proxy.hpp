@@ -386,7 +386,8 @@ private:
                                        BenchmarkInstall mode = BenchmarkInstall::Synchronous);
     void install_iteration_routing(uint64_t iteration, IterationRouteData route,
                                   const RdmaProxyBenchmarkDeviceIndices* device_indices = nullptr,
-                                  BenchmarkInstall mode = BenchmarkInstall::Synchronous);
+                                  BenchmarkInstall mode = BenchmarkInstall::Synchronous,
+                                  bool trace_install = false);
     bool native_local_publication_supported() const;
     void try_native_local_publication(uint64_t iteration);
     void prepare_gather_inputs(uint64_t iteration, bool require_early_up);

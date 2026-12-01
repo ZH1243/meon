@@ -3035,8 +3035,8 @@ def main() -> int:
                              "up kernels and compare their outputs and timings")
     parser.add_argument("--trace-up-launch", action="store_true",
                         help="record host up-GEMM submission and QuACK plan-cache timings and NVTX ranges, "
-                             "including benchmark staging release, publication-state queries, stream entry "
-                             "and statistics formatting")
+                             "including benchmark route installation, staging release, publication-state queries, "
+                             "stream entry and statistics formatting")
     parser.add_argument("--prepared-up-gemm", action=argparse.BooleanOptionalAction, default=None,
                         help="reuse the QuACK host plan for dynamic Hopper SwiGLU gather "
                              "(default: automatic when the selected QuACK supports it)")

@@ -260,7 +260,8 @@ public:
     void install_expert_metadata(RouterExpertMetadata metadata);
     // Called between generations, after all consumers and forward workers retire.
     void install_iteration_expert_metadata(std::vector<RouterExpertMetadata> tables, uint64_t iteration,
-                                          const RdmaProxyBenchmarkDeviceIndices* device_indices = nullptr);
+                                          const RdmaProxyBenchmarkDeviceIndices* device_indices = nullptr,
+                                          bool trace_install = false);
     // Called with forwarding readers excluded, before exchange slots can be overwritten.
     void retire_borrowed_expert_metadata();
     RouterExpertTokenHeadState expert_token_head_state_for_source(

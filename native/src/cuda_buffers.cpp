@@ -767,7 +767,7 @@ void CudaBuffers::install_expert_metadata(RouterExpertMetadata metadata) {
 
 void CudaBuffers::install_iteration_expert_metadata(
     std::vector<RouterExpertMetadata> tables, uint64_t iteration,
-    const RdmaProxyBenchmarkDeviceIndices* device_indices) {
+    const RdmaProxyBenchmarkDeviceIndices* device_indices, bool trace_install) {
     if (!config_.router_dynamic_routing_enabled || iteration != metadata_generations_installed_ ||
         tables.size() != nvlink_recv_buffers_.size())
         throw std::runtime_error("invalid routing generation or number of sources");
@@ -785,12 +785,21 @@ void CudaBuffers::install_iteration_expert_metadata(
         seen[slot] = true;
     }
 
+    ScopedPreparedRange expert_lock_wait(trace_install, "router/route_install/expert_lock_wait", iteration);
     std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
+    expert_lock_wait.end();
     if (metadata_generations_installed_ && config_.nvlink_forward_completion_notifications_enabled) {
         check_early_up_cancelled();
         early_up_iteration_.reset();
-        quiesce_down_wave_worker();
-        if (cpu_scatter_threaded_) quiesce_cpu_scatter_worker();
+        {
+            ScopedPreparedRange down_wait(trace_install && down_wave_.device,
+                                          "router/route_install/down_worker_wait", iteration);
+            quiesce_down_wave_worker();
+        }
+        if (cpu_scatter_threaded_) {
+            ScopedPreparedRange scatter_wait(trace_install, "router/route_install/scatter_worker_wait", iteration);
+            quiesce_cpu_scatter_worker();
+        }
         if (cpu_scatter_threaded_ || down_wave_.device)
             select_cuda_device_for_thread(config_.cuda_device_id, config_.mock_mode);
         // Retire descriptor and scatter DMA before replacing the old route.

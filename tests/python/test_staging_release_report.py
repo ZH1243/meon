@@ -3,7 +3,9 @@ import unittest
 from pathlib import Path
 
 
-REPORT = (Path(__file__).resolve().parents[2] / "scripts" / "staging_release.sql").read_text()
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+REPORT = (SCRIPTS / "staging_release.sql").read_text()
+INSTALL_REPORT = (SCRIPTS / "route_install.sql").read_text()
 
 
 class StagingReleaseReportTests(unittest.TestCase):
@@ -26,6 +28,58 @@ class StagingReleaseReportTests(unittest.TestCase):
 
     def phase(self, process, iteration, name, start, end=None):
         self.event(process, iteration, "router/staging_release/" + name, start, end)
+
+    def test_install_phases_match_the_call_thread_and_clip_at_first_cuda_api(self):
+        parent = "meon/metadata/install_before_staging"
+        trace = "router/route_install/"
+        self.event(8, None, parent, 1000, 31000)
+        self.event(9, None, parent, 1000, 24000)
+        for name, start, end in [
+            ("expert_views", 7000, 8000), ("source_route_validation", 9000, 13000),
+            ("route_lock_wait", 14000, 16000), ("expert_lock_wait", 16100, 16200),
+            ("down_worker_wait", 17000, 20000), ("scatter_worker_wait", 20500, 22500),
+        ]:
+            self.event(8, 12, trace + name, start, end)
+        self.db.executescript("""
+            INSERT INTO StringIds VALUES (3, 'router/route_install/remote_x3_x4');
+            INSERT INTO NVTX_EVENTS VALUES ((8 << 24) + 1, 12, NULL, 3, 2000, 6500);
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES
+                ((8 << 24) + 2, 1500, 1800, 2), ((8 << 24) + 1, 500, 1400, 2),
+                ((8 << 24) + 1, 21000, 22000, 2), ((8 << 24) + 1, 23000, 24000, 2);
+        """)
+        self.event(8, 11, trace + "remote_x3_x4", 500, 1500)  # Outside this install.
+        self.event(8, 10, trace + "remote_x3_x4", 2000, 10000, thread=2)
+        self.event(9, 13, trace + "route_lock_wait", 12000, 12000)
+        self.event(9, 13, trace + "down_worker_wait", 13000)  # Truncated range.
+        first, second = self.db.execute(INSTALL_REPORT)
+        self.assertEqual((first["gpu"], first["iteration"], first["install_us"], first["before_first_cuda_us"]),
+                         (4, 12, 30.0, 20.0))
+        for name, duration in [("remote_x3_x4", 4.5), ("expert_views", 1.0), ("source_route_validation", 4.0),
+                               ("route_lock_wait", 2.0), ("expert_lock_wait", 0.1), ("down_worker_wait", 3.0),
+                               ("scatter_worker_wait", 2.0), ("other_before_cuda", 4.9)]:
+            self.assertEqual(first[name + "_us"], duration, name)
+        self.assertEqual((second["gpu"], second["iteration"], second["route_lock_wait_us"]), (7, 13, 0.0))
+        for name in ("before_first_cuda_us", "other_before_cuda_us", "down_worker_wait_us", "scatter_worker_wait_us"):
+            self.assertIsNone(second[name])
+
+    def test_older_install_uses_only_its_own_release_to_recover_iteration(self):
+        parent = "meon/metadata/install_before_staging"
+        self.event(8, None, parent, 1000, 11000)
+        self.event(8, None, "meon/metadata/release_staged_input", 12000, 16000)
+        self.phase(8, 5, "input_requested", 15000)
+        self.db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES ((8 << 24) + 1, 4000, 5000, 2)")
+        self.event(8, None, parent, 20000, 26000)
+        self.phase(8, 6, "input_requested", 27000)  # No enclosing release.
+        self.event(8, None, parent, 30000, 36000)
+        self.event(8, None, "meon/metadata/release_staged_input", 37000, 39000)
+        self.phase(8, 7, "input_requested", 38000)
+        self.event(8, None, parent, 40000)  # No completed install to measure.
+        rows = {r["install_start_ns"]: r for r in self.db.execute(INSTALL_REPORT)}
+        self.assertEqual({s: r["iteration"] for s, r in rows.items()}, {1000: 5, 20000: None, 30000: 7})
+        first = rows[1000]
+        self.assertEqual((first["install_us"], first["before_first_cuda_us"]), (10.0, 3.0))
+        self.assertIsNone(first["remote_x3_x4_us"])
+        self.assertIsNone(first["other_before_cuda_us"])
 
     def test_last_successful_wake_uses_absolute_time_and_iteration_payload(self):
         self.phase(8, 5, "scatter_setup", 1000, 20000)

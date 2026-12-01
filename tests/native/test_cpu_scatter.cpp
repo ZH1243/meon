@@ -935,7 +935,7 @@ static void test_down_wave_publication(bool cuda, bool inject_failure = false) {
             for (std::size_t i = 0; i < per_source; ++i) m.expert_token_indices.push_back(i);
             m.expert_offsets = {0, static_cast<int32_t>(per_source)};
         }
-        buffers.install_iteration_expert_metadata(std::move(metadata), epoch);
+        buffers.install_iteration_expert_metadata(std::move(metadata), epoch, nullptr, /*trace_install=*/epoch != 0);
     };
     const auto verify = [&](std::size_t total) {
         std::vector<int32_t> expected(words, -1);

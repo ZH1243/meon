@@ -254,41 +254,6 @@ namespace {
 // Existing readers wait for the plain value before activating NVLink or compute.
 constexpr uint64_t kTransportOnlyStart = uint64_t{1} << 63;
 
-// Static labels avoid formatting/allocation in the inter-batch timing path.
-// end() lets lock-acquisition ranges stop while the lock remains held.
-class ScopedPreparedRange {
-public:
-    ScopedPreparedRange(bool enabled, const char* name) : active_(enabled) {
-#if RDMA_PROXY_HAVE_CUDA
-        if (active_) nvtxRangePushA(name);
-#else
-        (void)name;
-#endif
-    }
-    ScopedPreparedRange(bool enabled, const char* name, uint64_t iteration) : active_(enabled) {
-#if RDMA_PROXY_HAVE_CUDA
-        if (active_) {
-            const auto event = iteration_event_attributes(name, iteration);
-            nvtxRangePushEx(&event);
-        }
-#else
-        (void)name;
-        (void)iteration;
-#endif
-    }
-    ~ScopedPreparedRange() { end(); }
-    void end() {
-#if RDMA_PROXY_HAVE_CUDA
-        if (active_) nvtxRangePop();
-#endif
-        active_ = false;
-    }
-    ScopedPreparedRange(const ScopedPreparedRange&) = delete;
-    ScopedPreparedRange& operator=(const ScopedPreparedRange&) = delete;
-private:
-    bool active_;
-};
-
 #if RDMA_PROXY_HAVE_CUDA
 class ScopedHandoffWaitRange {
 public:
@@ -701,10 +666,13 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
                        host_route->assignment_count != config_.num_tokens * config_.router_top_k))
         throw std::runtime_error("invalid benchmark outgoing host route dimensions");
     const int experts = config_.router_num_experts / world;
+    const bool trace_install = mode == BenchmarkInstall::BeforeStaging &&
+                               config_.router_benchmark_staging_release_nvtx_enabled;
     IterationRouteData route;
     route.source = std::make_unique<RouterRouting>(config_);
     const int other = 1 - config_.node_rank;
     auto remote = iteration_node_record(config_, other, config_.node_rank);
+    ScopedPreparedRange remote_route(trace_install, "router/route_install/remote_x3_x4", iteration);
     route.source->copy_benchmark_node_slice(handoff.remote_x3, handoff.remote_x4, handoff.remote_count,
                                             remote.token_indices, remote.token_masks);
     // In the eight-GPU layout any nonzero byte is a valid mask. The synchronous
@@ -715,7 +683,9 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
         if (std::find(masks.begin(), masks.end(), uint8_t{0}) != masks.end())
             throw std::runtime_error("router x4 contains an invalid GPU mask");
     }
+    remote_route.end();
     route.incoming_nodes.emplace(other, std::move(remote));
+    ScopedPreparedRange expert_views(trace_install, "router/route_install/expert_views", iteration);
     route.incoming_experts.reserve(world);
     for (int source = 0; source < world; ++source) {
         const auto& view = handoff.sources[source];
@@ -753,8 +723,10 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
             if (weights && view.count) table.expert_route_weights.assign(weights, weights + view.count);
         }
     }
+    expert_views.end();
     const float* local_weights = weighted ? weighted->local_weights : nullptr;
     if (borrow == BenchmarkBorrow::RouteViews) {
+        ScopedPreparedRange source_route(trace_install, "router/route_install/source_route_validation", iteration);
         route.source->borrow_benchmark_host(host_route->r, host_route->node_offsets, host_route->x3,
                                            host_route->x4, host_route->packed_count, local_weights);
     } else if (host_route) {
@@ -767,7 +739,7 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
     // From this point a partial install may already have retained source pointers.
     // Shutdown retires these as well if the installation fails.
     benchmark_expert_lists_borrowed_ = borrow != BenchmarkBorrow::None;
-    install_iteration_routing(iteration, std::move(route), device_indices, mode);
+    install_iteration_routing(iteration, std::move(route), device_indices, mode, trace_install);
 }
 
 void Proxy::retire_borrowed_benchmark_routing(uint64_t iteration) {
@@ -786,11 +758,13 @@ void Proxy::retire_borrowed_benchmark_routing(uint64_t iteration) {
 
 void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData route,
                                       const RdmaProxyBenchmarkDeviceIndices* device_indices,
-                                      BenchmarkInstall mode) {
+                                      BenchmarkInstall mode, bool trace_install) {
     // The previous completion barrier retired all data WRs, but the ready
     // thread may still be leaving its last scan. Hold the lock through
     // validation and rollback so readers can only see a committed route.
+    ScopedPreparedRange route_lock_wait(trace_install, "router/route_install/route_lock_wait", iteration);
     std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+    route_lock_wait.end();
     try {
         // Return-map construction borrows both the local route and peer x4 storage.
         cuda_buffers_.retire_return_maps();
@@ -810,7 +784,8 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
         }
         iteration_source_ = std::move(route.source);
         if (config_.nvlink_forwarding_enabled) {
-            cuda_buffers_.install_iteration_expert_metadata(std::move(route.incoming_experts), iteration, device_indices);
+            cuda_buffers_.install_iteration_expert_metadata(std::move(route.incoming_experts), iteration,
+                                                           device_indices, trace_install);
             if (mode != BenchmarkInstall::Synchronous) {
                 // The allocation is stable during the gather. Publication also
                 // requires this iteration's staging completion.

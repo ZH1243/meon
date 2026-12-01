@@ -1223,6 +1223,30 @@ ctest --test-dir build/mock --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
+### Comparing startup after H800 report 58
+
+In report 58 on node 0, the peer transport writer overlapped 80.4% of the total time CPU scatter spent acquiring the route lock across eight GPUs and refreshed iterations 1–4. On the last GPU to request local input in each iteration, the overlaps were 95.2, 36.1, 16.5 and 22.5 µs. The split transport path now builds the remote receive chunks and NVLink masks under a shared lock. With prepared local forwarding, `router/peer_transport_route_lock_held` measures the subsequent exclusive publication and counter reset.
+
+Rebuild the payload library on both H800 nodes and repeat the report 58 run with `--trace-up-launch`, 64-chunk batches and the same check settings.
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+```
+
+Use the last-rank query above to compare `scatter_route_lock_wait_us` and `peer_transport_overlap_us`. In the GPU timeline, measure from the later of metadata readiness and local staging completion on each rank to the first local gather-table upload and positive ready write, up-GEMM launch and kernel start, and first outbound staged NVLink copy. Compare iterations 1–4 with report 58. [Timing query](../scripts/staging_release.sql)
+
+Host verification used arm64 macOS 15.6.1, Debug mock transport and CPU PyTorch 1.13.1. The native suite passed 47 tests with seven CUDA skips, the exchange host suite passed all ten, and the Python suite passed 148 with eight skips. The benchmark routing regression also passed under ThreadSanitizer. It holds a scatter reader during receive-table construction, checks the published tables and QP counts, and attempts to install the prepared tables in a later iteration. Measuring the effect on GPU startup requires a new H800 capture.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake --build build/return-maps-tsan --target test_benchmark_routing -j4
+ctest --test-dir build/return-maps-tsan -R '^test_benchmark_routing$' --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
 ## Pooled up GEMM on H200
 
 Use eight H200s per host. Start in the Meon checkout with the GPU/NIC maps and CUDA 12.9 environment from the [Hopper quick start](#hopper-h100-quick-start). The paired runs use one build and QuACK checkout. The pooled reference was inspected at QuACK revision `05e4efc4bb70fed084b3e2f8488f3ed316b1838b`. Run this setup on each host.

@@ -352,9 +352,14 @@ synchronization enabled, that batch uses round one. Receivers with an empty
 gather table participate during ordinary preparation. A receiver that needs
 a larger scatter slab participates after rebinding.
 The global payload start also releases the local worker when synchronous ranks
-are present. When early forward RDMA is enabled, a transport worker arms the
-remote receive counters and captures their baselines at route installation. Remote forwarding still uses the current iteration’s
-receive completions. Enable `nvlink_forward_prepared_nvtx_enabled` to see the
+are present. When early forward RDMA is enabled, the transport worker builds
+the remote receive chunks from x3 and the forwarding masks from x4 under a
+shared route lock. CPU scatter can register its rows at the same time. The
+worker then takes the exclusive lock, rechecks the iteration, installs both
+tables, and resets the QP counters and forwarding cursors. It captures the
+receive baselines before the same-index start exchange. Remote forwarding
+uses this iteration’s receive completions. Enable
+`nvlink_forward_prepared_nvtx_enabled` to see the
 receiver wait as `nvlink_prepared/local_receivers_ready`.
 
 Later local forwarding batches suppress only their redundant own-source

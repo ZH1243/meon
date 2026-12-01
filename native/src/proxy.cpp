@@ -800,10 +800,12 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
             auto& remote = route.incoming_nodes.at(peer.peer_rank);
             if (remote.token_indices.size() != remote.token_masks.size())
                 throw std::runtime_error("iteration receive x3/x4 length mismatch");
-            if (mode != BenchmarkInstall::Synchronous)
+            if (mode != BenchmarkInstall::Synchronous) {
                 split_benchmark_receive_indices_ = std::move(remote.token_indices);
-            else
-                configure_receive_chunks(peer, remote.token_indices);
+            } else {
+                auto chunks = make_receive_chunks(remote.token_indices);
+                swap_receive_chunks(peer, chunks);
+            }
             peer.router_x4 = std::move(remote.token_masks);
         }
         iteration_source_ = std::move(route.source);
@@ -815,7 +817,8 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
                 local_router_staging_buffer_ = &cuda_buffers_.nvlink_receive_buffer_for_source(
                     config_.node_rank, config_.local_gpu_index).recv;
             } else {
-                install_peer_forwarding_tables();
+                prepare_forwarding_routing_tables();
+                reset_peer_forwarding_progress();
                 prepare_local_forwarding_routing_table();
             }
         }
@@ -831,14 +834,17 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
     }
 }
 
-void Proxy::configure_receive_chunks(PeerState& peer, const std::vector<std::size_t>& token_indices) {
-    peer.receive_chunks = compute_chunks_from_token_indices(token_indices, config_.token_dimension,
+std::vector<ChunkDescriptor> Proxy::make_receive_chunks(const std::vector<std::size_t>& token_indices) const {
+    return compute_chunks_from_token_indices(token_indices, config_.token_dimension,
         dtype_size(config_.dtype), config_.tokens_per_chunk, config_.num_qps_per_peer);
-    for (auto& worker : peer.workers) worker->configure_expected_chunks(peer.receive_chunks.size());
 }
 
-void Proxy::install_peer_forwarding_tables() {
-    prepare_forwarding_routing_tables();
+void Proxy::swap_receive_chunks(PeerState& peer, std::vector<ChunkDescriptor>& chunks) {
+    for (const auto& worker : peer.workers) worker->configure_expected_chunks(chunks.size());
+    peer.receive_chunks.swap(chunks);
+}
+
+void Proxy::reset_peer_forwarding_progress() {
     for (std::size_t p = 0; p < peers_.size(); ++p) {
         forwarding_next_chunk_by_peer_[p] = 0;
         forwarding_next_batch_by_peer_[p] = 0;
@@ -851,17 +857,37 @@ bool Proxy::has_split_benchmark_route(uint64_t iteration) const {
     return split_benchmark_receive_indices_.has_value() && routing_iteration_ == iteration;
 }
 
-void Proxy::prepare_benchmark_transport(uint64_t iteration) {
-    ScopedPreparedRange range(config_.nvlink_forward_prepared_nvtx_enabled, "router/prepare_peer_transport");
-    std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
-    ScopedPreparedRange held(config_.router_benchmark_staging_release_nvtx_enabled,
-                             "router/peer_transport_route_lock_held", iteration);
+Proxy::BenchmarkPeerTables Proxy::build_benchmark_peer_tables(uint64_t iteration) const {
+    auto read_lock = lock_forwarding_routes();
     if (!has_split_benchmark_route(iteration))
         throw std::runtime_error("no pending benchmark transport for this iteration");
-    configure_receive_chunks(peers_.at(0), *split_benchmark_receive_indices_);
-    install_peer_forwarding_tables();
+    // The split two-node route has one same-index peer. Both tables own their rows
+    // before the read lock releases the installed x3 and x4.
+    const auto& peer = peers_.at(0);
+    const auto& indices = *split_benchmark_receive_indices_;
+    BenchmarkPeerTables tables{iteration, make_receive_chunks(indices),
+                               make_peer_forwarding_masks(peer, indices.size())};
+    if (tables.receive_chunks.size() > peer.receive_chunks.size()) {
+        // Grow storage without changing the live QP counters or their extent.
+        for (const auto& worker : peer.workers) worker->reserve_expected_chunks(tables.receive_chunks.size());
+    }
+    return tables;
+}
+
+void Proxy::install_benchmark_peer_tables(BenchmarkPeerTables tables) {
+    std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+    ScopedPreparedRange held(config_.router_benchmark_staging_release_nvtx_enabled,
+                             "router/peer_transport_route_lock_held", tables.iteration);
+    if (!has_split_benchmark_route(tables.iteration))
+        throw std::runtime_error("no pending benchmark transport for this iteration");
+    if (early_forward_stop_) throw std::runtime_error("benchmark forward transfer cancelled");
     if (!config_.nvlink_forward_local_staging_prepared_enabled)
         prepare_local_forwarding_routing_table();
+    auto& peer = peers_.at(0);
+    swap_receive_chunks(peer, tables.receive_chunks);
+    peer.forwarding_routing_table.swap(tables.forwarding_masks);
+    reset_peer_forwarding_progress();
+    // The old per-chunk row lists are destroyed with tables after unlocking.
 }
 
 void Proxy::queue_early_forward(uint64_t iteration) {
@@ -1728,12 +1754,7 @@ void Proxy::setup_peer(PeerGpuBuffers& buffers) {
     // is made, before the corresponding generation's payload start barrier.
     if (config_.router_routing_enabled && !config_.router_dynamic_routing_enabled) {
         auto remote_router = exchange_router_receive_metadata(peer_addr);
-        peer.receive_chunks = compute_chunks_from_token_indices(
-            remote_router.token_indices,
-            config_.token_dimension,
-            dtype_size(config_.dtype),
-            config_.tokens_per_chunk,
-            config_.num_qps_per_peer);
+        peer.receive_chunks = make_receive_chunks(remote_router.token_indices);
         peer.router_x4 = std::move(remote_router.token_masks);
     } else if (!config_.router_routing_enabled) {
         peer.receive_chunks = make_chunks();
@@ -3698,7 +3719,8 @@ void Proxy::nvlink_forward_notification_loop() {
 Proxy::ForwardTransfer Proxy::prepare_forward_transfer(uint64_t iteration, bool early) {
     if (early && early_forward_stop_) throw std::runtime_error("benchmark forward transfer cancelled");
     if (has_split_benchmark_route(iteration)) {
-        prepare_benchmark_transport(iteration);
+        ScopedPreparedRange range(config_.nvlink_forward_prepared_nvtx_enabled, "router/prepare_peer_transport");
+        install_benchmark_peer_tables(build_benchmark_peer_tables(iteration));
         if (forwarding_rounds_ && !config_.nvlink_forward_local_staging_prepared_enabled)
             forwarding_round_requested_.store(iteration + 1, std::memory_order_release);
     }
@@ -4837,20 +4859,22 @@ void Proxy::prepare_local_forwarding_routing_table() {
     }
 }
 
+std::vector<uint8_t> Proxy::make_peer_forwarding_masks(const PeerState& peer, std::size_t token_count) const {
+    if (peer.router_x4.size() != token_count)
+        throw std::runtime_error("router x4 length does not match received x3 token count");
+    auto masks = normalize_router_x4_for_nvlink(peer.router_x4, config_.num_gpus_per_node);
+    RDMA_PROXY_LOG_INFO("prepared router x4 NVLink forwarding table peer_rank=", peer.peer_rank,
+                        " rows=", masks.size(), " active_columns=", active_routing_columns(config_.num_gpus_per_node));
+    return masks;
+}
+
 void Proxy::prepare_forwarding_routing_tables() {
     std::mt19937_64 rng(config_.nvlink_routing_seed);
     std::bernoulli_distribution route(config_.nvlink_routing_probability);
 
     for (auto& peer : peers_) {
         if (config_.router_routing_enabled) {
-            if (peer.router_x4.size() != forwarding_tokens_for_peer(peer)) {
-                throw std::runtime_error("router x4 length does not match received x3 token count");
-            }
-            peer.forwarding_routing_table = normalize_router_x4_for_nvlink(
-                peer.router_x4, config_.num_gpus_per_node);
-            RDMA_PROXY_LOG_INFO("installed router x4 NVLink forwarding table peer_rank=", peer.peer_rank,
-                                " rows=", peer.forwarding_routing_table.size(),
-                                " active_columns=", active_routing_columns(config_.num_gpus_per_node));
+            peer.forwarding_routing_table = make_peer_forwarding_masks(peer, forwarding_tokens_for_peer(peer));
             continue;
         }
 

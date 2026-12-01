@@ -195,6 +195,11 @@ void QPWorker::post_initial_receives(int recv_queue_depth) {
     }
 }
 
+void QPWorker::reserve_expected_chunks(std::size_t num_chunks) {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    immediate_counts_.reserve(num_chunks);
+}
+
 void QPWorker::configure_expected_chunks(std::size_t num_chunks) {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     immediate_counts_.assign(num_chunks, 0);

@@ -32,6 +32,35 @@ struct BenchmarkRoutingTestAccess {
         return proxy.local_router_forwarding_completed_iterations_.load();
     }
 
+    // Hold the same read lock as scatter during construction. Keep the finished
+    // tables until the next route is installed to exercise the generation check.
+    static std::function<void()> prepare_peer_tables_with_reader(Proxy& proxy, uint64_t iteration) {
+        auto reader = proxy.lock_forwarding_routes();
+        const auto& peer = proxy.peers_.at(0);
+        const auto qp_counts = [&] {
+            std::vector<std::vector<uint64_t>> counts;
+            for (const auto& worker : peer.workers) counts.push_back(worker->received_immediate_counts());
+            return counts;
+        };
+        const auto previous_counts = qp_counts();
+        auto build = std::async(std::launch::async, [&] { return proxy.build_benchmark_peer_tables(iteration); });
+        if (build.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            reader.unlock();
+            throw std::runtime_error("peer table construction blocked on the scatter route reader");
+        }
+        auto tables = build.get();
+        std::vector<std::size_t> rows;
+        for (const auto& chunk : tables.receive_chunks)
+            rows.insert(rows.end(), chunk.source_token_indices.begin(), chunk.source_token_indices.end());
+        if (rows.empty() || rows != *proxy.split_benchmark_receive_indices_ || tables.forwarding_masks != peer.router_x4)
+            throw std::runtime_error("private peer tables lost incoming token rows or forwarding masks");
+        // Epoch zero had no remote rows. Growing QP storage for epoch one must
+        // leave that published route and its counter extents intact.
+        if (!peer.receive_chunks.empty() || !peer.forwarding_routing_table.empty() || qp_counts() != previous_counts)
+            throw std::runtime_error("peer table construction changed the published route");
+        return [&proxy, tables = std::move(tables)]() mutable { proxy.install_benchmark_peer_tables(std::move(tables)); };
+    }
+
     // Use the real start/done framing with mock QPs. The test controls exactly
     // when the opposite same-index GPU replies, without a listening TCP port.
     static std::unique_ptr<IterationControlChannel> attach_peer(Proxy& proxy, int& peer_fd) {
@@ -985,6 +1014,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         });
     }
     on_all_gpus([&](int gpu) { ranks[gpu].proxy->initialize(); });
+    std::function<void()> install_previous_peer_tables;
     for (int epoch = 0; epoch < 3; ++epoch) {
         std::atomic<int> finished_consumers{0};
         const bool hold_remote = prepared && split_transport && epoch == 2;
@@ -1013,6 +1043,15 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         };
         on_all_gpus([&](int gpu) {
             std::function<void()> after_install, before_staging;
+            if (gpu == 0 && prepared && split_transport && !early_rdma && epoch > 0) {
+                before_staging = [&] {
+                    if (epoch == 1)
+                        install_previous_peer_tables = BenchmarkRoutingTestAccess::prepare_peer_tables_with_reader(
+                            *ranks[0].proxy, epoch);
+                    else
+                        expect_error([&] { install_previous_peer_tables(); });
+                };
+            }
             if (hold_remote && gpu != gpus - 1) after_install = [&] { ++installed; };
             if (split_transport && epoch == 2 && gpu == gpus - 1) {
                 wait_for_staged_descriptor(ranks[0], epoch, 0);

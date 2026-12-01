@@ -391,9 +391,17 @@ private:
     void try_native_local_publication(uint64_t iteration);
     void prepare_gather_inputs(uint64_t iteration, bool require_early_up);
     bool has_split_benchmark_route(uint64_t iteration) const;
-    void prepare_benchmark_transport(uint64_t iteration);
-    void configure_receive_chunks(PeerState& peer, const std::vector<std::size_t>& token_indices);
-    void install_peer_forwarding_tables();
+    struct BenchmarkPeerTables {
+        uint64_t iteration;
+        std::vector<ChunkDescriptor> receive_chunks;
+        std::vector<uint8_t> forwarding_masks;
+    };
+    BenchmarkPeerTables build_benchmark_peer_tables(uint64_t iteration) const;
+    void install_benchmark_peer_tables(BenchmarkPeerTables tables);
+    std::vector<ChunkDescriptor> make_receive_chunks(const std::vector<std::size_t>& token_indices) const;
+    std::vector<uint8_t> make_peer_forwarding_masks(const PeerState& peer, std::size_t token_count) const;
+    static void swap_receive_chunks(PeerState& peer, std::vector<ChunkDescriptor>& chunks);
+    void reset_peer_forwarding_progress();
     std::shared_lock<std::shared_mutex> lock_forwarding_routes() const;
     std::shared_lock<std::shared_mutex> lock_installed_combine_route() const;
     void require_installed_combine_route() const;

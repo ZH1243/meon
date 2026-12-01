@@ -110,6 +110,7 @@ public:
     uint64_t return_send_markers() const { return return_send_markers_.load(); }
     uint64_t return_recv_markers() const { return return_recv_markers_.load(); }
     void post_initial_receives(int recv_queue_depth);
+    void reserve_expected_chunks(std::size_t num_chunks);
     void configure_expected_chunks(std::size_t num_chunks);
     void set_receive_immediate_callback(std::function<void(std::size_t)> callback);
 

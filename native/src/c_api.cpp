@@ -568,6 +568,10 @@ extern "C" int rdma_proxy_install_borrowed_benchmark_route_views(
     });
 }
 
+extern "C" uint32_t rdma_proxy_benchmark_device_weights_descriptor_size(void) {
+    return sizeof(RdmaProxyBenchmarkDeviceWeights);
+}
+
 static int install_benchmark_device_indices(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices,

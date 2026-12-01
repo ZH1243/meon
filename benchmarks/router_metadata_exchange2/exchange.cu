@@ -130,7 +130,7 @@ void launch_exchange_two(PeerArenas peers, int source, int node, int capacity,
 __global__ void receiver_kernel(int32_t* inbox, int32_t* host, int rank, int node,
                                 int capacity, uint64_t iteration, uint64_t timeout_cycles,
                                 size_t flags_offset, rme2::receiver::Result* results,
-                                ReceiverSourceCopy source, bool weighted) {
+                                ReceiverSourceCopy source, bool weighted, float* local_weight_slots) {
     namespace two = rme2::two;
     const int slot = int(blockIdx.x);
     if (slot >= rme2::receiver::records) {
@@ -204,9 +204,19 @@ __global__ void receiver_kernel(int32_t* inbox, int32_t* host, int rank, int nod
             host[slot * two::header_words + threadIdx.x] = record[threadIdx.x];
         // Include self. The other bank and the host x3/x4 record belong to
         // incoming RDMA; only their OUTGOING directory headers are read back.
-        if (local_record)
-            for (int i = threadIdx.x; i < two::header_words + count * (weighted ? 2 : 1); i += blockDim.x)
+        if (local_record) {
+            const int weight_begin = two::header_words + count;
+            for (int i = threadIdx.x; i < weight_begin; i += blockDim.x)
                 host[offset + i] = record[i];
+            if (weighted) {
+                for (int i = threadIdx.x; i < count; i += blockDim.x) {
+                    const int32_t bits = record[weight_begin + i];
+                    host[offset + weight_begin + i] = bits;
+                    if (local_weight_slots)
+                        local_weight_slots[size_t(slot % 8) * capacity + i] = __int_as_float(bits);
+                }
+            }
+        }
         __threadfence_system();
     }
     __syncthreads();
@@ -218,12 +228,13 @@ __global__ void receiver_kernel(int32_t* inbox, int32_t* host, int rank, int nod
 
 void launch_receiver(int32_t* inbox, int32_t* mapped_host, int rank, int node,
                      int capacity, uint64_t iteration, uint64_t timeout_cycles,
-                     rme2::receiver::Result* results, cudaStream_t stream, ReceiverSourceCopy source, bool weighted) {
+                     rme2::receiver::Result* results, cudaStream_t stream, ReceiverSourceCopy source, bool weighted,
+                     float* local_weight_slots) {
     constexpr int threads = 256;
     // Bound concurrent copy work so a large R cannot consume the full grid
     // while local peers and the outbound exchange are publishing records.
     const int copy_blocks = source.output.r ? std::min(32, (capacity + threads - 1) / threads) : 0;
     receiver_kernel<<<rme2::receiver::records + copy_blocks, threads, 0, stream>>>(inbox, mapped_host,
         rank, node, capacity, iteration, timeout_cycles, rme2::receiver::flags_offset(capacity, weighted),
-        results, source, weighted);
+        results, source, weighted, local_weight_slots);
 }

@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, patch
 from native import Proxy, Stats
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
-from benchmark_metadata_backend import BenchmarkHostRoute, BenchmarkRouting, BenchmarkSource, BenchmarkWeightedRouting
+from benchmark_metadata_backend import (BenchmarkDeviceIndices, BenchmarkDeviceWeights, BenchmarkHostRoute,
+                                        BenchmarkRouting, BenchmarkSource, BenchmarkWeightedRouting)
 
 class NativeAbiTests(unittest.TestCase):
     def test_receiver_overlap_is_configured_after_receiver_before_connect(self):
@@ -41,7 +42,8 @@ class NativeAbiTests(unittest.TestCase):
     def test_c_layouts_match_ctypes(self):
         result = subprocess.run([os.environ['RME2_ABI_BIN']], check=True, text=True, capture_output=True)
         layout = dict(line.split() for line in result.stdout.splitlines())
-        for cls in (BenchmarkSource, BenchmarkRouting, BenchmarkWeightedRouting, BenchmarkHostRoute):
+        for cls in (BenchmarkSource, BenchmarkRouting, BenchmarkWeightedRouting, BenchmarkHostRoute,
+                    BenchmarkDeviceIndices, BenchmarkDeviceWeights):
             prefix = f'RdmaProxy{cls.__name__}.'
             self.assertEqual(int(layout.pop(prefix + 'size')), ctypes.sizeof(cls))
             for field, _ in cls._fields_:
@@ -95,15 +97,29 @@ class NativeAbiTests(unittest.TestCase):
             proxy.lib = SimpleNamespace(rme2_enable_device_indices=lambda handle: 0,
                                         rme2_device_indices=lookup)
             self.assertTrue(proxy.supports_device_indices())
+            self.assertFalse(proxy.supports_device_weights())
+            with self.assertRaisesRegex(RuntimeError, 'direct GPU weights'):
+                proxy.enable_device_indices_and_weights()
+            proxy.lib.rme2_enable_device_indices_and_weights = MagicMock(return_value=0)
+            proxy.lib.rme2_device_weights = lookup
+            self.assertTrue(proxy.supports_device_weights())
+            proxy.enable_device_indices_and_weights()
+            proxy.lib.rme2_enable_device_indices_and_weights.assert_called_once_with(proxy.handle)
             if valid:
                 view = proxy.device_index_array(15)
                 self.assertIs(view.owner, proxy)
                 self.assertEqual(view.__cuda_array_interface__['data'], (pointer, False))
                 self.assertEqual(view.__cuda_array_interface__['shape'], (elements,))
                 self.assertEqual(view.__cuda_array_interface__['typestr'], '<i4')
+                weight = proxy.device_weight_array(15)
+                self.assertIs(weight.owner, proxy)
+                self.assertEqual(weight.__cuda_array_interface__,
+                                 {**view.__cuda_array_interface__, 'typestr': '<f4'})
             else:
                 with self.assertRaisesRegex(RuntimeError, 'invalid native GPU index'):
                     proxy.device_index_array(15)
+                with self.assertRaisesRegex(RuntimeError, 'invalid native GPU weight'):
+                    proxy.device_weight_array(15)
 
     def test_staging_capture_retains_tensor_owners_and_uses_separate_api(self):
         calls = []

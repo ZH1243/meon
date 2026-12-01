@@ -279,7 +279,7 @@ typedef struct RdmaProxyBenchmarkRouting {
 
 /* Required extension when router_weighted_contributions_enabled is set.
  * Set routing.struct_size to sizeof(RdmaProxyBenchmarkWeightedRouting) and
- * pass &routing to the same installers. All weights are host FP32. Each
+ * pass &routing to the same installers. This descriptor references host FP32 weights. Each
  * source_weights[i] has sources[i].count entries in expert-list order (NULL is
  * allowed for an empty list). local_weights has num_tokens * top_k entries in
  * the original local token/slot order. Their lifetimes match the corresponding
@@ -309,6 +309,23 @@ typedef struct RdmaProxyBenchmarkDeviceIndices {
     uint64_t capacity_per_source;
     const uintptr_t* indices;
 } RdmaProxyBenchmarkDeviceIndices;
+
+/* Optional extension for weighted benchmark routes. Pass &device_indices
+ * with struct_size set to sizeof(RdmaProxyBenchmarkDeviceWeights) to any
+ * direct-index installer. weights points to num_sources writable device FP32
+ * addresses in global source order. All index and weight slots are disjoint,
+ * have the same element capacity and stay at fixed addresses through shutdown.
+ * Publish each live weight prefix with its indices before installation.
+ * The allocator must return these slots for ROUTER_ROUTE_WEIGHTS. The host
+ * weight views retain their normal CPU scatter and retirement contract. */
+typedef struct RdmaProxyBenchmarkDeviceWeights {
+    RdmaProxyBenchmarkDeviceIndices device_indices;
+    const uintptr_t* weights;
+} RdmaProxyBenchmarkDeviceWeights;
+
+/* Size of the device weight descriptor accepted by the direct installers.
+ * Older libraries without this symbol support the base index descriptor. */
+RDMA_PROXY_C_API uint32_t rdma_proxy_benchmark_device_weights_descriptor_size(void);
 
 typedef struct RdmaProxyBenchmarkConfig {
     uint64_t struct_size, num_tokens, router_seed, completion_timeout_ms;
@@ -355,7 +372,9 @@ RDMA_PROXY_C_API int rdma_proxy_install_borrowed_benchmark_route_views(
  * must return these exact disjoint slots for ROUTER_A_IDX and keep their
  * addresses stable until successful shutdown. The installer zeros the tails
  * up to the current common length. Retire all CPU/GPU readers on every rank
- * before reusing any slot. The device descriptor/address array is call-scoped. */
+ * before reusing any slot. The optional RdmaProxyBenchmarkDeviceWeights adds
+ * the same contract for FP32 weights. The device descriptor and address arrays
+ * need only survive this call. */
 RDMA_PROXY_C_API int rdma_proxy_install_borrowed_benchmark_device_indices(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices);

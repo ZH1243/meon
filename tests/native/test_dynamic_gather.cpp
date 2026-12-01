@@ -262,22 +262,31 @@ static void check_direct_index_padding_cuda() {
     BenchmarkIndexPadding padding;
     padding.common_count = extent;
     std::vector<int32_t> host(padding.sources * stride, 17);
+    std::vector<float> weights(host.size(), 0.75f);
     int32_t* device = nullptr;
     check_cuda(cudaMalloc(reinterpret_cast<void**>(&device), host.size() * sizeof(int32_t)));
     std::unique_ptr<void, decltype(&cudaFree)> owner(device, cudaFree);
+    float* device_weights = nullptr;
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&device_weights), weights.size() * sizeof(float)));
+    std::unique_ptr<void, decltype(&cudaFree)> weight_owner(device_weights, cudaFree);
     check_cuda(cudaMemcpy(device, host.data(), host.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    check_cuda(cudaMemcpy(device_weights, weights.data(), weights.size() * sizeof(float), cudaMemcpyHostToDevice));
     for (uint32_t s = 0; s < padding.sources; ++s) {
         padding.indices[s] = device + s * stride + 1;
+        padding.weights[s] = device_weights + s * stride + 1;
         padding.counts[s] = s == 0 ? 0 : extent - s + 1;
     }
     clear_benchmark_index_padding(padding, extent);
     check_cuda(cudaStreamSynchronize(cudaStreamLegacy));
     check_cuda(cudaMemcpy(host.data(), device, host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    check_cuda(cudaMemcpy(weights.data(), device_weights, weights.size() * sizeof(float), cudaMemcpyDeviceToHost));
     for (uint32_t s = 0; s < padding.sources; ++s) {
         for (uint32_t i = 0; i < stride; ++i) {
             const auto expected = (i > padding.counts[s] && i <= extent) ? 0 : 17;
             if (host[s * stride + i] != expected)
                 throw std::runtime_error("incorrect direct benchmark index padding or clobbered guard");
+            if (weights[s * stride + i] != (expected ? 0.75f : 0.f))
+                throw std::runtime_error("incorrect direct benchmark weight padding or clobbered guard");
         }
     }
 }

@@ -40,6 +40,14 @@ int main() {
     SIZE(RdmaProxyBenchmarkWeightedRouting);
     OFFSET(RdmaProxyBenchmarkWeightedRouting, source_weights);
     OFFSET(RdmaProxyBenchmarkWeightedRouting, local_weights);
+    SIZE(RdmaProxyBenchmarkDeviceIndices);
+    OFFSET(RdmaProxyBenchmarkDeviceIndices, struct_size);
+    OFFSET(RdmaProxyBenchmarkDeviceIndices, num_sources);
+    OFFSET(RdmaProxyBenchmarkDeviceIndices, capacity_per_source);
+    OFFSET(RdmaProxyBenchmarkDeviceIndices, indices);
+    static_assert(offsetof(RdmaProxyBenchmarkDeviceWeights, device_indices) == 0);
+    SIZE(RdmaProxyBenchmarkDeviceWeights);
+    OFFSET(RdmaProxyBenchmarkDeviceWeights, weights);
     SIZE(RdmaProxyBenchmarkHostRoute);
     OFFSET(RdmaProxyBenchmarkHostRoute, struct_size);
     OFFSET(RdmaProxyBenchmarkHostRoute, node_offset_count);

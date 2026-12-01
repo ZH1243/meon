@@ -21,8 +21,8 @@ class MetadataQp {
     QPInfo info{};
     int port, gid;
 public:
-    // Optional plain write on the same RC send queue, using the same local
-    // MR. Its bytes precede the signaled write-with-immediate; only the latter
+    // Optional plain writes on the same RC send queue, using the same local
+    // MR. They precede the signaled write-with-immediate; only the latter
     // consumes a remote receive credit and reports successful completion.
     struct WritePrefix {
         uint64_t from, to;
@@ -89,7 +89,7 @@ public:
 #endif
     }
     void post(uint64_t id, uint64_t from, uint32_t lkey, uint64_t to,
-              uint32_t rkey, uint32_t bytes, uint32_t source, WritePrefix prefix = {}) {
+              uint32_t rkey, uint32_t bytes, uint32_t source, std::array<WritePrefix, 2> prefixes = {}) {
 #if RDMA_PROXY_HAVE_VERBS
         ibv_sge sge{};
         sge.addr = from; sge.lkey = lkey; sge.length = bytes;
@@ -97,20 +97,26 @@ public:
         wr.wr_id = id; wr.sg_list = &sge; wr.num_sge = 1;
         wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM; wr.send_flags = IBV_SEND_SIGNALED;
         wr.imm_data = htonl(source); wr.wr.rdma.remote_addr = to; wr.wr.rdma.rkey = rkey;
-        ibv_sge first_sge{};
-        ibv_send_wr first{};
-        if (prefix.bytes) {
-            first_sge.addr = prefix.from; first_sge.lkey = lkey; first_sge.length = prefix.bytes;
-            first.wr_id = id; first.sg_list = &first_sge; first.num_sge = 1;
-            first.opcode = IBV_WR_RDMA_WRITE;
-            first.wr.rdma.remote_addr = prefix.to; first.wr.rdma.rkey = prefix.rkey;
-            first.next = &wr;
+        std::array<ibv_sge, 2> prefix_sges{};
+        std::array<ibv_send_wr, 2> prefix_wrs{};
+        auto* head = &wr;
+        for (int i = int(prefixes.size()) - 1; i >= 0; --i) {
+            const auto& prefix = prefixes[i];
+            if (!prefix.bytes) continue;
+            auto& entry = prefix_wrs[i];
+            auto& segment = prefix_sges[i];
+            segment.addr = prefix.from; segment.length = prefix.bytes; segment.lkey = lkey;
+            entry.wr_id = id; entry.sg_list = &segment; entry.num_sge = 1;
+            entry.opcode = IBV_WR_RDMA_WRITE;
+            entry.wr.rdma.remote_addr = prefix.to; entry.wr.rdma.rkey = prefix.rkey;
+            entry.next = head;
+            head = &entry;
         }
-        if (ibv_post_send(qp.get(), prefix.bytes ? &first : &wr, &bad))
+        if (ibv_post_send(qp.get(), head, &bad))
             throw std::runtime_error("metadata post RDMA write failed");
 #else
         (void)id; (void)from; (void)lkey; (void)to; (void)rkey; (void)bytes; (void)source;
-        (void)prefix;
+        (void)prefixes;
 #endif
     }
     void poll(std::vector<Completion>& completions) {

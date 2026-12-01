@@ -25,4 +25,4 @@ struct ReceiverSourceCopy {
 void launch_receiver(int32_t* inbox, int32_t* mapped_host, int rank, int node,
                      int capacity, uint64_t iteration, uint64_t timeout_cycles,
                      rme2::receiver::Result* results, cudaStream_t stream,
-                     ReceiverSourceCopy source = {}, bool weighted = false);
+                     ReceiverSourceCopy source = {}, bool weighted = false, float* local_weight_slots = nullptr);

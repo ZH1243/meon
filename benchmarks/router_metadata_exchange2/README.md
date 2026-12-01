@@ -18,7 +18,7 @@ places each weight at its expert row's position. The expert record uses version 
 and carries a 64-byte header, its live int32 indices, then the same number of
 FP32 weights. This adds four bytes per live assignment on IPC and RDMA. Both
 peers must select the same mode. Unweighted expert records and x3/x4 records
-use version 2. The direct GPU index mirror carries the index prefix in both modes.
+use version 2.
 
 ## Device index views for up-GEMM
 
@@ -39,6 +39,18 @@ At 20,480 tokens the additional registered receive allocation is 5 MiB per
 rank. `rdma_sent_bytes` and `rdma_received_bytes` include the extra four
 bytes per remote assignment. Use `--verify all` to compare all live device
 values to the independent route reference.
+
+With `--weighted-contributions`, the embedded meon worker negotiates direct
+weight slots across all ranks before registration. The local receiver kernel
+stores the FP32 weights from each IPC record in a fixed per-source GPU slot
+while copying the same record to pinned memory. For each nonempty remote
+source, the NIC also writes the live weights into a registered GPU slot.
+Both GPU writes precede the host write-with-immediate on the same QP and
+share its completion and GPU visibility check. The pinned records remain
+available to CPU scatter. This adds four RDMA bytes per remote assignment
+beyond direct indices, with one registered and one local GPU weight slot
+per same-index source pair. At 8,192 tokens the weight slots occupy 4 MiB
+per GPU, of which 2 MiB is registered for remote writes.
 
 ## Receiver-kernel D2H (two nodes, opt-in)
 

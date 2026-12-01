@@ -103,10 +103,11 @@ void test_benchmark_route_views(bool weighted) {
     rejects([&] { collect(epoch); });
 }
 
-void test_device_index_endpoint(bool weighted) {
+void test_device_index_endpoint(bool weighted, bool direct_weights = false) {
     constexpr int capacity = 256;
-    const auto gpu_bytes = rme2::two::remote_indices_bytes(capacity);
+    const auto gpu_bytes = rme2::two::remote_slot_bytes(capacity, direct_weights);
     rme2::MetadataEndpoint endpoint;
+    endpoint.direct_weights = direct_weights;
     endpoint.host.node_rank = 1;
     endpoint.host.gpu_index = 3;
     endpoint.host.recv_buffer = {0x10000, 17, 18, 4096};
@@ -118,32 +119,49 @@ void test_device_index_endpoint(bool weighted) {
 
     endpoint.indices = {0x20000, 21, 22, gpu_bytes};
     const auto direct = endpoint.serialize();
-    const auto peer = rme2::MetadataEndpoint::parse(direct, gpu_bytes);
+    const auto parse = [&](const std::string& descriptor, size_t bytes) {
+        return rme2::MetadataEndpoint::parse(descriptor, bytes, direct_weights);
+    };
+    const auto peer = parse(direct, gpu_bytes);
     check(peer.host.node_rank == 1 && peer.host.gpu_index == 3 && peer.host.recv_buffer.rkey == 18);
     check(peer.indices.addr == endpoint.indices.addr && peer.indices.rkey == 22 && peer.indices.length == gpu_bytes);
-    rejects([&] { rme2::MetadataEndpoint::parse(direct, 0); });
-    rejects([&] { rme2::MetadataEndpoint::parse(direct, gpu_bytes - 4); });
-    rejects([&] { rme2::MetadataEndpoint::parse(direct.substr(0, direct.find('\n')), gpu_bytes); });
-    rejects([&] { rme2::MetadataEndpoint::parse("unknown_indices_v2 131072 22 8192\n" + legacy, gpu_bytes); });
+    check(peer.direct_weights == direct_weights);
+    rejects([&] { rme2::MetadataEndpoint::parse(direct, gpu_bytes, !direct_weights); });
+    rejects([&] { parse(direct, 0); });
+    rejects([&] { parse(direct, gpu_bytes - 4); });
+    rejects([&] { parse(direct.substr(0, direct.find('\n')), gpu_bytes); });
+    rejects([&] { parse("unknown_indices_v2 131072 22 8192\n" + legacy, gpu_bytes); });
     endpoint.indices.addr++;
-    rejects([&] { rme2::MetadataEndpoint::parse(endpoint.serialize(), gpu_bytes); });
+    rejects([&] { parse(endpoint.serialize(), gpu_bytes); });
     endpoint.indices.addr = endpoint.host.recv_buffer.addr;
-    rejects([&] { rme2::MetadataEndpoint::parse(endpoint.serialize(), gpu_bytes); });
+    rejects([&] { parse(endpoint.serialize(), gpu_bytes); });
     // Every source's live values are mirrored from its outbound relay record.
-    // The incoming host record still holds the complete header and indices.
+    // The incoming host record still holds the complete compact payload.
     constexpr uint64_t send = 0x400000;
     for (int node = 0; node < 2; ++node)
         for (int source = 0; source < 8; ++source)
             for (int count : {0, 1, capacity / 3, capacity}) {
-                const auto prefix = rme2::device_index_write(send, peer.indices, node, source, capacity, count, weighted);
-                check(rme2::device_index_write(send, {}, node, source, capacity, count).bytes == 0);
+                const auto writes = rme2::device_route_writes(send, peer.indices, node, source, capacity,
+                                                              count, weighted, direct_weights);
+                const auto disabled = rme2::device_route_writes(send, {}, node, source, capacity,
+                                                                count, weighted, direct_weights);
+                check(!disabled[0].bytes && !disabled[1].bytes);
+                const auto& prefix = writes[0];
+                const auto& weights = writes[1];
                 check(prefix.bytes == size_t(count) * sizeof(int32_t));
+                check(weights.bytes == (direct_weights ? prefix.bytes : 0));
                 if (!count) continue;
                 const int outbound_slot = (node == 0 ? 8 : 0) + source;
                 const auto record = rme2::two::record_offset(outbound_slot, capacity, weighted);
                 check(prefix.from == send + record * sizeof(int32_t) + 64);
                 check(prefix.to == peer.indices.addr + size_t(source) * capacity * sizeof(int32_t));
                 check(prefix.rkey == peer.indices.rkey && prefix.to + prefix.bytes <= peer.indices.addr + gpu_bytes);
+                if (direct_weights) {
+                    check(weights.from == prefix.from + prefix.bytes);
+                    check(weights.to == peer.indices.addr + size_t(8 + source) * capacity * sizeof(float));
+                    check(weights.rkey == peer.indices.rkey && weights.to + weights.bytes <= peer.indices.addr + gpu_bytes);
+                    check(rme2::two::device_weights_offset(source, capacity, true) == size_t(16 + source) * capacity);
+                }
             }
 }
 
@@ -203,6 +221,7 @@ int main() {
             test_device_index_endpoint(weighted);
             test_benchmark_route_views(weighted);
         }
+        test_device_index_endpoint(true, true);
         for (int source = 0; source < 16; ++source) {
             rdma_proxy::ProxyConfig c;
             c.num_nodes = 2; c.num_gpus_per_node = 8; c.num_tokens = tokens;

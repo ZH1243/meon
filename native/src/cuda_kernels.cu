@@ -25,8 +25,11 @@ __global__ void clear_index_tails_kernel(BenchmarkIndexPadding padding) {
     auto* indices = padding.indices[source];
     if (!indices) return;
     const auto start = padding.counts[source] + blockIdx.x * blockDim.x + threadIdx.x;
-    for (auto row = start; row < padding.common_count; row += blockDim.x * gridDim.x)
+    auto* weights = padding.weights[source];
+    for (auto row = start; row < padding.common_count; row += blockDim.x * gridDim.x) {
         indices[row] = 0;
+        if (weights) weights[row] = 0.0f;
+    }
 }
 
 void check_cuda(cudaError_t status, const char* what) {

@@ -23,7 +23,7 @@ __global__ void delay(uint64_t cycles) {
 // work stream without any intervening CPU synchronization. A delayed producer
 // must not let this consumer observe stale headers or partially copied payloads.
 __global__ void consume_host(const int32_t* arena, const int32_t* host, int node,
-                              int capacity, uint64_t epoch, bool weighted,
+                              int capacity, uint64_t epoch, bool weighted, const float* weight_slots,
                               const rme2::receiver::Result* results, int32_t* status) {
     namespace two = rme2::two;
     __shared__ int bad;
@@ -40,13 +40,22 @@ __global__ void consume_host(const int32_t* arena, const int32_t* host, int node
             const int count = arena[offset + 15];
             for (int i = threadIdx.x; i < two::header_words + count * (weighted ? 2 : 1); i += blockDim.x)
                 if (host[offset + i] != arena[offset + i]) atomicOr(&bad, 1);
+            if (weight_slots) {
+                const float* weights = weight_slots + size_t(slot % 8) * capacity;
+                for (int i = threadIdx.x; i < capacity; i += blockDim.x) {
+                    const int32_t expected = i < count ? host[offset + two::header_words + count + i] : 0;
+                    if (__float_as_int(weights[i]) != expected) atomicOr(&bad, 1);
+                }
+            }
         }
     }
     __syncthreads();
-    if (threadIdx.x == 0) *status = bad;
+    if (threadIdx.x == 0)
+        *status = bad || (weight_slots && (weight_slots[-1] != 0.f || weight_slots[8 * capacity] != 0.f));
 }
 struct Device {
     int32_t *arena{}, *host{}, *mapped{}, *offsets{}, *values{};
+    float* weight_storage{};
     int32_t *source_device{}, *source_host{}, *source_mapped{};
     int32_t *consumer_status{}, *mapped_consumer_status{};
     rme2::receiver::Result *results{}, *mapped_results{};
@@ -131,6 +140,8 @@ void run(int tokens, bool overlap_exchange, bool weighted = false) {
         check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d.mapped_consumer_status), d.consumer_status, 0));
         check(cudaMalloc(reinterpret_cast<void**>(&d.offsets), 129 * 4));
         check(cudaMalloc(reinterpret_cast<void**>(&d.values), capacity * 4));
+        if (weighted)
+            check(cudaMalloc(reinterpret_cast<void**>(&d.weight_storage), (8 * capacity + 2) * sizeof(float)));
         const auto bytes = receiver::source_snapshot_bytes(tokens, weighted);
         check(cudaMalloc(reinterpret_cast<void**>(&d.source_device), bytes));
         check(cudaHostAlloc(reinterpret_cast<void**>(&d.source_host), bytes + source_guard_bytes, cudaHostAllocMapped));
@@ -179,6 +190,8 @@ void run(int tokens, bool overlap_exchange, bool weighted = false) {
                 // In overlap mode, GPU 7's receiver may proceed while its own
                 // outbound work is delayed; all incoming records still need
                 // this iteration's peer publications. No global start barrier.
+                float* weight_slots = weighted ? d.weight_storage + 1 : nullptr;
+                if (weighted) check(cudaMemsetAsync(d.weight_storage, 0, (8 * capacity + 2) * sizeof(float), d.send));
                 check(cudaEventRecord(d.exchange_start, d.send));
                 if (source == 7) delay<<<1, 1, 0, d.send>>>(d.cycles_per_ms * 5);
                 const auto local = source_copy(d, tokens, weighted);
@@ -189,11 +202,11 @@ void run(int tokens, bool overlap_exchange, bool weighted = false) {
                 check(cudaStreamWaitEvent(d.receive, overlap_exchange ? d.exchange_start : d.sent, 0));
                 launch_receiver(d.arena, d.mapped, source, node, capacity, epoch,
                                 d.cycles_per_ms * 10000, d.mapped_results, d.receive,
-                                source % 2 == 0 ? local : ReceiverSourceCopy{}, weighted);
+                                source % 2 == 0 ? local : ReceiverSourceCopy{}, weighted, weight_slots);
                 check(cudaGetLastError());
                 check(cudaEventRecord(d.received, d.receive));
                 check(cudaStreamWaitEvent(d.send, d.received, 0));
-                consume_host<<<1, 256, 0, d.send>>>(d.arena, d.mapped, node, capacity, epoch, weighted,
+                consume_host<<<1, 256, 0, d.send>>>(d.arena, d.mapped, node, capacity, epoch, weighted, weight_slots,
                                                    d.mapped_results, d.mapped_consumer_status);
                 check(cudaGetLastError());
                 check(cudaEventRecord(d.consumed, d.send));
@@ -207,7 +220,7 @@ void run(int tokens, bool overlap_exchange, bool weighted = false) {
                 // streams must drain before inputs/arenas are reused or freed.
                 check(cudaEventSynchronize(d.sent));
                 check(cudaEventSynchronize(d.consumed));
-                require(*d.consumer_status == 0, "downstream consumer ran before all host stores completed");
+                require(*d.consumer_status == 0, "downstream consumer saw incorrect host or GPU routing records");
                 std::vector<int32_t> expected(words, sentinel);
                 for (int slot = 0; slot < receiver::records; ++slot)
                     require(d.results[slot].epoch == epoch && !d.results[slot].error,
@@ -297,6 +310,7 @@ void run(int tokens, bool overlap_exchange, bool weighted = false) {
         check(cudaEventDestroy(item.exchange_start)); check(cudaEventDestroy(item.consumed));
         check(cudaFree(item.arena)); check(cudaFree(item.offsets));
         check(cudaFree(item.values)); check(cudaFree(item.source_device));
+        if (item.weight_storage) check(cudaFree(item.weight_storage));
         check(cudaFreeHost(item.source_host));
         check(cudaFreeHost(item.host)); check(cudaFreeHost(item.results));
         check(cudaFreeHost(item.consumer_status));

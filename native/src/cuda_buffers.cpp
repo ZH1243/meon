@@ -965,12 +965,16 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
          storage_indices > std::numeric_limits<int32_t>::max() / receive_buffer_count))
         throw std::runtime_error("routing index capacity exceeds the supported range");
     BenchmarkIndexPadding padding{};
+    const uintptr_t* device_weights = nullptr;
     uint32_t max_padding = 0;
     if (device_indices) {
         if (receive_buffer_count != BenchmarkIndexPadding::sources ||
             a_idx_capacity > std::numeric_limits<uint32_t>::max())
             throw std::runtime_error("benchmark device indices require 16 source lists with a uint32 extent");
         padding.common_count = static_cast<uint32_t>(a_idx_capacity);
+        if (config_.router_weighted_contributions_enabled &&
+            device_indices->struct_size >= sizeof(RdmaProxyBenchmarkDeviceWeights))
+            device_weights = reinterpret_cast<const RdmaProxyBenchmarkDeviceWeights*>(device_indices)->weights;
     }
     for (const auto buffer_index : router_computation_buffer_indices_) {
         auto& buffer = nvlink_recv_buffers_[buffer_index];
@@ -985,14 +989,21 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
                 allocate_buffer(device, DeviceBufferAllocationRequest{
                     kind, type, -1, buffer.source_node_rank, buffer.source_gpu_index,
                     storage_indices * sizeof(Value), {storage_indices}});
-            if (device_indices && kind == DeviceBufferKind::kRouterAIdx) {
+            const bool index = kind == DeviceBufferKind::kRouterAIdx;
+            const auto* slots = index && device_indices ? device_indices->indices : device_weights;
+            if (slots) {
                 const auto source = buffer.source_node_rank * config_.num_gpus_per_node + buffer.source_gpu_index;
-                if (!device.is_externally_owned || reinterpret_cast<uintptr_t>(device.ptr) != device_indices->indices[source] ||
-                    device.bytes < storage_indices * sizeof(int32_t))
-                    throw std::runtime_error("benchmark device index slot disagrees with this source's A_idx allocation");
-                padding.indices[source] = static_cast<int32_t*>(device.ptr);
-                padding.counts[source] = static_cast<uint32_t>(values.size());
-                max_padding = std::max(max_padding, padding.common_count - padding.counts[source]);
+                if (!device.is_externally_owned || reinterpret_cast<uintptr_t>(device.ptr) != slots[source] ||
+                    device.bytes < storage_indices * sizeof(Value))
+                    throw std::runtime_error(index ? "benchmark device index slot disagrees with this source's A_idx allocation"
+                                                   : "benchmark device weight slot disagrees with this source's weight allocation");
+                if (index) {
+                    padding.indices[source] = static_cast<int32_t*>(device.ptr);
+                    padding.counts[source] = static_cast<uint32_t>(values.size());
+                    max_padding = std::max(max_padding, padding.common_count - padding.counts[source]);
+                } else {
+                    padding.weights[source] = static_cast<float*>(device.ptr);
+                }
                 return;
             }
             if (buffer.expert_metadata.has_borrowed_expert_lists()) {
@@ -1040,9 +1051,13 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
     // Verify all aliases before touching any slot. The NIC/IPC producer has
     // already written the live prefix; only stale logical padding is writable.
     if (max_padding && config_.mock_mode) {
-        for (uint32_t source = 0; source < BenchmarkIndexPadding::sources; ++source)
+        for (uint32_t source = 0; source < BenchmarkIndexPadding::sources; ++source) {
             std::fill(padding.indices[source] + padding.counts[source],
                       padding.indices[source] + padding.common_count, 0);
+            if (padding.weights[source])
+                std::fill(padding.weights[source] + padding.counts[source],
+                          padding.weights[source] + padding.common_count, 0.0f);
+        }
     }
 #if RDMA_PROXY_HAVE_CUDA
     if (max_padding && !config_.mock_mode) {

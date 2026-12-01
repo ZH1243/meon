@@ -20,14 +20,14 @@ class Stats(C.Structure):
 
 
 class DeviceIndexArray:
-    """A GPU index list owned by the live exchange session."""
+    """A GPU routing list owned by the live exchange session."""
 
-    def __init__(self, owner, address, capacity):
+    def __init__(self, owner, address, capacity, typestr="<i4"):
         self.owner = owner
         self.address = address
         self.capacity = capacity
         self.__cuda_array_interface__ = {
-            "version": 3, "shape": (capacity,), "typestr": "<i4",
+            "version": 3, "shape": (capacity,), "typestr": typestr,
             "data": (address, False), "strides": None,
         }
 
@@ -84,6 +84,11 @@ class Proxy:
             self.lib.rme2_device_indices.argtypes = [
                 C.c_void_p, C.c_int, C.POINTER(C.c_void_p), C.POINTER(C.c_int)]
             self.lib.rme2_device_indices.restype = C.c_int
+        if self.supports_device_weights():
+            self.lib.rme2_enable_device_indices_and_weights.argtypes = [C.c_void_p]
+            self.lib.rme2_enable_device_indices_and_weights.restype = C.c_int
+            self.lib.rme2_device_weights.argtypes = self.lib.rme2_device_indices.argtypes
+            self.lib.rme2_device_weights.restype = C.c_int
         create = self.lib.rme2_create
         weight_addresses = ()
         if weights is not None:
@@ -127,12 +132,27 @@ class Proxy:
             raise RuntimeError("rebuild the metadata exchange library for direct GPU indices")
         self.check(self.lib.rme2_enable_device_indices(self.handle))
 
-    def device_index_array(self, source):
+    def supports_device_weights(self):
+        return (self.supports_device_indices() and hasattr(self.lib, "rme2_enable_device_indices_and_weights")
+                and hasattr(self.lib, "rme2_device_weights"))
+
+    def enable_device_indices_and_weights(self):
+        if not self.supports_device_weights():
+            raise RuntimeError("rebuild the metadata exchange library for direct GPU weights")
+        self.check(self.lib.rme2_enable_device_indices_and_weights(self.handle))
+
+    def _device_array(self, source, lookup, typestr, name):
         address, capacity = C.c_void_p(), C.c_int()
-        self.check(self.lib.rme2_device_indices(self.handle, source, C.byref(address), C.byref(capacity)))
+        self.check(lookup(self.handle, source, C.byref(address), C.byref(capacity)))
         if not address.value or address.value % 4 or capacity.value != self.tokens * 8:
-            raise RuntimeError(f"invalid native GPU index buffer for source {source}")
-        return DeviceIndexArray(self, address.value, capacity.value)
+            raise RuntimeError(f"invalid native GPU {name} buffer for source {source}")
+        return DeviceIndexArray(self, address.value, capacity.value, typestr)
+
+    def device_index_array(self, source):
+        return self._device_array(source, self.lib.rme2_device_indices, "<i4", "index")
+
+    def device_weight_array(self, source):
+        return self._device_array(source, self.lib.rme2_device_weights, "<f4", "weight")
 
     def export(self):
         handle = C.create_string_buffer(64)

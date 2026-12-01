@@ -85,12 +85,19 @@ int rme2_enable_source_snapshot(Rme2Proxy*, const int32_t* device_r);
  * record also writes its index payload into separate registered GPU storage.
  * rdma_sent_bytes / rdma_received_bytes include both writes in this mode. */
 int rme2_enable_device_indices(Rme2Proxy*);
+/* Select on every rank before RDMA setup, in place of enable_device_indices.
+ * Requires the weighted two-node receiver. The full and metadata waits cover
+ * both GPU lists and the pinned host records for the submitted epoch. */
+int rme2_enable_device_indices_and_weights(Rme2Proxy*);
 /* After connection, returns a stable int32 GPU pointer, capacity in elements.
  * After a successful full or metadata wait, the same epoch's route views give
  * the valid prefix for each source. Caller may then zero its private padding.
  * Drain all consumers on all ranks before another submit or disconnect/destroy.
  * The proxy owns the storage. */
 int rme2_device_indices(Rme2Proxy*, int source, void** indices, int* capacity);
+/* Corresponding stable FP32 slot for a local or remote global source rank.
+ * Same capacity, visibility and retirement contract as rme2_device_indices. */
+int rme2_device_weights(Rme2Proxy*, int source, void** weights, int* capacity);
 const char* rme2_error(void);
 int rme2_create(int rank, int device, int tokens, const char* shm_name,
                 double timeout_seconds, int validate_indices, int cpu_core,

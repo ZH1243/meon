@@ -610,21 +610,28 @@ void Proxy::install_borrowed_benchmark_route_views(uint64_t iteration, const Rdm
                                                   const RdmaProxyBenchmarkDeviceIndices* device_indices,
                                                   BenchmarkInstall mode) {
     if (device_indices) {
-        std::array<uintptr_t, BenchmarkIndexPadding::sources> addresses{};
+        constexpr auto sources = BenchmarkIndexPadding::sources;
+        std::array<uintptr_t, 2 * sources> addresses{};
         if (device_indices->struct_size < sizeof(*device_indices) ||
-            device_indices->num_sources != addresses.size() || !device_indices->indices ||
+            device_indices->num_sources != sources || !device_indices->indices ||
             device_indices->capacity_per_source < config_.num_tokens * config_.router_top_k ||
             device_indices->capacity_per_source > std::numeric_limits<uintptr_t>::max() / sizeof(int32_t))
             throw std::runtime_error("invalid benchmark device index descriptor or capacity");
         const auto bytes = device_indices->capacity_per_source * sizeof(int32_t);
-        std::copy_n(device_indices->indices, addresses.size(), addresses.begin());
-        std::sort(addresses.begin(), addresses.end());
-        for (std::size_t i = 0; i < addresses.size(); ++i) {
-            const auto address = addresses[i];
+        auto end = std::copy_n(device_indices->indices, sources, addresses.begin());
+        if (config_.router_weighted_contributions_enabled &&
+            device_indices->struct_size >= sizeof(RdmaProxyBenchmarkDeviceWeights)) {
+            const auto* weights = reinterpret_cast<const RdmaProxyBenchmarkDeviceWeights*>(device_indices)->weights;
+            if (!weights) throw std::runtime_error("missing benchmark device weight slots");
+            end = std::copy_n(weights, sources, end);
+        }
+        std::sort(addresses.begin(), end);
+        for (auto slot = addresses.begin(); slot != end; ++slot) {
+            const auto address = *slot;
             if (!address || address % alignof(int32_t) ||
                 address > std::numeric_limits<uintptr_t>::max() - bytes ||
-                (i && address - addresses[i - 1] < bytes))
-                throw std::runtime_error("invalid or overlapping benchmark device index slots");
+                (slot != addresses.begin() && address - slot[-1] < bytes))
+                throw std::runtime_error("invalid or overlapping benchmark device routing slots");
         }
     }
     // Initialization, legacy installers, and paths without the local source

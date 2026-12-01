@@ -139,21 +139,29 @@ class TorchDeviceBuffers:
         # long as C++ can invoke them.
         self.callback = DeviceBufferAllocatorCallback(self._allocate)
 
-    def bind_benchmark_index_arrays(self, arrays, gpus_per_node, capacity):
+    def bind_benchmark_index_arrays(self, arrays, gpus_per_node, capacity, weights=None):
         """Expose the exchange's per-source slots through the native allocation callback."""
-        if self.benchmark_index_views or self.tensors_of_kind(DEVICE_BUFFER_ROUTER_A_IDX):
-            raise RuntimeError("benchmark device indices must be bound before the first index allocation")
+        if (self.benchmark_index_views or self.tensors_of_kind(DEVICE_BUFFER_ROUTER_A_IDX)
+                or (weights is not None and self.tensors_of_kind(DEVICE_BUFFER_ROUTER_ROUTE_WEIGHTS))):
+            raise RuntimeError("benchmark device views must be bound before the first routing list allocation")
         views = {}
         device = self.torch.device("cuda", self.cuda_device_id)
-        for source, array in enumerate(arrays):
-            # Infer the device and dtype from the provider; coercing either could copy the slot.
-            tensor = self.torch.as_tensor(array)
-            if (array.capacity != capacity or tensor.data_ptr() != array.address
-                    or tensor.device != device or tensor.dtype != self.torch.int32
-                    or tuple(tensor.shape) != (capacity,) or tensor.stride() != (1,)):
-                raise RuntimeError(f"source {source} has an incompatible benchmark device index view")
-            # Keep both the non-owning tensor and its provider (which owns the session).
-            views[divmod(source, gpus_per_node)] = (tensor, array)
+        lists = [(DEVICE_BUFFER_ROUTER_A_IDX, self.torch.int32, arrays)]
+        if weights is not None:
+            lists.append((DEVICE_BUFFER_ROUTER_ROUTE_WEIGHTS, self.torch.float32, weights))
+        for kind, dtype, slots in lists:
+            if len(slots) != 2 * gpus_per_node:
+                raise ValueError("benchmark routing requires one slot per global source")
+            views[kind] = {}
+            for source, array in enumerate(slots):
+                # Coercing the device or dtype could silently copy the slot.
+                tensor = self.torch.as_tensor(array)
+                if (array.capacity != capacity or tensor.data_ptr() != array.address
+                        or tensor.device != device or tensor.dtype != dtype
+                        or tuple(tensor.shape) != (capacity,) or tensor.stride() != (1,)):
+                    raise RuntimeError(f"source {source} has an incompatible benchmark device routing view")
+                node, gpu = divmod(source, gpus_per_node)
+                views[kind][-1, node, gpu] = (tensor, array)
         self.benchmark_index_views = views
 
     def _allocate(
@@ -233,8 +241,8 @@ class TorchDeviceBuffers:
                     node, gpu = request.source_node_rank, request.source_gpu_index
                 row_base = (node * self.num_gpus_per_node + gpu) * shape[0]
                 tensor = pool.narrow(0, row_base, shape[0])
-            elif request.kind == DEVICE_BUFFER_ROUTER_A_IDX and self.benchmark_index_views:
-                tensor, _ = self.benchmark_index_views[request.source_node_rank, request.source_gpu_index]
+            elif request.kind in self.benchmark_index_views:
+                tensor, _ = self.benchmark_index_views[request.kind][key[1:]]
             else:
                 tensor = self.torch.empty(
                     shape,
@@ -2157,7 +2165,8 @@ def print_benchmark_routing(node, gpu, iteration, elapsed_ns, stats, up_submitte
           f"reuse_barrier_us={stats['reuse_barrier_ns'] / 1000:.3f} "
           f"release_barrier_us={stats['release_barrier_ns'] / 1000:.3f}{submit} "
           f"source_route={stats['source_route']} source_route_storage={stats['source_route_storage']} "
-          f"a_idx_storage={stats['a_idx_storage']} early_up_launch={int(stats.get('early_up_launch', False))} "
+          f"a_idx_storage={stats['a_idx_storage']} route_weight_storage={stats.get('route_weight_storage', 'unweighted')} "
+          f"early_up_launch={int(stats.get('early_up_launch', False))} "
           f"concurrent_local_publication={int(stats.get('concurrent_local_publication', False))} "
           f"native_local_publication={int(stats.get('native_local_publication', False))} "
           f"native_local_publication_growth={int(stats.get('native_local_publication_growth', False))} "

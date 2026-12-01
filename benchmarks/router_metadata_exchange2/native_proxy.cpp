@@ -65,8 +65,9 @@ struct Rme2Proxy {
     Shared* shared = nullptr;
     int32_t* inbox = nullptr;
     int32_t* pinned = nullptr;
-    int32_t* remote_device_indices = nullptr;
-    bool flush_device_indices = false;
+    int32_t* device_route_slots = nullptr;
+    bool direct_weights = false;
+    bool flush_device_writes = false;
     PeerArenas peers{};
     std::array<bool, rme2::gpus> opened{};
     cudaStream_t read_stream = nullptr;
@@ -94,6 +95,13 @@ struct Rme2Proxy {
     const float* local_weights = nullptr;
     const float* expert_weights = nullptr;
     bool weighted() const { return expert_weights != nullptr; }
+    float* device_weight_slot(int source, bool same_node) const {
+        return reinterpret_cast<float*>(device_route_slots) +
+               rme2::two::device_weights_offset(source, capacity, same_node);
+    }
+    size_t device_mirror_bytes(int count) const {
+        return device_route_slots ? size_t(count) * (sizeof(int32_t) + (direct_weights ? sizeof(float) : 0)) : 0;
+    }
     Clock::time_point submitted;
     Rme2Stats stats{};
     bool batch_payload_copy = false;
@@ -386,7 +394,7 @@ struct Rme2Proxy {
             const int count = two::check_record(h, capacity, sequence, node * 8 + s, (1 - node) * 8 + rank, weighted());
             rdma->post(sequence, s, count);
             stats.rdma_sent_bytes += two::record_bytes(count, weighted());
-            if (remote_device_indices) stats.rdma_sent_bytes += size_t(count) * sizeof(int32_t);
+            stats.rdma_sent_bytes += device_mirror_bytes(count);
             stats.rdma_post_ms += ms(before);
         }
         {
@@ -444,8 +452,7 @@ struct Rme2Proxy {
                                       tokens, sequence, validate, two::epg);
                         stats.received_index_bytes += size_t(installed[slot].count) * 4;
                         stats.peer_received_index_bytes += size_t(installed[slot].count) * 4;
-                        if (remote_device_indices)
-                            stats.rdma_received_bytes += size_t(installed[slot].count) * sizeof(int32_t);
+                        stats.rdma_received_bytes += device_mirror_bytes(installed[slot].count);
                     }
                     stats.install_ms += ms(before);
                     stats.rdma_received_bytes += completion.byte_len;
@@ -462,7 +469,7 @@ struct Rme2Proxy {
         // Each host record's write-with-immediate follows its GPU payload on
         // the same ordered RC QP. All receives completed above. Establish GPU
         // owner visibility before either wait releases the views to CUDA consumers.
-        if (flush_device_indices)
+        if (flush_device_writes)
             require(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER) == CUDA_SUCCESS,
                     "flush GPUDirect metadata writes to the owner GPU");
@@ -603,7 +610,8 @@ struct Rme2Proxy {
             check(cudaEventRecord(receiver_begin, receiver_stream), "record receiver start");
             launch_receiver(inbox, mapped_pinned, rank, node, capacity, sequence,
                             receiver_timeout_cycles, mapped_receiver_results, receiver_stream,
-                            {local_node_offsets, local_x3, local_x4, source_r, source_mapped, local_weights}, weighted());
+                            {local_node_offsets, local_x3, local_x4, source_r, source_mapped, local_weights}, weighted(),
+                            direct_weights ? device_weight_slot(0, true) : nullptr);
             check(cudaGetLastError(), "launch metadata receiver");
             check(cudaEventRecord(receiver_end, receiver_stream), "record receiver completion");
             // Device-side dependency: gather cannot contend with host stores,
@@ -731,7 +739,7 @@ struct Rme2Proxy {
         if (staging_begin) cudaEventDestroy(staging_begin);
         if (staging_end) cudaEventDestroy(staging_end);
         rdma.reset();
-        if (remote_device_indices) cudaFree(remote_device_indices);
+        if (device_route_slots) cudaFree(device_route_slots);
         if (inbox) cudaFree(inbox);
         if (pinned) cudaFreeHost(pinned);
         if (receiver_results) cudaFreeHost(receiver_results);
@@ -742,44 +750,62 @@ struct Rme2Proxy {
 };
 
 extern "C" int rme2_abi_version() { return 15; }
-extern "C" int rme2_enable_device_indices(Rme2Proxy* p) {
+static int enable_device_indices(Rme2Proxy* p, bool with_weights) {
     return api([&] {
         require(p, "null metadata proxy");
         std::lock_guard<std::mutex> lock(p->mutex);
-        require(p->nodes == 2 && !p->remote_device_indices && !p->connected && !p->rdma &&
+        require(p->nodes == 2 && !p->device_route_slots && !p->connected && !p->rdma &&
                 !p->stopping.load() && !p->sequence, "enable device indices once before RDMA initialization");
+        require(!with_weights || (p->weighted() && p->receiver_kernel),
+                "direct GPU weights require weighted routes and the receiver kernel");
         check(cudaSetDevice(p->device), "select device index owner");
         CUdevice device;
         int ordering = 0;
         require(cuDeviceGet(&device, p->device) == CUDA_SUCCESS &&
                 cuDeviceGetAttribute(&ordering, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING,
                                      device) == CUDA_SUCCESS, "query GPUDirect metadata write ordering");
-        p->flush_device_indices = ordering < static_cast<int>(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER);
-        if (p->flush_device_indices) {
+        p->flush_device_writes = ordering < static_cast<int>(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER);
+        if (p->flush_device_writes) {
             int options = 0;
             require(cuDeviceGetAttribute(&options, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS,
                                          device) == CUDA_SUCCESS &&
                     (options & CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST),
                     "device index receive requires owner ordering or host GPUDirect flush support");
         }
-        check(cudaMalloc(reinterpret_cast<void**>(&p->remote_device_indices),
-                         rme2::two::remote_indices_bytes(p->capacity)), "allocate remote GPU index records");
+        const size_t bytes = rme2::two::remote_slot_bytes(p->capacity, with_weights) +
+                             (with_weights ? size_t(rme2::gpus) * p->capacity * sizeof(float) : 0);
+        check(cudaMalloc(reinterpret_cast<void**>(&p->device_route_slots), bytes), "allocate GPU routing slots");
+        p->direct_weights = with_weights;
     });
 }
 
-extern "C" int rme2_device_indices(Rme2Proxy* p, int source, void** indices, int* capacity) {
+extern "C" int rme2_enable_device_indices(Rme2Proxy* p) { return enable_device_indices(p, false); }
+extern "C" int rme2_enable_device_indices_and_weights(Rme2Proxy* p) { return enable_device_indices(p, true); }
+
+static int device_route_slot(Rme2Proxy* p, int source, void** slot, int* capacity, bool weight) {
     return api([&] {
-        require(p && indices && capacity && source >= 0 && source < rme2::two::sources,
-                "invalid device index view arguments");
+        require(p && slot && capacity && source >= 0 && source < rme2::two::sources, "invalid device routing view arguments");
         std::lock_guard<std::mutex> lock(p->mutex);
-        require(p->remote_device_indices && p->connected && p->rdma && p->rdma->connected &&
+        require(p->device_route_slots && p->connected && p->rdma && p->rdma->connected &&
                 !p->pending && !p->done && !p->stopping.load() && p->failure.empty(),
                 "device index views require an idle, connected device-index exchange");
-        *indices = source / rme2::gpus == p->node
-            ? p->inbox + rme2::two::record_offset(source, p->capacity, p->weighted()) + rme2::two::header_words
-            : p->remote_device_indices + rme2::two::remote_indices_offset(source % rme2::gpus, p->capacity);
+        const bool same_node = source / rme2::gpus == p->node;
+        if (weight) {
+            require(p->direct_weights, "direct GPU route weights are disabled");
+            *slot = p->device_weight_slot(source % rme2::gpus, same_node);
+        } else {
+            *slot = same_node
+                ? p->inbox + rme2::two::record_offset(source, p->capacity, p->weighted()) + rme2::two::header_words
+                : p->device_route_slots + rme2::two::remote_indices_offset(source % rme2::gpus, p->capacity);
+        }
         *capacity = p->capacity;
     });
+}
+extern "C" int rme2_device_indices(Rme2Proxy* p, int source, void** indices, int* capacity) {
+    return device_route_slot(p, source, indices, capacity, false);
+}
+extern "C" int rme2_device_weights(Rme2Proxy* p, int source, void** weights, int* capacity) {
+    return device_route_slot(p, source, weights, capacity, true);
 }
 extern "C" int rme2_set_receiver_overlap_exchange(Rme2Proxy* p, int enabled) {
     return api([&] {
@@ -952,12 +978,12 @@ extern "C" int rme2_rdma_init(Rme2Proxy* p, const char* device, int port, int gi
         require(cuPointerSetAttribute(&sync, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS,
                                       reinterpret_cast<CUdeviceptr>(p->inbox)) == CUDA_SUCCESS,
                 "enable GPUDirect SYNC_MEMOPS on relay arena");
-        if (p->remote_device_indices)
+        if (p->device_route_slots)
             require(cuPointerSetAttribute(&sync, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS,
-                                          reinterpret_cast<CUdeviceptr>(p->remote_device_indices)) == CUDA_SUCCESS,
-                    "enable GPUDirect SYNC_MEMOPS on remote GPU index records");
+                                          reinterpret_cast<CUdeviceptr>(p->device_route_slots)) == CUDA_SUCCESS,
+                    "enable GPUDirect SYNC_MEMOPS on GPU routing slots");
         p->rdma = std::make_unique<rme2::MetadataRdma>(p->node, p->rank, p->capacity,
-            device, port, gid, p->inbox, p->pinned, p->remote_device_indices, p->weighted());
+            device, port, gid, p->inbox, p->pinned, p->device_route_slots, p->weighted(), p->direct_weights);
         const auto data = p->rdma->descriptor();
         require(data.size() < size_t(descriptor_capacity), "RDMA descriptor exceeds output capacity");
         std::memcpy(descriptor, data.c_str(), data.size() + 1);

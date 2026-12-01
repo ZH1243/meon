@@ -21,10 +21,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
     def test_index_allocator_returns_the_exchange_slot_for_each_global_source(self):
         capacity = 80
         arrays = [SimpleNamespace(address=2**40 + rank * 4096, capacity=capacity) for rank in range(16)]
-        for array in arrays:
-            array.tensor = SimpleNamespace(
-                data_ptr=lambda array=array: array.address, dtype="int32", device="cuda:3",
-                shape=(capacity,), stride=lambda: (1,), numel=lambda: capacity, element_size=lambda: 4)
+        weights = [SimpleNamespace(address=2**40 + (16 + rank) * 4096, capacity=capacity) for rank in range(16)]
+        for slots, dtype in ((arrays, "int32"), (weights, "fp32")):
+            for array in slots:
+                array.tensor = SimpleNamespace(
+                    data_ptr=lambda array=array: array.address, dtype=dtype, device="cuda:3",
+                    shape=(capacity,), stride=lambda: (1,), numel=lambda: capacity, element_size=lambda: 4)
         torch = SimpleNamespace(as_tensor=lambda array: array.tensor, device=lambda typ, idx: f"{typ}:{idx}",
                                 bfloat16="bf16", float16="fp16", float32="fp32", int32="int32")
         buffers = worker.TorchDeviceBuffers(torch, 3, node_rank=1, local_gpu_index=3, num_gpus_per_node=8)
@@ -33,15 +35,22 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             buffers.bind_benchmark_index_arrays(arrays, 8, capacity)
         self.assertFalse(buffers.benchmark_index_views)
         arrays[-1].tensor.device = "cuda:3"
-        buffers.bind_benchmark_index_arrays(arrays, 8, capacity)
-        for rank in reversed(range(16)):
-            node, gpu = divmod(rank, 8)
-            key = worker.DEVICE_BUFFER_ROUTER_A_IDX, -1, node, gpu
-            request = worker.DeviceBufferRequest(
-                C.sizeof(worker.DeviceBufferRequest), 1, worker.DEVICE_BUFFER_ROUTER_A_IDX,
-                worker.DEVICE_BUFFER_INT32, -1, node, gpu, 1, capacity * 4, (C.c_uint64 * 2)(capacity, 0))
-            self.assertEqual(buffers.callback(None, C.pointer(request)), arrays[rank].address)
-            self.assertIs(buffers.tensors[key], arrays[rank].tensor)
+        weights[8].tensor.dtype = "int32"
+        with self.assertRaisesRegex(RuntimeError, "source 8"):
+            buffers.bind_benchmark_index_arrays(arrays, 8, capacity, weights)
+        self.assertFalse(buffers.benchmark_index_views)
+        weights[8].tensor.dtype = "fp32"
+        buffers.bind_benchmark_index_arrays(arrays, 8, capacity, weights)
+        for kind, element_type, slots in ((worker.DEVICE_BUFFER_ROUTER_A_IDX, worker.DEVICE_BUFFER_INT32, arrays),
+                                          (worker.DEVICE_BUFFER_ROUTER_ROUTE_WEIGHTS, worker.DEVICE_BUFFER_FP32, weights)):
+            for rank in reversed(range(16)):
+                node, gpu = divmod(rank, 8)
+                key = kind, -1, node, gpu
+                request = worker.DeviceBufferRequest(
+                    C.sizeof(worker.DeviceBufferRequest), 1, kind,
+                    element_type, -1, node, gpu, 1, capacity * 4, (C.c_uint64 * 2)(capacity, 0))
+                self.assertEqual(buffers.callback(None, C.pointer(request)), slots[rank].address)
+                self.assertIs(buffers.tensors[key], slots[rank].tensor)
         with self.assertRaisesRegex(RuntimeError, "before the first"):
             buffers.bind_benchmark_index_arrays(arrays, 8, capacity)
 

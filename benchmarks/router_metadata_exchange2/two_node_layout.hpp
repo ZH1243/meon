@@ -37,11 +37,16 @@ inline size_t record_offset(int slot, int capacity, bool weighted = false) {
 }
 // The remote half of the IPC allocation stages OUTGOING RDMA. Incoming NIC
 // writes use a separate allocation of eight headerless int32 index lists.
+// Direct weights add eight registered remote FP32 slots, followed by eight
+// private local FP32 slots filled by the receiver. All addresses are stable.
 inline size_t remote_indices_offset(int local_source, int capacity) {
     return size_t(local_source) * capacity;
 }
-inline size_t remote_indices_bytes(int capacity) {
-    return size_t(gpus) * capacity * sizeof(int32_t);
+inline size_t device_weights_offset(int local_source, int capacity, bool same_node) {
+    return (size_t(same_node ? 2 * gpus : gpus) + local_source) * capacity;
+}
+inline size_t remote_slot_bytes(int capacity, bool direct_weights) {
+    return size_t(gpus) * capacity * sizeof(int32_t) * (direct_weights ? 2 : 1);
 }
 inline uint64_t epoch(const int32_t* h) {
     return uint64_t(uint32_t(h[2])) | (uint64_t(uint32_t(h[3])) << 32);

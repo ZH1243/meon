@@ -56,6 +56,10 @@ class BenchmarkDeviceIndices(C.Structure):
     ]
 
 
+class BenchmarkDeviceWeights(BenchmarkDeviceIndices):
+    _fields_ = [("weights", C.POINTER(C.c_size_t))]
+
+
 class BenchmarkConfig(C.Structure):
     _fields_ = [
         ("struct_size", C.c_uint64), ("num_tokens", C.c_uint64),
@@ -103,6 +107,7 @@ class _PreparationStats:
     source_snapshot: bool
     borrowed_source: bool
     device_indices: bool
+    weight_storage: str
 
     @cached_property
     def report(self):
@@ -119,6 +124,7 @@ class _PreparationStats:
             "source_route": "receiver" if self.source_snapshot else "device_readback",
             "source_route_storage": "borrowed" if self.borrowed_source else "copied",
             "a_idx_storage": "exchange_device" if self.device_indices else "host_upload",
+            "route_weight_storage": self.weight_storage,
             "rme2_stats": self.counters.as_dict() if self.split else self.counters,
         }
         if self.split:
@@ -148,6 +154,7 @@ class BenchmarkMetadataBackend:
         self.batched_route_view = None
         self.wait_metadata = None
         self.device_indices = None
+        self.direct_weights = False
         self._last_stats = {}
         self.config = BenchmarkConfig(struct_size=C.sizeof(BenchmarkConfig))
         self._bind(concurrent_compute=concurrent_compute)
@@ -323,9 +330,21 @@ class BenchmarkMetadataBackend:
         capable = (self.install_device_indices is not None and self.session.supports_device_indices()
                    and hasattr(self.session.lib, "rme2_enable_source_snapshot")
                    and hasattr(self.session.lib, "rme2_source_snapshot_view"))
-        if not all(self._all(capable)):
+        # Old workers send a bool, equivalent to level 0 (host lists) or 1
+        # (direct indices). All workers use the same single setup collective.
+        level = int(capable)
+        if capable and self.weighted and self.session.supports_device_weights():
+            size = getattr(self.library, "rdma_proxy_benchmark_device_weights_descriptor_size", None)
+            if size is not None:
+                size.argtypes, size.restype = [], C.c_uint32
+                if size() == C.sizeof(BenchmarkDeviceWeights):
+                    level = 2
+        shared_level = min(self._all(level))
+        if not shared_level:
             return False
-        self._setup_step("enabling exchange device indices", self.session.enable_device_indices)
+        self.direct_weights = shared_level == 2
+        enable = self.session.enable_device_indices_and_weights if self.direct_weights else self.session.enable_device_indices
+        self._setup_step("enabling exchange device indices", enable)
         return True
 
     def _bind_device_indices(self):
@@ -333,9 +352,16 @@ class BenchmarkMetadataBackend:
         sources = self.config.num_nodes * gpus
         arrays = [self.session.device_index_array(source) for source in range(sources)]
         capacity = self.config.num_tokens * 8
-        self.device_buffers.bind_benchmark_index_arrays(arrays, gpus, capacity)
         addresses = (C.c_size_t * sources)(*(array.address for array in arrays))
-        self.device_indices = BenchmarkDeviceIndices(C.sizeof(BenchmarkDeviceIndices), sources, capacity, addresses)
+        if self.direct_weights:
+            weights = [self.session.device_weight_array(source) for source in range(sources)]
+            self.device_buffers.bind_benchmark_index_arrays(arrays, gpus, capacity, weights)
+            weight_addresses = (C.c_size_t * sources)(*(array.address for array in weights))
+            self.device_indices = BenchmarkDeviceWeights(C.sizeof(BenchmarkDeviceWeights), sources, capacity,
+                                                        addresses, weight_addresses)
+        else:
+            self.device_buffers.bind_benchmark_index_arrays(arrays, gpus, capacity)
+            self.device_indices = BenchmarkDeviceIndices(C.sizeof(BenchmarkDeviceIndices), sources, capacity, addresses)
 
     def _enable_source_snapshot(self):
         if self.install_host_routing is None:
@@ -533,11 +559,14 @@ class BenchmarkMetadataBackend:
             # The split wait returns a caller-owned ctypes copy. Keep that copy and
             # scalar timing/mode values independently of the route's lifetime.
             has_source_snapshot = self.source_snapshot_view is not None
+            weight_storage = "unweighted"
+            if self.weighted:
+                weight_storage = "exchange_device" if self.direct_weights else "host_upload"
             snapshot = _PreparationStats(
                 started, r_ready, reuse_start, exchange_start, exchanged, collected, installed, staged,
                 split, counters, batched_views=self.batched_route_view is not None,
                 source_snapshot=has_source_snapshot, borrowed_source=has_source_snapshot and self.borrow_source_route,
-                device_indices=self.device_indices is not None)
+                device_indices=self.device_indices is not None, weight_storage=weight_storage)
             self._last_stats = snapshot if split else snapshot.report
             self.next_iteration += 1
             return extents, released - started

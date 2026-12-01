@@ -18,6 +18,7 @@ class ProviderTests(unittest.TestCase):
         p.closed = p.failed = p.owns_group = p.exposed = p.connected = False
         p.next_iteration = 0
         p.weighted = False
+        p.direct_weights = False
         p.generator_weights = ()
         p.retire_routing = None
         p.install_host_routing = p.source_snapshot_view = None
@@ -258,6 +259,42 @@ class ProviderTests(unittest.TestCase):
                 self.assertIs(p._enable_device_indices(), expected)
                 self.assertEqual(p.session.enable_device_indices.call_count, int(expected))
 
+    def test_weight_slots_require_support_across_both_libraries_and_every_rank(self):
+        size = C.sizeof(backend.BenchmarkDeviceWeights)
+        for reported_size, exchange, peer, expected in (
+                (None, True, 2, 1), (size - 1, True, 2, 1), (size, False, 2, 1),
+                (size, True, True, 1), (size, True, 0, 0), (size, True, 2, 2)):
+            with self.subTest(size=reported_size, exchange=exchange, peer=peer):
+                p = self.provider()
+                p.weighted = True
+                p.session, p.install_device_indices, p.library = MagicMock(), MagicMock(), SimpleNamespace()
+                p.session.supports_device_weights.return_value = exchange
+                if reported_size is not None:
+                    p.library.rdma_proxy_benchmark_device_weights_descriptor_size = MagicMock(return_value=reported_size)
+                p._all = MagicMock(side_effect=lambda level: [level] * 15 + [peer])
+                p._setup_step = lambda operation, work: work()
+                self.assertEqual(p._enable_device_indices(), expected > 0)
+                p._all.assert_called_once()
+                self.assertEqual(p.direct_weights, expected == 2)
+                self.assertEqual(p.session.enable_device_indices_and_weights.call_count, int(expected == 2))
+                self.assertEqual(p.session.enable_device_indices.call_count, int(expected == 1))
+
+    def test_direct_weight_handoff_preserves_global_source_order(self):
+        p = self.provider()
+        p.weighted = p.direct_weights = True
+        p.session, p.device_buffers = MagicMock(), MagicMock()
+        indices = [SimpleNamespace(address=0x10000 + s * 4096) for s in range(16)]
+        weights = [SimpleNamespace(address=0x30000 + s * 4096) for s in range(16)]
+        p.session.device_index_array.side_effect = indices.__getitem__
+        p.session.device_weight_array.side_effect = weights.__getitem__
+        p._bind_device_indices()
+        p.device_buffers.bind_benchmark_index_arrays.assert_called_once_with(indices, 8, 160, weights)
+        slots = p.device_indices
+        self.assertEqual((slots.struct_size, slots.num_sources, slots.capacity_per_source),
+                         (C.sizeof(backend.BenchmarkDeviceWeights), 16, 160))
+        self.assertEqual(slots.indices[:16], [slot.address for slot in indices])
+        self.assertEqual(slots.weights[:16], [slot.address for slot in weights])
+
     def test_borrowed_install_requires_both_native_entry_points(self):
         for has_install in (False, True):
             for has_retire in (False, True):
@@ -368,6 +405,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.last_stats["rme2_stats"]["metadata_gpu_ms"], 0.125)
         self.assertEqual(p.last_stats["source_route_storage"], "copied")
         self.assertEqual(p.last_stats["a_idx_storage"], "host_upload")
+        self.assertEqual(p.last_stats["route_weight_storage"], "unweighted")
         with self.assertRaisesRegex(RuntimeError, "consecutive"):
             p.prepare(0)
         events.clear()
@@ -462,6 +500,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_split_statistics_belong_to_the_last_successful_epoch(self):
         p = self.provider()
+        p.weighted = True
         p.next_iteration, p.plan = 1, object()
         p._generate, p._barrier, p.stream = MagicMock(), MagicMock(), MagicMock()
         p.device_indices = backend.BenchmarkDeviceIndices()
@@ -478,6 +517,7 @@ class ProviderTests(unittest.TestCase):
         first = p.last_stats
         p.batched_route_view = p.source_snapshot_view = object()
         p.borrow_source_route = True
+        p.direct_weights = True
         p.prepare(2, split_staging_wait=True)  # Leave epoch 2 unformatted across a failed release.
         p.batched_route_view = p.source_snapshot_view = None
         p.borrow_source_route = False
@@ -489,6 +529,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual((first["rme2_stats"], second["rme2_stats"]), ({"sequence": 1}, {"sequence": 2}))
         self.assertEqual((first["route_view_mode"], second["route_view_mode"]), ("per_source", "batched"))
         self.assertEqual((first["source_route_storage"], second["source_route_storage"]), ("copied", "borrowed"))
+        self.assertEqual((first["route_weight_storage"], second["route_weight_storage"]), ("host_upload", "exchange_device"))
         self.assertIs(p.last_stats, second)
         counters[0].as_dict.assert_called_once_with()
         counters[1].as_dict.assert_called_once_with()

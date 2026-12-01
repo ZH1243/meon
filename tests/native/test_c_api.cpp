@@ -236,6 +236,10 @@ int main(int argc, char** argv) {
         std::cerr << "unexpected RDMA proxy C ABI version\n";
         return 1;
     }
+    if (rdma_proxy_benchmark_device_weights_descriptor_size() != sizeof(RdmaProxyBenchmarkDeviceWeights)) {
+        std::cerr << "unexpected benchmark device weight descriptor size\n";
+        return 1;
+    }
     if (argc != 2) {
         std::cerr << "usage: test_c_api <config>\n";
         return 1;

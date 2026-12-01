@@ -104,6 +104,7 @@ struct RouterNotificationPublicationBuffers {
     // metadata rows, and successfully enqueued/copied metadata transfers.
     uint64_t table_flush_count{0};
     uint64_t ready_rows_publication_count{0};
+    uint64_t gather_metadata_submissions{0};  // Copy calls, excluding the ready counter.
     uint64_t pooled_index_uploads{0};
     uint64_t pooled_table_uploads{0};
     std::atomic<uint64_t> cpu_scatter_packed_rows{0};
@@ -159,6 +160,7 @@ struct RouterNotificationSchedulingDiagnostics {
     std::size_t max_consecutive_m_clusters{0};
     uint64_t table_flush_count{0};
     uint64_t ready_rows_publication_count{0};
+    uint64_t gather_metadata_submissions{0};
     uint64_t pooled_index_uploads{0};
     uint64_t pooled_table_uploads{0};
 };
@@ -366,14 +368,14 @@ private:
     void schedule_router_notification_completions_locked();
     void stage_pooled_batch(std::size_t expert, const std::vector<int32_t>& ranges,
                             std::size_t batch_tokens, std::size_t first_row);
-    void upload_pooled_batches(std::size_t first_row, std::size_t row_count);
+    void upload_pooled_publication(std::size_t first_row, std::size_t logical_rows,
+                                  std::size_t pooled_rows);
     void record_router_computation_start();
     void upload_publication_range(const CpuPinnedBuffer& host, GpuBuffer& device,
                                   std::size_t offset, std::size_t bytes);
     void write_gather_ready_rows(int32_t rows);
     void flush_router_notification_publication_range(
-        std::size_t table_offset,
-        std::size_t table_bytes);
+        std::size_t first_row, std::size_t logical_rows, std::size_t pooled_rows = 0);
 
     ProxyConfig config_;
     friend struct CpuScatterTestAccess;
@@ -472,6 +474,8 @@ private:
     std::vector<PeerGpuBuffers> buffers_;
     std::vector<NvlinkReceiveBuffer> nvlink_recv_buffers_;
     RouterNotificationPublicationBuffers router_notification_publication_buffers_;
+    // Append each flush's CUDA arguments to reserved storage until the iteration retires.
+    CudaPreparedForwardBatch pooled_publication_copies_;
     // cudaMemcpyAsync flag publications need immutable pinned source values
     // until their stream operations complete. Slot i permanently contains i.
     CpuPinnedBuffer router_notification_ready_values_;

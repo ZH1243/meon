@@ -63,6 +63,28 @@ void check_cuda_driver(CUresult status, const char* what) {
 
 #endif
 
+// Submit the newly appended ranges as one stream operation. Earlier ranges
+// can still belong to in-flight batches using the same argument storage.
+void submit_copy_batch(CudaPreparedForwardBatch& batch, std::size_t first,
+                       void* stream, bool mock_mode, const char* operation) {
+    const auto count = batch.sizes.size() - first;
+    if (count == 0) return;
+    if (mock_mode) {
+        for (auto i = first; i < batch.sizes.size(); ++i)
+            std::memcpy(batch.dsts[i], batch.srcs[i], batch.sizes[i]);
+        return;
+    }
+#if RDMA_PROXY_HAVE_CUDA
+    check_cuda(memcpy_batch_async(batch.dsts.data() + first, batch.srcs.data() + first,
+                                  batch.sizes.data() + first, count, &batch.attributes,
+                                  &batch.attribute_index, batch.attribute_count,
+                                  reinterpret_cast<cudaStream_t>(stream)), operation);
+#else
+    (void)stream;
+    throw std::runtime_error(std::string(operation) + " requires CUDA support");
+#endif
+}
+
 uint8_t test_pattern_byte(int source_rank, int destination_rank, int gpu_index, uint64_t iteration, std::size_t offset) {
     uint64_t x = static_cast<uint64_t>(offset);
     x ^= (iteration + 1) * 0x9e3779b97f4a7c15ULL;
@@ -1105,6 +1127,8 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
                 {storage_rows, publication.table_width}});
     }
     if (config_.router_pooled_up_gemm_enabled && !publication.device_pooled_a_idx.ptr) {
+        // At most one index span and two table spans per M batch across all flushes.
+        pooled_publication_copies_.reserve(3 * (storage_rows / n_groups_per_m_cluster));
         // QuACK's fused entry point derives output capacity from A_idx.numel().
         // Keep the same padded capacity as the multi-buffer launch while only
         // staging and transferring the meaningful ranges.
@@ -2048,6 +2072,7 @@ void CudaBuffers::reset_router_computation_iteration_locked(uint64_t iteration) 
     }
 
     auto& publication = router_notification_publication_buffers_;
+    pooled_publication_copies_.clear();
     // The scheduler overwrites every descriptor field before publishing its row.
     // Flush-only bypasses the scheduler and copies row zero on each notification.
     if (config_.nvlink_forward_notification_flush_only_enabled) {
@@ -2433,11 +2458,19 @@ void CudaBuffers::stage_pooled_batch(std::size_t expert, const std::vector<int32
     }
 }
 
-void CudaBuffers::upload_pooled_batches(std::size_t first_row, std::size_t row_count) {
+void CudaBuffers::upload_pooled_publication(std::size_t first_row, std::size_t logical_rows,
+                                           std::size_t pooled_rows) {
     auto& publication = router_notification_publication_buffers_;
     const auto groups = publication.n_groups_per_m_cluster;
     const auto* table = static_cast<const int32_t*>(publication.host_pooled_table.ptr);
-    const auto stop = first_row + row_count;
+    const auto stop = first_row + pooled_rows;
+    auto& copies = pooled_publication_copies_;
+    const auto first_copy = copies.sizes.size();
+    const auto append = [&](const CpuPinnedBuffer& host, const GpuBuffer& device,
+                            std::size_t offset, std::size_t bytes) {
+        copies.append(static_cast<uint8_t*>(device.ptr) + offset,
+                      static_cast<const uint8_t*>(host.ptr) + offset, bytes);
+    };
     if (first_row == 0) record_router_computation_start();
 
     // N groups repeat one packed M range. Join touching, initialized ranges
@@ -2450,12 +2483,18 @@ void CudaBuffers::upload_pooled_batches(std::size_t first_row, std::size_t row_c
             end = table[4 * r + 2];
             r += groups;
         }
-        upload_publication_range(publication.host_pooled_a_idx, publication.device_pooled_a_idx,
-                                 begin * sizeof(int32_t), (end - begin) * sizeof(int32_t));
-        ++publication.pooled_index_uploads;
+        append(publication.host_pooled_a_idx, publication.device_pooled_a_idx,
+               begin * sizeof(int32_t), (end - begin) * sizeof(int32_t));
     }
-    upload_publication_range(publication.host_pooled_table, publication.device_pooled_table,
-                             first_row * 4 * sizeof(int32_t), row_count * 4 * sizeof(int32_t));
+    const auto index_spans = copies.sizes.size() - first_copy;
+    append(publication.host_pooled_table, publication.device_pooled_table,
+           first_row * 4 * sizeof(int32_t), pooled_rows * 4 * sizeof(int32_t));
+    append(publication.host_table, publication.device_table, first_row * publication.table_row_bytes,
+           logical_rows * publication.table_row_bytes);
+    submit_copy_batch(copies, first_copy, router_notification_publication_stream_, config_.mock_mode,
+                      "cudaMemcpyBatchAsync H2D QuACK gather metadata");
+    ++publication.gather_metadata_submissions;
+    publication.pooled_index_uploads += index_spans;
     ++publication.pooled_table_uploads;
 }
 
@@ -2541,9 +2580,6 @@ CudaBuffers::schedule_ready_computation_batches_for_expert_locked(
             prepare_cpu_scatter_batch(ranges.data());
         if (config_.router_pooled_up_gemm_enabled) {
             stage_pooled_batch(expert, ranges, batch_tokens, scheduler.published_rows);
-            // Per-entry publication can expose the first N group inside the loop below.
-            if (flush_per_entry)
-                upload_pooled_batches(scheduler.published_rows, publication.n_groups_per_m_cluster);
         }
 
         for (std::size_t n_group = 0;
@@ -2559,9 +2595,9 @@ CudaBuffers::schedule_ready_computation_batches_for_expert_locked(
             *static_cast<int32_t*>(publication.host_ready_rows.ptr) =
                 static_cast<int32_t>(scheduler.published_rows);
             if (flush_per_entry) {
-                flush_router_notification_publication_range(
-                    table_row * publication.table_row_bytes,
-                    publication.table_row_bytes);
+                // The first N group publishes the pooled operands for this whole M batch.
+                const auto pooled_rows = n_group == 0 ? publication.n_groups_per_m_cluster : 0;
+                flush_router_notification_publication_range(table_row, 1, pooled_rows);
             }
         }
         scheduler.expert_num_ready_tokens[expert] -= batch_tokens;
@@ -2591,9 +2627,7 @@ void CudaBuffers::process_router_notification_completion(
     std::size_t start_token,
     std::size_t num_tokens) {
     if (config_.nvlink_forward_notification_flush_only_enabled) {
-        const auto row_bytes =
-            router_notification_publication_buffers_.table_row_bytes;
-        flush_router_notification_publication_range(0, row_bytes);
+        flush_router_notification_publication_range(0, 1);
         return;
     }
     std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
@@ -2626,13 +2660,7 @@ void CudaBuffers::schedule_router_notification_completions_locked() {
         config_.nvlink_forward_notification_flush_per_entry_enabled;
     const auto new_rows = schedule_ready_computation_batches_locked(flush_per_entry);
     if (new_rows != 0 && !flush_per_entry) {
-        if (config_.router_pooled_up_gemm_enabled)
-            upload_pooled_batches(first_new_row, new_rows);
-        flush_router_notification_publication_range(
-            first_new_row *
-                router_notification_publication_buffers_.table_row_bytes,
-            new_rows *
-                router_notification_publication_buffers_.table_row_bytes);
+        flush_router_notification_publication_range(first_new_row, new_rows, new_rows);
     }
 }
 
@@ -2645,6 +2673,7 @@ CudaBuffers::router_notification_scheduling_diagnostics() const {
     result.scheduling_passes = scheduler.scheduling_passes;
     result.table_flush_count = publication.table_flush_count;
     result.ready_rows_publication_count = publication.ready_rows_publication_count;
+    result.gather_metadata_submissions = publication.gather_metadata_submissions;
     result.pooled_index_uploads = publication.pooled_index_uploads;
     result.pooled_table_uploads = publication.pooled_table_uploads;
     const auto groups = publication.n_groups_per_m_cluster;
@@ -2669,7 +2698,7 @@ CudaBuffers::router_notification_scheduling_diagnostics() const {
 void CudaBuffers::flush_router_notification_publication() {
     std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
     flush_router_notification_publication_range(
-        0, router_notification_publication_buffers_.table_rows * router_notification_publication_buffers_.table_row_bytes);
+        0, router_notification_publication_buffers_.table_rows);
 }
 
 void CudaBuffers::record_router_computation_start() {
@@ -2695,18 +2724,18 @@ void CudaBuffers::upload_publication_range(const CpuPinnedBuffer& host, GpuBuffe
     const auto* src = static_cast<const uint8_t*>(host.ptr) + offset;
     if (config_.mock_mode) {
         std::memcpy(dst, src, bytes);
-        return;
-    }
+    } else {
 #if RDMA_PROXY_HAVE_CUDA
-    check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice,
-                               reinterpret_cast<cudaStream_t>(router_notification_publication_stream_)),
-               "cudaMemcpyAsync H2D QuACK publication range");
+        check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice,
+                                   reinterpret_cast<cudaStream_t>(router_notification_publication_stream_)),
+                   "cudaMemcpyAsync H2D QuACK publication range");
 #endif
+    }
+    ++router_notification_publication_buffers_.gather_metadata_submissions;
 }
 
 void CudaBuffers::flush_router_notification_publication_range(
-    std::size_t table_offset,
-    std::size_t table_bytes) {
+    std::size_t first_row, std::size_t logical_rows, std::size_t pooled_rows) {
     auto& publication = router_notification_publication_buffers_;
     if (!publication.host_ready_rows.ptr || !publication.device_ready_rows.ptr ||
         publication.host_ready_rows.bytes != sizeof(int32_t) ||
@@ -2714,10 +2743,10 @@ void CudaBuffers::flush_router_notification_publication_range(
         throw std::runtime_error(
             "router notification publication buffers are not initialized");
     }
-    if (table_offset > publication.host_table.bytes ||
-        table_bytes > publication.host_table.bytes - table_offset ||
+    if (first_row > publication.table_rows ||
+        std::max(logical_rows, pooled_rows) > publication.table_rows - first_row ||
         publication.host_table.bytes != publication.device_table.bytes ||
-        (table_bytes != 0 &&
+        (logical_rows != 0 &&
          (!publication.host_table.ptr || !publication.device_table.ptr))) {
         throw std::runtime_error("QuACK gather-table flush range is invalid");
     }
@@ -2733,18 +2762,22 @@ void CudaBuffers::flush_router_notification_publication_range(
             "QuACK ready-row publication value is outside the table range");
     }
     check_early_up_cancelled();
-    if (table_bytes != 0) {
+    if (config_.router_pooled_up_gemm_enabled && pooled_rows != 0) {
+        upload_pooled_publication(first_row, logical_rows, pooled_rows);
+    } else if (logical_rows != 0) {
         if (!config_.router_pooled_up_gemm_enabled) record_router_computation_start();
         upload_publication_range(publication.host_table, publication.device_table,
-                                 table_offset, table_bytes);
+                                 first_row * publication.table_row_bytes, logical_rows * publication.table_row_bytes);
     }
+    // Ranges within the metadata batch are independent. Publish readiness as
+    // the next operation on this stream, after all their writes are visible.
     write_gather_ready_rows(ready_rows);
     if (remote_prefix_trace_ == RemotePrefixTrace::ReadyToPublish) {
         mark_iteration("router/first_remote_ready_prefix", router_computation_scheduler_state_.iteration);
         remote_prefix_trace_ = RemotePrefixTrace::Off;
     }
     if (early_up_iteration_) early_up_visible_rows_ = ready_rows;
-    if (table_bytes != 0) ++publication.table_flush_count;
+    if (logical_rows != 0) ++publication.table_flush_count;
     ++publication.ready_rows_publication_count;
     if (static_cast<std::size_t>(ready_rows) == publication.table_rows)
         commit_final_gather_locked();
@@ -3303,23 +3336,7 @@ void CudaPreparedForwardBatch::append(void* dst, const void* src, std::size_t by
 
 void launch_cuda_prepared_forward_batch_async(
     CudaPreparedForwardBatch& batch, void* stream, bool mock_mode) {
-    if (batch.sizes.empty()) return;
-    if (mock_mode) {
-        for (std::size_t i = 0; i < batch.sizes.size(); ++i) {
-            std::memcpy(batch.dsts[i], batch.srcs[i], batch.sizes[i]);
-        }
-        return;
-    }
-#if RDMA_PROXY_HAVE_CUDA
-    check_cuda(memcpy_batch_async(
-                   batch.dsts.data(), batch.srcs.data(), batch.sizes.data(),
-                   batch.sizes.size(), &batch.attributes, &batch.attribute_index,
-                   batch.attribute_count, reinterpret_cast<cudaStream_t>(stream)),
-               "cudaMemcpyBatchAsync prepared forwarding");
-#else
-    (void)stream;
-    throw std::runtime_error("prepared CUDA forwarding requested without CUDA support");
-#endif
+    submit_copy_batch(batch, 0, stream, mock_mode, "cudaMemcpyBatchAsync prepared forwarding");
 }
 
 void launch_cuda_forward_copy_batch_async(

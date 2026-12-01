@@ -7453,6 +7453,7 @@ void Proxy::wait_for_forwarding_iteration(uint64_t iteration) {
                     " policy=", config_.nvlink_forward_notification_scheduling_mode,
                     " scheduling_passes=", d.scheduling_passes,
                     " table_flush_count_total=", d.table_flush_count,
+                    " gather_metadata_submissions_total=", d.gather_metadata_submissions,
                     " pooled_index_uploads_total=", d.pooled_index_uploads,
                     " pooled_table_uploads_total=", d.pooled_table_uploads,
                     " ready_publications_total=", d.ready_rows_publication_count,

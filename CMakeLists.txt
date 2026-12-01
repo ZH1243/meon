@@ -211,6 +211,8 @@ if(RDMA_PROXY_BUILD_TESTS)
   add_executable(test_pooled_gather tests/native/test_pooled_gather.cpp)
   target_link_libraries(test_pooled_gather PRIVATE rdma_cpu_proxy_lib)
   add_test(NAME test_pooled_gather COMMAND test_pooled_gather)
+  add_test(NAME test_pooled_gather_cuda COMMAND test_pooled_gather --cuda)
+  set_tests_properties(test_pooled_gather_cuda PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
   add_executable(test_config tests/native/test_config.cpp)
   target_link_libraries(test_config PRIVATE rdma_cpu_proxy_lib)

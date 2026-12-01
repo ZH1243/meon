@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <initializer_list>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace rdma_proxy;
@@ -67,6 +70,8 @@ static void check_stream(int nodes, bool per_entry) {
         buffers.begin_router_notification_iteration(iteration);
         const auto index_uploads = pub.pooled_index_uploads;
         const auto table_uploads = pub.pooled_table_uploads;
+        const auto submissions = pub.gather_metadata_submissions;
+        const auto ready_writes = pub.ready_rows_publication_count;
         assert(*ready == 0);
         std::fill_n(pool, sources * 11, -1.0f);
         const auto notify = [&](int source, int start, int end) {
@@ -116,13 +121,33 @@ static void check_stream(int nodes, bool per_entry) {
         // The last two adjacent M ranges share one upload in aggregated mode.
         assert(pub.pooled_index_uploads - index_uploads == (per_entry ? 3u : 2u));
         assert(pub.pooled_table_uploads - table_uploads == (per_entry ? 3u : 2u));
+        assert(pub.gather_metadata_submissions - submissions == (per_entry ? 6u : 2u));
+        assert(pub.ready_rows_publication_count - ready_writes == (per_entry ? 6u : 2u));
     }
 }
 
-static void check_disjoint_packed_ranges() {
+static void expect_device_words(const GpuBuffer& buffer, std::initializer_list<int32_t> expected,
+                                const char* description) {
+    std::vector<int32_t> words(expected.size());
+    const auto bytes = words.size() * sizeof(int32_t);
+    if (bytes > buffer.bytes) throw std::runtime_error(description);
+    if (buffer.is_mock_host_memory) {
+        std::copy_n(static_cast<const int32_t*>(buffer.ptr), words.size(), words.data());
+    } else {
+#if RDMA_PROXY_HAVE_CUDA
+        const auto status = cudaMemcpy(words.data(), buffer.ptr, bytes, cudaMemcpyDeviceToHost);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+#endif
+    }
+    if (!std::equal(words.begin(), words.end(), expected.begin())) throw std::runtime_error(description);
+}
+
+static void check_disjoint_packed_ranges(bool mock) {
     ProxyConfig config;
-    config.mock_mode = config.router_routing_enabled = config.nvlink_forwarding_enabled = true;
+    config.mock_mode = mock;
+    config.router_routing_enabled = config.nvlink_forwarding_enabled = true;
     config.nvlink_forward_completion_notifications_enabled = config.router_pooled_up_gemm_enabled = true;
+    config.nvlink_forward_notification_flag_update_mode = NvlinkForwardNotificationFlagUpdateMode::kMemcpy;
     config.num_nodes = config.num_gpus_per_node = 1;
     config.router_num_experts = config.router_top_k = 2;
     config.num_tokens = 8;
@@ -140,25 +165,58 @@ static void check_disjoint_packed_ranges() {
     m.expert_token_indices = {0, 1, 6, 7, 0, 1, 2, 3};
     buffers.install_expert_metadata(std::move(m));
     const auto& pub = buffers.router_notification_publication_buffers();
-    auto* device = static_cast<int32_t*>(pub.device_pooled_a_idx.ptr);
-    std::fill_n(device, 8, -1);
+    // Finish initialization on the default stream before comparing untouched device slots.
+    synchronize_cuda_stream(nullptr, mock);
     std::fill_n(static_cast<int32_t*>(pub.host_pooled_a_idx.ptr), 8, -2);
+    std::fill_n(static_cast<int32_t*>(pub.host_pooled_table.ptr), 16, -3);
+    std::fill_n(static_cast<int32_t*>(pub.host_table.ptr), 16, -4);
     buffers.begin_router_notification_iteration(0);
+    const auto reset_writes = pub.ready_rows_publication_count;
     buffers.ingest_router_notification_completion(0, 0, 0, 0, 4);
-    assert(pub.pooled_index_uploads == 0 && pub.pooled_table_uploads == 0);
+    if (pub.gather_metadata_submissions || pub.ready_rows_publication_count != reset_writes)
+        throw std::runtime_error("ingestion published a partial round");
     buffers.schedule_router_notification_completions(0);
-    const std::array<int32_t, 8> partial{0, 1, -1, -1, 0, 1, 2, 3};
-    assert(std::equal(partial.begin(), partial.end(), device));
-    assert(pub.pooled_index_uploads == 2 && pub.pooled_table_uploads == 1);
-    assert(*static_cast<const int32_t*>(pub.device_ready_rows.ptr) == 3);
+    buffers.schedule_router_notification_completions(0); // No further rows are ready.
+    buffers.synchronize_router_notification_stream();
+    expect_device_words(pub.device_ready_rows, {3}, "first ready prefix");
+    expect_device_words(pub.device_pooled_a_idx, {0, 1, 0, 0, 0, 1, 2, 3}, "first index spans or untouched gap");
+    expect_device_words(pub.device_pooled_table,
+                        {0, 0, 2, 0,  1, 4, 6, 0,  1, 6, 8, 0,  0, 0, 0, 0}, "first pooled table");
+    expect_device_words(pub.device_table,
+                        {0, 0, 0, 2,  1, 0, 4, 6,  1, 0, 6, 8,  0, 0, 0, 0}, "first logical table");
+    if (pub.gather_metadata_submissions != 1 || pub.ready_rows_publication_count != reset_writes + 1 ||
+        pub.pooled_index_uploads != 2 || pub.pooled_table_uploads != 1)
+        throw std::runtime_error("expected one four-range batch and one ready write");
+    // The first DMA has retired. Poison its sources to catch a second submission
+    // that accidentally includes ranges belonging to the first ready prefix.
+    static_cast<int32_t*>(pub.host_pooled_a_idx.ptr)[0] = -2;
+    static_cast<int32_t*>(pub.host_pooled_table.ptr)[0] = -3;
+    static_cast<int32_t*>(pub.host_table.ptr)[0] = -4;
     buffers.process_router_notification_completion(0, 0, 0, 4, 4);
-    const std::array<int32_t, 8> complete{0, 1, 6, 7, 0, 1, 2, 3};
-    assert(std::equal(complete.begin(), complete.end(), device));
-    assert(pub.pooled_index_uploads == 3 && pub.pooled_table_uploads == 2);
+    buffers.synchronize_router_notification_stream();
+    expect_device_words(pub.device_ready_rows, {4}, "final ready prefix");
+    expect_device_words(pub.device_pooled_a_idx, {0, 1, 6, 7, 0, 1, 2, 3}, "final pooled indices");
+    expect_device_words(pub.device_pooled_table,
+                        {0, 0, 2, 0,  1, 4, 6, 0,  1, 6, 8, 0,  0, 2, 4, 0}, "final pooled table");
+    expect_device_words(pub.device_table,
+                        {0, 0, 0, 2,  1, 0, 4, 6,  1, 0, 6, 8,  0, 0, 2, 4}, "final logical table");
+    if (pub.gather_metadata_submissions != 2 || pub.ready_rows_publication_count != reset_writes + 2 ||
+        pub.pooled_index_uploads != 3 || pub.pooled_table_uploads != 2)
+        throw std::runtime_error("expected one more batch and one more ready write");
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--cuda") {
+#if RDMA_PROXY_HAVE_CUDA
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+        check_disjoint_packed_ranges(false);
+        return 0;
+#else
+        return 77;
+#endif
+    }
     for (int nodes : {1, 2})
         for (bool per_entry : {false, true}) check_stream(nodes, per_entry);
-    check_disjoint_packed_ranges();
+    check_disjoint_packed_ranges(true);
 }

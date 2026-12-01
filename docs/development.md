@@ -1074,7 +1074,9 @@ Report 48 used the pooled kernel with ordinary host dispatch. The following chec
 
 ```bash
 export QUACK_ROOT="${QUACK_ROOT:-$PWD/../quack_for_communication_overlap}"
-cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j8
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared test_pooled_gather -j8
+CUDA_VISIBLE_DEVICES=0 ctest --test-dir "${RDMA_PROXY_BUILD_DIR:-build-hopper}" \
+    -R '^test_pooled_gather_cuda$' --output-on-failure
 (cd "$QUACK_ROOT" && CUDA_VISIBLE_DEVICES=0 python -m pytest -q tests/test_gemm_gather_table.py -k prepared)
 CUDA_VISIBLE_DEVICES=0 PYTHONPATH=tests/python python -m unittest \
     test_worker_composition.CompositionCudaTests.test_hopper_drains_early_up_with_empty_descriptors \
@@ -1109,17 +1111,22 @@ done
 
 On a refreshed, nonempty route look for `early_up_launch=1`, `native_local_publication=1` and, once the plan is warm, `plan_cache=prepared`. In Nsight Systems, compare local staging completion to the first positive ready write and to up-kernel start on the same GPU. Compare Tensor Active over the same part of the live kernel in each trace. The final all-ready replay times both kernels on identical input. For end-to-end performance use the untraced runs and compare the median of the slowest rank's pipeline time per iteration across both nodes, excluding iteration zero.
 
-For copy counts, repeat the traced run with `--nvlink_forward_notification_scheduling_diagnostics=true --log_level=info` appended. Subtract consecutive `pooled_table_uploads_total` and `pooled_index_uploads_total` values on the same rank. GPU 0 in report 48 iteration 2 issued 522 pooled metadata copies for 261 M batches. With the same 17 positive prefixes, the new descriptor count would be 17. The index count depends on the adjacent packed spans available in those prefixes.
+For submission counts, append `--nvlink_forward_notification_scheduling_diagnostics=true --log_level=info` and subtract consecutive `gather_metadata_submissions_total` values on the same rank. Each positive pooled prefix with the settings above issues one metadata batch and one four-byte ready copy on the publication stream. The initial zero reset is a separate ready update. Nsight Systems' CUDA API timeline shows the two submissions. The GPU timeline may display individual ranges within a batch.
 
-Host verification used a Debug mock build on Apple M1 Max, macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The meon native suite passed 47 tests and skipped six CUDA tests. The three routing and gather regressions also passed under ThreadSanitizer. The Python suite ran 150 tests with eight skips. The metadata exchange suites passed ten native and 38 Python tests. QuACK's Hopper communication benchmark passed its three host tests and skipped two GPU tests. Both node launchers accepted the four runs above in worker dry runs for all 16 rank mappings. Hopper numerical results and two-node timings require the target hardware.
+On node 0, GPU 0, iteration 2 of report 49, 17 positive prefixes carried 136 pooled index ranges, 17 compact descriptor ranges and 17 original descriptor ranges. A CPU mock with the same ten ranges per flush counted 17 metadata submissions and 17 positive ready writes (34 calls, previously 187). The `pooled_index_uploads_total` and `pooled_table_uploads_total` deltas count ranges inside the batches. Compare elapsed time to the first positive ready write and the slowest rank's pipeline time per iteration to measure the effect on H800.
+
+Host verification used a Debug mock build on Apple M1 Max, macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The meon native suite passed 47 tests and skipped seven CUDA tests, including the new pooled publication GPU test. The pooled and dynamic gather regressions each passed five consecutive runs under ThreadSanitizer. The Python suite ran 150 tests with eight skips. The metadata exchange host suites passed, as did the three host tests for QuACK's Hopper communication benchmark (two GPU tests skipped). Earlier worker dry runs covered both node launchers and all 16 rank mappings. The CUDA publication test, Hopper numerical checks and two-node timings require the target hardware.
 
 ```bash
-cmake --build build/mock -j 6
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j6
 ctest --test-dir build/mock --output-on-failure
-cmake --build build/return-maps-tsan --target test_benchmark_routing test_dynamic_gather test_pooled_gather -j6
-ctest --test-dir build/return-maps-tsan -R '^test_(benchmark_routing|dynamic_gather|pooled_gather)$' --output-on-failure
-OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+cmake --build build/return-maps-tsan --target test_pooled_gather test_dynamic_gather test_benchmark_routing -j4
+ctest --test-dir build/return-maps-tsan -R '^test_(pooled_gather|dynamic_gather)$' --repeat until-fail:5 --output-on-failure
+ctest --test-dir build/return-maps-tsan -R '^test_benchmark_routing$' --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -v
 ctest --test-dir build/exchange-host --output-on-failure
+ctest --test-dir build/exchange-cpu --output-on-failure
 ROUTER_METADATA_BENCH_LIBRARY="$PWD/build/exchange-cpu/librouter_metadata_bench.dylib" PYTHONDONTWRITEBYTECODE=1 \
     /Users/zhuhao/opt/anaconda3/bin/python3 -m unittest discover -s benchmarks/router_metadata_exchange -p test_benchmark.py -v
 (cd "$QUACK_ROOT" && PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests -p test_hopper_communication_bench.py -v)

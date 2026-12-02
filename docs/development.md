@@ -1395,21 +1395,35 @@ OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discove
 
 In report 64, the first local gather rows were ready a median 169 µs before up-GEMM started. The submission thread spent 101 µs in `meon/up/bind_routing`. The GPU started the kernel 15 µs after CUDA launch API entry. Each median covers node 0's eight GPUs and refreshed iterations 1–4.
 
-Deploy `python/rdma_proxy_worker.py` and `python/up_launch_timing.py` on both H800 nodes and repeat the report 64 capture. Its arguments include `--trace-up-launch --up-gemm-bind-thread=submission --prepared-up-gemm --pooled-up-gemm --weighted-contributions --nvlink_forward_prepared_nvtx_enabled=false`, 64-chunk batches and the batch-start handshake. [8,192-token launch arguments](#profiling-scatter-registration-after-h800-report-61)
+Report 65 repeated the report 64 capture with nested bind timings in `python/rdma_proxy_worker.py` and `python/up_launch_timing.py`. Both runs used `--trace-up-launch --up-gemm-bind-thread=submission --prepared-up-gemm --pooled-up-gemm --weighted-contributions --nvlink_forward_prepared_nvtx_enabled=false`, 64-chunk batches and the batch-start handshake. [8,192-token launch arguments](#profiling-scatter-registration-after-h800-report-61)
 
 | Field on the worker's `up_launch_timing` line | Host time inside `bind_routing_us` |
 |---|---|
-| `bind_weight_views_us` | Slicing the live FP32 routing-weight prefix for each source and collecting those views into a tuple. Report 64 has 16 sources. |
+| `bind_weight_views_us` | In report 65, slicing the live FP32 routing-weight prefix for each of the 16 sources and collecting those views into a tuple. |
 | `quack_bind_launch_us` | The prepared plan's `bind_launch` call, from entry to return of the current launch binding. |
 | `bind_other_us` | Time remaining after subtracting the measured child intervals for this bind. It includes reading the returned binding, replacing the previous views, tracing overhead and any output growth or plan construction. A legacy plan's `bind` call also falls here. |
 
-The first two fields correspond to the nested NVTX ranges `meon/up/bind_weight_views` and `meon/up/quack_bind_launch`. Each appears only when its operation runs. The residual is computed after the measured iterations. Iteration 0 binds during construction, before tracing begins. Compare the three host intervals within the same GPU and iteration. To track when computation can start, also measure the kernel start and the first positive local ready write from the later of that GPU's metadata-ready mark and the end of its staging graph.
+In report 65 the first two fields correspond to the nested NVTX ranges `meon/up/bind_weight_views` and `meon/up/quack_bind_launch`. Each appears only when its operation runs. The residual is computed after the measured iterations. Iteration 0 binds during construction, before tracing begins. Compare the three host intervals within the same GPU and iteration. To track when computation can start, also measure the kernel start and the first positive local ready write from the later of that GPU's metadata-ready mark and the end of its staging graph.
 
-Local verification used arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. Both two-node launchers parsed the report 64 flags for all eight ranks in worker dry runs. The regression exercises weighted, unweighted, empty and failed binds and checks that the reported child times and residual account for the enclosing bind. Measuring the split on the H800 submission threads requires a new capture.
+Local verification used arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. Both two-node launchers parsed the report 64 flags for all eight ranks in worker dry runs. The regression exercised weighted, unweighted, empty and failed binds and checked that the reported child times and residual accounted for the enclosing bind.
 
 ```bash
 cmake --build build/mock --target test_benchmark_routing -j4
 ctest --test-dir build/mock -R '^test_benchmark_routing$' --output-on-failure
+OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
+### Routing-weight views after H800 report 65
+
+In report 65 the 16 source-weight slices took 59.6 µs and QuACK's prepared bind took 12.0 µs at the median. The local ready-prefix write completed during slicing in all 32 refreshed GPU-iterations. The updated worker records the live source extent at bind and slices the weights on first use by GPU scatter or projection validation. Threaded CPU scatter uses its native packed weights. With `--trace-up-launch`, a refreshed prepared bind reports `bind_routing_us`, `quack_bind_launch_us` and `bind_other_us`. The `bind_weight_views_us` field and its NVTX range belong to the earlier capture.
+
+For the two-node H800 check, deploy `python/rdma_proxy_worker.py` and `python/up_launch_timing.py` on both hosts. Check weighted projections and returns on a smaller route, then profile with report 65's original arguments. Compare matched GPU-iterations from the first positive local ready write to the device up-kernel start (report 65 median 174.7 µs). Also compare the first physical NVLink copy from the time all eight local GPUs finished metadata exchange and staging (32.1 µs). These timings require a new hardware capture.
+
+Local checks used arm64 macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. A CPU replay of report 65's 32 route extents counted 16 weight slices per prepared bind in revision `9082e04` and zero in the updated worker.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 

@@ -113,7 +113,7 @@ class MetadataSlabTests(unittest.TestCase):
         torch = self.torch
         outputs = (torch.empty(5, 4), torch.empty(5, 4))
         up = SimpleNamespace(torch=torch, x_buffers=outputs, source_pairs=((1, 0), (0, 0)),
-                             cuda_device_id=0, route_weights=None, output=torch.empty(2, 4))
+                             cuda_device_id=0, weight_storage=None, output=torch.empty(2, 4))
         down = SimpleNamespace(up=up, torch=torch, combine_rows=5, combine_tile_n=2,
                                output_buffers=lambda: outputs)
         options = SimpleNamespace(cpu_scatter_preparation=True, cpu_scatter_publication="threaded",
@@ -304,7 +304,7 @@ class MetadataSlabTests(unittest.TestCase):
                     options.down_gather_table = True
                     options.down_gather_table_expert_waves = True
                     options.down_gather_table_publish_ready = builder is legacy or mode != "threaded"
-                    up.route_weights = (torch.empty(3),) if weighted else None
+                    up.weight_storage = (torch.empty(3),) if weighted else None
                     pregather.prepare_grouped_inputs = builder
                     seen.clear()
                     empty = worker.DownProjectionRunner(torch, up, [0, 0], options, previous=previous,
@@ -349,7 +349,7 @@ class MetadataSlabTests(unittest.TestCase):
                              index_storage=tuple(torch.empty(8, dtype=torch.int32) for _ in sources),
                              device_capacity=9, x_buffers=sources, source_pairs=((0, 0), (0, 1)),
                              gemm_dimension=4, tile_n=2,
-                             max_swizzle_size=1, route_weights=(torch.empty(8),), cuda_device_id=0)
+                             max_swizzle_size=1, weight_storage=(torch.empty(8),), cuda_device_id=0)
         ready_address = torch.tensor([0x1234], dtype=torch.int64)
         submitted = []
         setup_stream = mock.Mock()

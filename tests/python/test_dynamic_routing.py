@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
 import rdma_proxy_worker as worker
 from intra_node_combine import IntraNodeCombine
+from projection_validation import route_weight_reference
 from rdma_return_exchange import ReturnExchange
 from up_launch_timing import UpLaunchTiming
 
@@ -68,6 +69,8 @@ class DynamicRoutingTests(unittest.TestCase):
                 up.bind_routing(indices, rows)
                 if not rows:
                     up.launch()
+                self.assertNotIn("route_weights", vars(up))
+                self.assertNotIn("route_weights_stacked", vars(up))
                 self.assertEqual(up.route_weights[0].data_ptr(), up.weight_storage[0].data_ptr())
                 self.assertEqual(up.route_weights[0].tolist(), [epoch] * indices)
                 stack.assert_not_called()
@@ -132,35 +135,46 @@ class DynamicRoutingTests(unittest.TestCase):
                     self.assertEqual(up.output.shape, (live_rows, 16))
                     self.assertEqual(up.output_storage.shape, (capacity_rows, 16))
                     self.assertIsNone(up.route_weights_stacked)
+        with self.up_runner_factory(weighted=True) as make_up:
+            fixed = make_up(activation=None)
+            self.assertIs(fixed.route_weights, fixed.weight_storage)
 
-    def test_weight_lookup_first_used_by_gpu_scatter(self):
+    def test_only_gpu_scatter_and_projection_checks_read_live_weights(self):
         with self.up_runner_factory(weighted=True) as make_up:
             torch = self.torch
-            up = make_up(activation=None)
-            up.work_table = torch.tensor([[0, 0, 0, 2, 0, 2]], dtype=torch.int32)
+            up = make_up(activation=None, routing_extents=(2, 1))
+            up.work_table.copy_(torch.tensor([[0, 0, 0, 2, 0, 2]], dtype=torch.int32))
             # Each source routes its token twice with distinct assignment weights.
-            for indices, weights, values in zip(up.a_idx, up.route_weights, ([0.25, 0.75], [0.5, 0.125])):
+            for indices, weights, values in zip(up.a_idx, up.weight_storage, ([0.25, 0.75], [0.5, 0.125])):
                 indices.zero_()
                 weights[:2] = torch.tensor(values)
+            lookup = worker.AsyncScatterLookup()
+            lookup.config = SimpleNamespace(tile_n=0)
+            with patch.object(torch.cuda, "current_stream"):
+                lookup.reserve_addresses(up, columns=1)
+            _, _, packed = lookup.reserved_views(up, routes=4)
             down = Mock(up=up, routes=4, combine=True, cpu_scatter=True, combine_n_groups=1,
                         combine_rows=4, combine_tile_n=None, combine_addresses=torch.arange(8),
-                        route_weights=torch.zeros(4), output_reset_policy="before-down",
+                        route_weights=packed.zero_(), output_reset_policy="before-down",
                         return_exchange=None, intra_node_combine=None, _trace_first_combine_launch=False)
             down._prepare_combine = partial(worker.DownProjectionRunner._prepare_combine, down)
             worker.DownProjectionRunner.warmup(down)
             self.assertEqual(down.route_weights.tolist(), [0.0] * 4)
-            packed = torch.tensor([0.25, 0.75, 0.5, 0.125])
-            down.route_weights.copy_(packed)  # Native publication supplies these before down.
+            expected = torch.tensor([0.25, 0.75, 0.5, 0.125])
+            packed.copy_(expected)  # Native publication supplies these before down.
             worker.DownProjectionRunner.launch(down)
+            self.assertNotIn("route_weights", vars(up))
             self.assertNotIn("route_weights_stacked", vars(up))
-            torch.testing.assert_close(down.route_weights, packed)
+            self.assertEqual(route_weight_reference(up, down, 4), expected.tolist())
+            self.assertNotIn("route_weights_stacked", vars(up))
 
             down.cpu_scatter = False
             for combine in (True, False):
+                up.bind_routing(2, 1)
                 down.combine = combine
                 down.route_weights.zero_()
                 worker.DownProjectionRunner.launch(down)
-                torch.testing.assert_close(down.route_weights, packed)
+                torch.testing.assert_close(down.route_weights, expected)
 
     def test_eager_down_identity_indices_across_packed_output_growth(self):
         torch = self.torch
@@ -270,7 +284,7 @@ class DynamicRoutingTests(unittest.TestCase):
 
         factory = Mock(side_effect=make_plan)
         module = "quack.hopper_swiglu_gather"
-        with self.up_runner_factory(pooled=True, **{
+        with self.up_runner_factory(pooled=True, weighted=True, **{
             "quack.gemm_interface": SimpleNamespace(gemm_act=eager),
             module: SimpleNamespace(HopperSwiGLUGatherPlan=SimpleNamespace(from_pooled=factory)),
         }) as make_up:
@@ -298,6 +312,7 @@ class DynamicRoutingTests(unittest.TestCase):
                     self.assertEqual([x.numel() for x in kwargs["A_idx"]], [rows, rows])
                 else:
                     eager.assert_not_called()
+                self.assertNotIn("route_weights", vars(up))
             # A checkout with multi-buffer-only plans can still launch pooled work eagerly.
             with patch.dict(sys.modules, {module: SimpleNamespace(HopperSwiGLUGatherPlan=object)}):
                 up = make_up(activation="swiglu", routing_extents=(3, 2))
@@ -306,7 +321,7 @@ class DynamicRoutingTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "updated QuACK"):
                     make_up(activation="swiglu", routing_extents=(3, 2), prepared_up_gemm=True)
 
-    def test_bind_trace_attributes_weight_slicing_and_quack_call_to_current_epoch(self):
+    def test_bind_traces_quack_without_slicing_routing_weights(self):
         active = []
         now = 0
 
@@ -330,10 +345,8 @@ class DynamicRoutingTests(unittest.TestCase):
             outer = "meon/up/bind_routing"
 
             def slice_tensor(tensor, index):
-                nonlocal now
                 if any(tensor is weight for weight in weights):
-                    self.assertEqual(active, [outer, "meon/up/bind_weight_views"])
-                    now += 3000
+                    self.fail("bind_routing sliced a source weight")
                 return getitem(tensor, index)
 
             def bind_launch(rows, work):
@@ -359,13 +372,15 @@ class DynamicRoutingTests(unittest.TestCase):
                     bind(2, 1)
                 self.assertEqual(active, [])
                 factory.assert_not_called()
+            # A failed bind leaves the previous extent available to its first reader.
+            self.assertEqual([w.numel() for w in up.route_weights], [3, 3])
         with redirect_stdout(io.StringIO()) as output:
             trace.report(0, 0)
         records = [dict(field.split("=") for field in line.split()[1:]) for line in output.getvalue().splitlines()]
         keys = ("bind_routing_us", "bind_weight_views_us", "quack_bind_launch_us", "bind_other_us")
         self.assertEqual([tuple(record.get(k) for k in keys) for record in records], [
-            (None, None, None, None), ("17.000", "6.000", "7.000", "4.000"),
-            ("9.000", None, "7.000", "2.000"), ("8.000", "6.000", None, "2.000")])
+            (None, None, None, None), ("9.000", None, "7.000", "2.000"),
+            ("9.000", None, "7.000", "2.000"), ("0.000", None, None, "0.000")])
 
     def test_prepared_launch_defers_logical_indices_until_a_consumer_reads_them(self):
         reads, launches = [], []

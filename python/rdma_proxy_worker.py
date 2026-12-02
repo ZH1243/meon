@@ -497,20 +497,20 @@ class GroupedGemmRunner:
                     or self.pooled_work_table.shape != (work_table.shape[0], 4)):
                 raise RuntimeError("pooled A_idx or four-column table has incompatible capacity")
         weight_entries = device_buffers.tensors_of_kind(DEVICE_BUFFER_ROUTER_ROUTE_WEIGHTS)
-        self.route_weights = None
+        self.weight_storage = None
         if weight_entries:
-            self.route_weights = tuple(device_buffers.tensors[
+            self.weight_storage = tuple(device_buffers.tensors[
                 (DEVICE_BUFFER_ROUTER_ROUTE_WEIGHTS, -1, node, gpu)
             ] for node, gpu in source_pairs)
             if any(weight.shape != index.shape or weight.dtype != torch_module.float32
-                   for weight, index in zip(self.route_weights, self.a_idx)):
+                   for weight, index in zip(self.weight_storage, self.a_idx)):
                 raise RuntimeError("routing weights must be FP32 and aligned with each source A_idx")
         torch_module.cuda.synchronize(cuda_device_id)
         self.work_table = work_table
         self.ready_rows = ready_rows
         self.index_storage = self.a_idx
         self.table_storage = work_table
-        self.weight_storage = self.route_weights
+        self._source_index_rows = None  # Fixed routes use the full registered buffers.
         if self.x_pool is not None:
             self.pooled_index_storage = self.pooled_a_idx
             self.pooled_table_storage = self.pooled_work_table
@@ -563,9 +563,17 @@ class GroupedGemmRunner:
     def a_idx(self):
         """Logical per-source views for down scatter and validation of the current route."""
         if self.x_pool is not None:
-            rows = self.output.shape[0] // len(self.index_storage)
+            rows = self._source_index_rows
             return tuple(index[:rows] for index in self.index_storage)
         return self._prepared_binding.indices
+
+    @cached_property
+    def route_weights(self):
+        """Live source/list weights, first read by GPU scatter or projection validation."""
+        rows = self._source_index_rows
+        if self.weight_storage is None or rows is None:
+            return self.weight_storage
+        return tuple(weight[:rows] for weight in self.weight_storage)
 
     @cached_property
     def route_weights_stacked(self):
@@ -574,21 +582,12 @@ class GroupedGemmRunner:
             return None
         return self.torch.stack(self.route_weights)
 
-    def _route_weight_views(self, source_index_rows):
-        return tuple(weight[:source_index_rows] for weight in self.weight_storage)
-
     def bind_routing(self, source_index_rows, table_rows, *, timed=None):
         """Bind QuACK to live prefixes. Padding is storage, never scheduler work."""
         max_source_rows = self.index_storage[0].numel()
         if (not 1 <= source_index_rows <= max_source_rows
                 or not 0 <= table_rows <= self.table_storage.shape[0]):
             raise ValueError("native routing extents exceed their allocated storage")
-        weights = None
-        if self.weight_storage is not None:
-            weight_views = self._route_weight_views
-            if timed is not None:
-                weight_views = timed("bind_weight_views", weight_views)
-            weights = weight_views(source_index_rows)
         source_count = len(self.index_storage)
         output_rows = source_index_rows * source_count
         storage = self.output_storage
@@ -636,7 +635,9 @@ class GroupedGemmRunner:
             if pooled:
                 self.pooled_a_idx = self.pooled_index_storage[:output_rows]
                 self.pooled_work_table = self.pooled_table_storage[:table_rows]
-        self.route_weights = weights
+        # A new route can replace the weights in place even at the same extent.
+        self._source_index_rows = source_index_rows
+        self.__dict__.pop("route_weights", None)
         self.__dict__.pop("route_weights_stacked", None)
         self.output_storage, self.output = storage, output
         self.work_table = table
@@ -1069,7 +1070,7 @@ class AsyncScatterLookup:
         # cudaMalloc on cache growth can join a polling up kernel. Reserve before launch.
         capacity = up.output_storage.shape[0]
         size = capacity * columns * 8
-        if up.route_weights is not None:
+        if up.weight_storage is not None:
             size = (size + 15) // 16 * 16 + capacity * 4
         if self.address_storage is None or self.address_storage.numel() < size:
             self.address_storage = up.torch.empty(size, dtype=up.torch.uint8, device=up.output.device)
@@ -1091,7 +1092,7 @@ class AsyncScatterLookup:
             raise ValueError("early scatter registration requires reserved storage and a nonempty current route")
         shape = (routes, 2) if self.config.tile_n else (routes,)
         return allocate_cpu_scatter_metadata_storage(
-            up.torch, shape, up.output.device, up.route_weights is not None, storage=self.address_storage)
+            up.torch, shape, up.output.device, up.weight_storage is not None, storage=self.address_storage)
 
     def register_reserved(self, library, handle, up, routes):
         views = self.reserved_views(up, routes)
@@ -1201,9 +1202,9 @@ class DownProjectionRunner:
         self.route_weights = None
         weighted = getattr(options, "weighted_contributions", False)
         if weighted:
-            if up.route_weights is None:
+            if up.weight_storage is None:
                 raise RuntimeError("weighted contributions require native per-source routing weights")
-        elif getattr(up, "route_weights", None) is not None:
+        elif getattr(up, "weight_storage", None) is not None:
             raise RuntimeError("native routing weights disagree with --no-weighted-contributions")
         clusters_n = math.ceil(up.gemm_dimension / up.tile_n)
         self.combine_n_groups = clusters_n // min(up.max_swizzle_size, clusters_n)

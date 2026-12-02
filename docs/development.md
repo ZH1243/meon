@@ -1562,6 +1562,44 @@ ctest --test-dir build/mock --output-on-failure
 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
+### Comparing forwarding padding on H800
+
+Use the same build, seeds, and 16/16/64 chunk schedule for both runs. Rebuild
+the native library on each node. With the report 68 arguments, add the following
+flag to both launchers for the padded run.
+
+```bash
+--nvlink_forward_prepared_first_two_batch_padding_enabled=true
+```
+
+On a Hopper host, the focused CUDA check exercises a batched transfer with
+separate useful and scratch destinations on a peer GPU.
+
+```bash
+cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared test_prepared_forwarding -j4
+ctest --test-dir "$RDMA_PROXY_BUILD_DIR" -R '^test_forward_padding_cuda$' --output-on-failure
+```
+
+For the two-node numerical run, enable projection, return and combine checks.
+For the paired timing run use the same validation settings on both runs. In
+iterations 1–4 compare cyclic slot start times, the first positive peer-ready
+prefix after local work, the up-GEMM Tensor Active gap, and the slowest rank's
+full iteration time. The GPU checks and paired H800 timings require hardware.
+
+Host verification used Debug C++ on arm64 macOS 15.6.1 and CPU PyTorch 1.13.1
+with Python 3.9.12. The mock padding test checks per-destination scratch
+writes, useful payloads and ready frontiers over repeated iterations. The
+weighted benchmark-routing regression also exercises padding with changing
+routes, pooled inputs and the early staging event.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
 ## Pooled up GEMM on H200
 
 Use eight H200s per host. Start in the Meon checkout with the GPU/NIC maps and CUDA 12.9 environment from the [Hopper quick start](#hopper-h100-quick-start). The paired runs use one build and QuACK checkout. The pooled reference was inspected at QuACK revision `05e4efc4bb70fed084b3e2f8488f3ed316b1838b`. Run this setup on each host.

@@ -192,8 +192,11 @@ struct CudaForwardCopy {
     std::size_t bytes{0};
 };
 
-// Final host arguments, filled by the preparation thread and retained until
-// stream completion. No conversion or allocation is needed at submission.
+// Private to one forwarder, including allocations on its peer devices.
+std::shared_ptr<void> allocate_cuda_forward_padding(int device, std::size_t bytes, bool mock_mode);
+
+// The preparer fills useful copy arguments. The submitter may append one
+// reserved padding entry before launch. Storage survives stream completion.
 struct CudaPreparedForwardBatch {
     std::vector<void*> dsts;
     std::vector<void*> srcs;

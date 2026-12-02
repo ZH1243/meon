@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -81,6 +82,16 @@ struct alignas(64) Proxy::LocalIterationSyncSlot {
     uint64_t calibration_marker{0};
     uint64_t calibration_value{0};
     uint64_t calibration_signature{0};
+};
+
+// Optional extension of each local sync slot. Each phase/round has its own
+// record so faster submitters can retire or enter their next barrier while
+// another sender is still reading the earlier sizes.
+struct alignas(64) Proxy::LocalForwardPaddingSlot {
+    struct Round {
+        uint64_t epoch;
+        ForwardPaddingBytes bytes;
+    } rounds[2][2];
 };
 
 struct alignas(64) Proxy::NvlinkForwardNotification {
@@ -200,12 +211,17 @@ struct Proxy::PreparedForwardingBatch {
     std::size_t chunk_count{0};
     std::size_t batch_index{0};
     std::size_t bytes{0};
+    ForwardPaddingBytes slot_bytes{};
+    std::size_t padding_bytes{0};
     std::vector<CudaPreparedForwardBatch> destinations;
     std::array<NvlinkForwardNotification, 8> notifications;
     std::size_t notification_count{0};
 };
 
 struct Proxy::PreparedForwardingState {
+    std::size_t padding_capacity{0};
+    std::shared_ptr<void> padding_source;
+    std::vector<std::shared_ptr<void>> padding_destinations;
     struct LaneQueue {
         std::mutex mutex;
         std::condition_variable changed;
@@ -216,8 +232,8 @@ struct Proxy::PreparedForwardingState {
     alignas(64) std::atomic<uint64_t> next_sequence{0};
     // X publishes a completed prefix; Y retires slots via consumed under mutex.
     alignas(64) std::atomic<std::size_t> copy_completed{0};
-    // Single-writer prefixes for the optional atomic ring. Published descriptors
-    // stay immutable until X finishes and Y release-publishes their retirement.
+    // Single-writer prefixes for the optional atomic ring. X alone may append a
+    // padding copy after publication. Y releases the slot after completion.
     alignas(64) std::atomic<std::size_t> published{0};
     alignas(64) std::atomic<std::size_t> retired{0};
     std::mutex mutex;
@@ -289,6 +305,7 @@ public:
 
 constexpr uint64_t kLocalIterationSyncMagic = 0x52444d415053594eULL;  // "RDMAPSyn"
 constexpr uint32_t kLocalIterationSyncVersion = 7;
+constexpr uint32_t kLocalIterationSyncPaddingVersion = 8;
 constexpr uint64_t kNvlinkForwardNotificationMagic = 0x52444d414e464e51ULL;  // "RDMANFNQ"
 constexpr uint32_t kNvlinkForwardNotificationVersion = 6;
 constexpr uint32_t kNvlinkForwardRoundRobinFlag = 1U;
@@ -2301,7 +2318,7 @@ Proxy::LocalIterationSyncSlot* Proxy::local_iteration_sync_slot(int gpu_index) c
     auto* base = reinterpret_cast<char*>(local_iteration_sync_header_);
     return reinterpret_cast<LocalIterationSyncSlot*>(
         base + sizeof(LocalIterationSyncHeader) +
-        static_cast<std::size_t>(gpu_index) * sizeof(LocalIterationSyncSlot));
+        static_cast<std::size_t>(gpu_index) * local_iteration_sync_header_->slot_bytes);
 }
 
 void Proxy::initialize_local_iteration_sync() {
@@ -2313,8 +2330,11 @@ void Proxy::initialize_local_iteration_sync() {
 
 #if defined(__unix__) || defined(__APPLE__)
     local_iteration_sync_name_ = local_iteration_sync_shm_name();
+    const auto padding = config_.nvlink_forward_prepared_first_two_batch_padding_enabled;
+    const auto version = padding ? kLocalIterationSyncPaddingVersion : kLocalIterationSyncVersion;
+    const auto slot_bytes = sizeof(LocalIterationSyncSlot) + (padding ? sizeof(LocalForwardPaddingSlot) : 0);
     local_iteration_sync_size_ = sizeof(LocalIterationSyncHeader) +
-        static_cast<std::size_t>(config_.num_gpus_per_node) * sizeof(LocalIterationSyncSlot);
+        static_cast<std::size_t>(config_.num_gpus_per_node) * slot_bytes;
 
     bool created = false;
     int fd = shm_open(local_iteration_sync_name_.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -2322,6 +2342,7 @@ void Proxy::initialize_local_iteration_sync() {
         created = true;
         if (ftruncate(fd, static_cast<off_t>(local_iteration_sync_size_)) != 0) {
             const auto error = errno;
+            shm_unlink(local_iteration_sync_name_.c_str());
             close(fd);
             throw std::runtime_error("failed to size local iteration shared memory " +
                                      local_iteration_sync_name_ + ": errno=" + std::to_string(error));
@@ -2348,6 +2369,11 @@ void Proxy::initialize_local_iteration_sync() {
                                      local_iteration_sync_name_ + ": errno=" + std::to_string(error));
         }
         if (st.st_size >= static_cast<off_t>(local_iteration_sync_size_)) break;
+        if (st.st_size != 0) {
+            close(fd);
+            throw std::runtime_error("local iteration shared memory size mismatch; check the GPU count, "
+                                     "forwarding padding setting and run ID across local ranks");
+        }
         if (std::chrono::steady_clock::now() >= deadline) {
             close(fd);
             throw std::runtime_error("timed out waiting for local iteration shared memory sizing: " +
@@ -2365,6 +2391,7 @@ void Proxy::initialize_local_iteration_sync() {
         0);
     if (mapping == MAP_FAILED) {
         const auto error = errno;
+        if (created) shm_unlink(local_iteration_sync_name_.c_str());
         close(fd);
         throw std::runtime_error("failed to map local iteration shared memory " +
                                  local_iteration_sync_name_ + ": errno=" + std::to_string(error));
@@ -2374,11 +2401,11 @@ void Proxy::initialize_local_iteration_sync() {
     if (created) {
         std::memset(mapping, 0, local_iteration_sync_size_);
         header->magic = kLocalIterationSyncMagic;
-        header->version = kLocalIterationSyncVersion;
+        header->version = version;
         header->node_rank = config_.node_rank;
         header->num_gpus_per_node = static_cast<uint32_t>(config_.num_gpus_per_node);
         header->header_bytes = static_cast<uint32_t>(sizeof(LocalIterationSyncHeader));
-        header->slot_bytes = static_cast<uint32_t>(sizeof(LocalIterationSyncSlot));
+        header->slot_bytes = static_cast<uint32_t>(slot_bytes);
         atomic_store_u32(&header->initialized, 1);
     } else {
         while (atomic_load_u32(&header->initialized) != 1) {
@@ -2391,11 +2418,11 @@ void Proxy::initialize_local_iteration_sync() {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (header->magic != kLocalIterationSyncMagic ||
-            header->version != kLocalIterationSyncVersion ||
+            header->version != version ||
             header->node_rank != config_.node_rank ||
             header->num_gpus_per_node != static_cast<uint32_t>(config_.num_gpus_per_node) ||
             header->header_bytes != sizeof(LocalIterationSyncHeader) ||
-            header->slot_bytes != sizeof(LocalIterationSyncSlot)) {
+            header->slot_bytes != slot_bytes) {
             munmap(mapping, local_iteration_sync_size_);
             close(fd);
             throw std::runtime_error("local iteration shared memory metadata mismatch for " +
@@ -2428,6 +2455,11 @@ void Proxy::initialize_local_iteration_sync() {
         atomic_store_u64(&arrival.round, 0);
         atomic_store_u64(&arrival.iteration, 0);
     }
+    if (padding) {
+        auto* sizes = reinterpret_cast<LocalForwardPaddingSlot*>(slot + 1);
+        for (auto& phase : sizes->rounds)
+            for (auto& round : phase) atomic_store_u64(&round.epoch, 0);
+    }
     atomic_store_i32(&slot->pid, current_process_id());
 
     RDMA_PROXY_LOG_DEBUG("mapped local iteration shared memory local_rank=", config_.node_rank,
@@ -2443,15 +2475,13 @@ void Proxy::initialize_local_iteration_sync() {
 void Proxy::release_local_iteration_sync() {
 #if defined(__unix__) || defined(__APPLE__)
     if (local_iteration_sync_header_) {
+        shm_unlink(local_iteration_sync_name_.c_str());
         munmap(local_iteration_sync_header_, local_iteration_sync_size_);
         local_iteration_sync_header_ = nullptr;
     }
     if (local_iteration_sync_fd_ >= 0) {
         close(local_iteration_sync_fd_);
         local_iteration_sync_fd_ = -1;
-    }
-    if (!local_iteration_sync_name_.empty()) {
-        shm_unlink(local_iteration_sync_name_.c_str());
     }
     local_iteration_sync_size_ = 0;
     local_iteration_sync_name_.clear();
@@ -4044,11 +4074,16 @@ void Proxy::synchronize_local_iteration_phase(const std::string& phase, uint64_t
 
 std::size_t Proxy::synchronize_prepared_nvlink_batch_start(
     LocalNvlinkBatchSyncPhase phase, uint64_t iteration,
-    uint64_t batch_round, std::size_t batch_chunks, int lane) const {
+    uint64_t batch_round, std::size_t batch_chunks, int lane,
+    ForwardPaddingBytes* padding, bool compute_padding) const {
     const auto phase_index = lane < 0 ? static_cast<std::size_t>(phase) : 2 + lane;
     const auto marker = iteration + 1;
     auto* local = local_iteration_sync_slot(config_.local_gpu_index);
     auto& arrival = local->prepared_arrivals[phase_index];
+    const auto padding_record = [&](LocalIterationSyncSlot* slot) -> LocalForwardPaddingSlot::Round& {
+        const auto round = lane < 0 ? batch_round - 1 : 2 * (batch_round - 1) + lane;
+        return reinterpret_cast<LocalForwardPaddingSlot*>(slot + 1)->rounds[static_cast<std::size_t>(phase)][round];
+    };
     const bool diagnostics = RDMA_PROXY_HAVE_CUDA && config_.nvlink_forward_prepared_nvtx_enabled;
     uint64_t error_lock_acquire_ns = 0;
 #if RDMA_PROXY_HAVE_CUDA
@@ -4070,6 +4105,14 @@ std::size_t Proxy::synchronize_prepared_nvlink_batch_start(
     // only increase; a later iteration also proves arrival at every old round.
     {
         ScopedPreparedRange publication(diagnostics, "nvlink_prepared/barrier_publish_arrival");
+        if (padding) {
+            // Only rounds 1 and 2 publish here. Between iterations either
+            // the notification drain or the local iteration barrier retires
+            // every reader before these records can be reused.
+            auto& record = padding_record(local);
+            record.bytes = *padding;
+            atomic_store_u64(&record.epoch, marker);
+        }
         atomic_store_u64(&arrival.round, batch_round);
         atomic_store_u64(&arrival.iteration, marker);
 #if RDMA_PROXY_HAVE_CUDA
@@ -4127,6 +4170,19 @@ std::size_t Proxy::synchronize_prepared_nvlink_batch_start(
             break;
         }
         if (complete) {
+            if (padding && compute_padding) {
+                auto maxima = *padding;
+                for (int gpu = 0; gpu < config_.num_gpus_per_node; ++gpu) {
+                    const auto& record = padding_record(local_iteration_sync_slot(gpu));
+                    // A sender may have finished after publishing this round,
+                    // or retired before it had a batch for this round at all.
+                    if (atomic_load_u64(&record.epoch) != marker) continue;
+                    for (int d = 0; d < config_.num_gpus_per_node - 2; ++d)
+                        maxima[d] = std::max(maxima[d], record.bytes[d]);
+                }
+                for (int d = 0; d < config_.num_gpus_per_node - 2; ++d)
+                    (*padding)[d] = maxima[d] - (*padding)[d];
+            }
 #if RDMA_PROXY_HAVE_CUDA
             if (diagnostics) {
                 char summary[384];
@@ -5671,7 +5727,8 @@ void Proxy::issue_local_router_forwarding_batch(
     uint64_t iteration,
     std::size_t batch_index_in_iteration,
     std::size_t batch_start_token,
-    std::size_t batch_tokens) {
+    std::size_t batch_tokens,
+    const ForwardPaddingBytes* padding) {
     std::lock_guard<std::mutex> stream_lock(forwarding_stream_mutex_);
     if (!local_router_staging_buffer_ || !local_router_staging_buffer_->ptr) {
         throw std::runtime_error("local router staging buffer is not initialized");
@@ -5763,6 +5820,8 @@ void Proxy::issue_local_router_forwarding_batch(
         }
         flush_run();
         local_router_next_destination_token_[destination_index] += routed_tokens;
+        if (padding && destination_index + 1 < forwarding_destinations_.size() && (*padding)[destination_index])
+            copies.push_back(forward_padding_copy(destination_index, (*padding)[destination_index]));
         if (copies.empty()) continue;
 
         const auto bytes = routed_tokens * token_bytes;
@@ -5773,7 +5832,7 @@ void Proxy::issue_local_router_forwarding_batch(
             config_.nvlink_forward_use_batch_api,
             config_.mock_mode);
 
-        if (config_.nvlink_forward_completion_notifications_enabled) {
+        if (routed_tokens && config_.nvlink_forward_completion_notifications_enabled) {
             NvlinkForwardNotification notification;
             notification.iteration = iteration;
             notification.batch_index = batch_index_in_iteration;
@@ -5809,6 +5868,7 @@ void Proxy::issue_local_router_forwarding_batch(
     auto& stats = forwarding_iteration_stats_[static_cast<std::size_t>(iteration)];
     ++stats.batch_count;
     stats.total_bytes += batch_bytes;
+    if (padding) stats.padding_bytes += std::accumulate(padding->begin(), padding->end(), uint64_t{0});
     if (batch_bytes != 0) {
         ++stats.bandwidth_sample_count;
         stats.total_seconds += batch_seconds;
@@ -5916,12 +5976,27 @@ void Proxy::process_local_router_forwarding_iteration(uint64_t iteration) {
                 config_.nvlink_forward_preparation_enabled ?
                     prepared_batch_chunk_limit(config_, batch_index) : config_.nvlink_forward_max_threshold_chunks,
                 local_router_forwarding_chunks_.size() - next_chunk);
-            batch_chunks = synchronize_local_nvlink_batch_start(
-                LocalNvlinkBatchSyncPhase::kLocalInputStaging,
-                iteration,
-                batch_index,
-                batch_index + 1,
-                batch_chunks);
+            ForwardPaddingBytes padding{};
+            const bool pad = config_.nvlink_forward_prepared_first_two_batch_padding_enabled &&
+                             batch_index < 2 && prepared_forwarding_->padding_source;
+            if (pad) {
+                // The coordinator builds its copy lists one destination at a
+                // time. Count these two rounds before entering their barrier.
+                const auto routes = local_forwarding_masks();
+                const auto first = local_router_forwarding_chunks_[next_chunk].start_token;
+                const auto& last = local_router_forwarding_chunks_[next_chunk + batch_chunks - 1];
+                const auto row_bytes = config_.token_dimension * dtype_size(config_.dtype);
+                for (std::size_t d = 0; d < prepared_forwarding_->padding_destinations.size(); ++d) {
+                    const auto mask = routing_column_mask(d);
+                    for (auto row = first; row < last.start_token + last.num_tokens; ++row)
+                        if (routes[row] & mask) padding[d] += row_bytes;
+                }
+                batch_chunks = synchronize_prepared_nvlink_batch_start(LocalNvlinkBatchSyncPhase::kLocalInputStaging,
+                    iteration, batch_index + 1, batch_chunks, -1, &padding);
+            } else {
+                batch_chunks = synchronize_local_nvlink_batch_start(LocalNvlinkBatchSyncPhase::kLocalInputStaging,
+                    iteration, batch_index, batch_index + 1, batch_chunks);
+            }
             if (batch_chunks == 0 ||
                 batch_chunks > local_router_forwarding_chunks_.size() - next_chunk) {
                 throw std::runtime_error(
@@ -5937,7 +6012,8 @@ void Proxy::process_local_router_forwarding_iteration(uint64_t iteration) {
                 iteration,
                 batch_index,
                 batch_start_token,
-                batch_end_token - batch_start_token);
+                batch_end_token - batch_start_token,
+                pad ? &padding : nullptr);
             next_chunk += batch_chunks;
             ++batch_index;
         }
@@ -5986,13 +6062,28 @@ void Proxy::initialize_prepared_forwarding() {
         max_tokens = std::max(max_tokens, local_forwarding_masks().size());
     const auto max_batch_chunks = std::max(config_.nvlink_forward_prepared_batch_chunks,
                                            config_.nvlink_forward_prepared_first_two_batch_chunks);
+    if (config_.nvlink_forward_prepared_first_two_batch_padding_enabled && forwarding_destinations_.size() > 1) {
+        // A peer with fewer local batches can still need padding in the first
+        // remote round while another peer is already sending regular batches.
+        const auto chunks = config_.router_local_input_staging_enabled && !peers_.empty() ?
+            max_batch_chunks : prepared_batch_chunk_limit(config_, 0);
+        const auto rows = std::min(config_.num_tokens, chunks * config_.tokens_per_chunk);
+        state.padding_capacity = checked_multiply(rows, checked_multiply(config_.token_dimension,
+            dtype_size(config_.dtype), "forwarding row bytes"), "forwarding padding capacity");
+        state.padding_source = allocate_cuda_forward_padding(config_.cuda_device_id, state.padding_capacity,
+                                                             config_.mock_mode);
+        for (std::size_t d = 0; d + 1 < forwarding_destinations_.size(); ++d)
+            state.padding_destinations.push_back(allocate_cuda_forward_padding(
+                forwarding_destinations_[d].cuda_device_id, state.padding_capacity, config_.mock_mode));
+    }
     max_tokens = std::min(max_tokens, max_batch_chunks * config_.tokens_per_chunk);
     // A selected/unselected alternating sequence maximizes consecutive runs.
     const auto max_segments = max_tokens / 2 + max_tokens % 2;
     auto reserve = [&](std::vector<PreparedForwardingBatch>& slots) {
         for (auto& slot : slots) {
             slot.destinations.resize(forwarding_destinations_.size());
-            for (auto& destination : slot.destinations) destination.reserve(max_segments);
+            for (auto& destination : slot.destinations)
+                destination.reserve(max_segments + (state.padding_source ? 1 : 0));
         }
     };
     reserve(state.slots);
@@ -6000,14 +6091,43 @@ void Proxy::initialize_prepared_forwarding() {
 }
 
 std::size_t Proxy::initial_batches_used_by_local_staging(uint64_t iteration) const {
-    const auto initial = config_.nvlink_forward_prepared_first_two_batch_chunks;
-    if (!initial || !config_.router_local_input_staging_enabled) return 0;
+    if (!config_.router_local_input_staging_enabled ||
+        (!config_.nvlink_forward_prepared_first_two_batch_chunks &&
+         !config_.nvlink_forward_prepared_first_two_batch_padding_enabled)) return 0;
     // Remote descriptors can be built while the coordinator is still copying local rows.
     // Count the first two nonempty local batches from the published route.
     const auto chunks = prepared_forwarding_->staging.epoch == iteration + 1 ?
         prepared_forwarding_->staging_chunks : local_router_forwarding_chunks_.size();
     if (!chunks) return 0;
-    return chunks <= initial ? 1 : 2;
+    return chunks <= prepared_batch_chunk_limit(config_, 0) ? 1 : 2;
+}
+
+CudaForwardCopy Proxy::forward_padding_copy(std::size_t slot, std::size_t bytes) const {
+    const auto& state = *prepared_forwarding_;
+    if (bytes > state.padding_capacity)
+        throw std::runtime_error("forwarding padding exceeds scratch capacity; check peer batch settings");
+    return {state.padding_destinations.at(slot).get(), state.padding_source.get(), bytes};
+}
+
+void Proxy::synchronize_prepared_forwarding_batch(PreparedForwardingBatch& batch,
+                                                   uint64_t phase_round, int lane) const {
+    if (!config_.nvlink_forward_local_batch_sync_enabled || config_.num_gpus_per_node <= 1) return;
+    if (!local_iteration_sync_header_) throw std::runtime_error("prepared batch barrier requires local shared memory");
+    const auto phase = batch.local_source ? LocalNvlinkBatchSyncPhase::kLocalInputStaging :
+                                            LocalNvlinkBatchSyncPhase::kRemoteForwarding;
+    const auto barrier_round = lane < 0 ? phase_round : batch.lane_round;
+    const bool exchange_sizes = prepared_forwarding_->padding_source && phase_round <= 2;
+    const bool pad = exchange_sizes && (batch.local_source ||
+        initial_batches_used_by_local_staging(batch.iteration) + phase_round <= 2);
+    const auto chunks = synchronize_prepared_nvlink_batch_start(phase, batch.iteration, barrier_round,
+        batch.chunk_count, lane, exchange_sizes ? &batch.slot_bytes : nullptr, pad);
+    if (!pad || !chunks) return;
+    for (std::size_t d = 0; d < prepared_forwarding_->padding_destinations.size(); ++d) {
+        if (batch.slot_bytes[d] == 0) continue;
+        const auto copy = forward_padding_copy(d, batch.slot_bytes[d]);
+        batch.destinations[d].append(copy.dst, copy.src, copy.bytes);
+        batch.padding_bytes += copy.bytes;
+    }
 }
 
 void Proxy::prepare_forwarding_batch(
@@ -6019,6 +6139,7 @@ void Proxy::prepare_forwarding_batch(
     const bool packed_staging = local && prepared_forwarding_->staging.epoch == iteration + 1;
     const auto total_chunks = packed_staging ? prepared_forwarding_->staging_chunks : chunks.size();
     batch.local_source = local;
+    batch.padding_bytes = 0;
     batch.local_phase_end = local && first_chunk + chunk_count == total_chunks;
     // Empty local sources still retire a phase marker, releasing other proxies' barriers.
     if (local && total_chunks == 0) {
@@ -6128,6 +6249,8 @@ void Proxy::prepare_forwarding_batch(
         }
         destination_cursors[d] += selected;
         batch.bytes += selected * token_bytes;
+        if (config_.nvlink_forward_prepared_first_two_batch_padding_enabled && d + 1 < batch.destinations.size())
+            batch.slot_bytes[d] = selected * token_bytes;
         if (selected != 0) notify(destination.gpu_index, destination_start, selected, base, 0);
     }
     complete_forwarding_round_records(batch.notifications.data(), batch.notification_count,
@@ -6430,8 +6553,7 @@ void Proxy::prepared_forwarding_loop() {
         setup.end();
         // Start-only in this mode: the immutable prepared range is never shrunk.
         ScopedPreparedRange barrier(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/local_batch_barrier");
-        synchronize_local_nvlink_batch_start(LocalNvlinkBatchSyncPhase::kRemoteForwarding,
-            batch->iteration, batch->batch_index, ++round, batch->chunk_count);
+        synchronize_prepared_forwarding_batch(*batch, ++round);
         barrier.end();
         const auto start = std::chrono::steady_clock::now();
         {
@@ -6466,6 +6588,7 @@ void Proxy::prepared_forwarding_loop() {
             auto& stats = forwarding_iteration_stats_.at(batch->iteration);
             ++stats.batch_count;
             stats.total_bytes += batch->bytes;
+            stats.padding_bytes += batch->padding_bytes;
             if (batch->bytes != 0) {
                 ++stats.bandwidth_sample_count;
                 stats.total_seconds += seconds;
@@ -6482,7 +6605,7 @@ void Proxy::prepared_forwarding_loop() {
             RDMA_PROXY_LOG_INFO("nvlink_forward_prepared_batch_complete iteration=", batch->iteration,
                 " peer_rank=", peers_[batch->peer_index].peer_rank,
                 " batch=", batch->batch_index, " chunks=", batch->chunk_count,
-                " bytes=", batch->bytes);
+                " bytes=", batch->bytes, " padding_bytes=", batch->padding_bytes);
         }
         logging.end();
         ScopedPreparedRange release(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/release_slot");
@@ -6566,11 +6689,7 @@ void Proxy::submit_forwarding_loop() {
         // Start-only in this mode: the immutable prepared range is never shrunk.
         ScopedPreparedRange barrier(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/local_batch_barrier");
         if (!batch->local_source || batch->chunk_count != 0) {
-            synchronize_local_nvlink_batch_start(
-                batch->local_source ? LocalNvlinkBatchSyncPhase::kLocalInputStaging :
-                                      LocalNvlinkBatchSyncPhase::kRemoteForwarding,
-                batch->iteration, batch->batch_index,
-                batch->local_source ? batch->batch_index + 1 : ++round, batch->chunk_count);
+            synchronize_prepared_forwarding_batch(*batch, batch->local_source ? batch->batch_index + 1 : ++round);
         }
         barrier.end();
         if (cancelled()) return;
@@ -6651,6 +6770,7 @@ void Proxy::epilogue_forwarding_loop() {
             auto& stats = forwarding_iteration_stats_.at(batch->iteration);
             if (!batch->local_source || batch->chunk_count != 0) ++stats.batch_count;
             stats.total_bytes += batch->bytes;
+            stats.padding_bytes += batch->padding_bytes;
             if (batch->bytes != 0) {
                 ++stats.bandwidth_sample_count;
                 stats.total_seconds += seconds;
@@ -6668,7 +6788,7 @@ void Proxy::epilogue_forwarding_loop() {
             RDMA_PROXY_LOG_INFO("nvlink_forward_prepared_batch_complete iteration=", batch->iteration,
                 " peer_rank=", batch->local_source ? config_.node_rank : peers_[batch->peer_index].peer_rank,
                 " batch=", batch->batch_index, " chunks=", batch->chunk_count,
-                " bytes=", batch->bytes);
+                " bytes=", batch->bytes, " padding_bytes=", batch->padding_bytes);
         }
         logging.end();
         if (batch->local_phase_end) {
@@ -6738,11 +6858,7 @@ void Proxy::ping_pong2_forwarding_loop(int lane) {
             if (cancelled()) return;
         }
         ScopedPreparedRange barrier(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/local_batch_barrier");
-        if (config_.nvlink_forward_local_batch_sync_enabled && config_.num_gpus_per_node > 1) {
-            if (!local_iteration_sync_header_) throw std::runtime_error("ping-pong2 barrier requires local shared memory");
-            synchronize_prepared_nvlink_batch_start(LocalNvlinkBatchSyncPhase::kRemoteForwarding,
-                batch->iteration, batch->lane_round, batch->chunk_count, lane);
-        }
+        synchronize_prepared_forwarding_batch(*batch, 2 * (batch->lane_round - 1) + lane + 1, lane);
         barrier.end();
         const auto start = std::chrono::steady_clock::now();
         std::chrono::steady_clock::time_point copy_end;
@@ -6788,6 +6904,7 @@ void Proxy::ping_pong2_forwarding_loop(int lane) {
             auto& stats = forwarding_iteration_stats_.at(batch->iteration);
             ++stats.batch_count;
             stats.total_bytes += batch->bytes;
+            stats.padding_bytes += batch->padding_bytes;
             if (batch->bytes != 0) {
                 ++stats.bandwidth_sample_count;
                 stats.total_seconds += seconds;
@@ -6804,7 +6921,7 @@ void Proxy::ping_pong2_forwarding_loop(int lane) {
             RDMA_PROXY_LOG_INFO("nvlink_forward_prepared_batch_complete iteration=", batch->iteration,
                 " peer_rank=", peers_[batch->peer_index].peer_rank,
                 " batch=", batch->batch_index, " chunks=", batch->chunk_count,
-                " bytes=", batch->bytes);
+                " bytes=", batch->bytes, " padding_bytes=", batch->padding_bytes);
         }
         logging.end();
         ScopedPreparedRange release(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/release_slot");
@@ -7646,6 +7763,7 @@ void Proxy::wait_for_forwarding_iteration(uint64_t iteration) {
                                     " empty_bandwidth_sample_count=",
                                         stats.batch_count - stats.bandwidth_sample_count,
                                     " synchronized_batch_bytes=", stats.total_bytes,
+                                    " synchronized_padding_bytes=", stats.padding_bytes,
                                     " average_batch_bandwidth_GBps=", std::fixed, std::setprecision(3),
                                         avg_batch_gbytes_per_sec,
                                     " average_batch_bandwidth_gbps=", std::fixed, std::setprecision(3),

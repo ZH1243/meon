@@ -10,6 +10,7 @@
 #include "rdma_context.hpp"
 #include "router_routing.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -214,6 +215,7 @@ private:
         std::size_t batch_count{0};
         std::size_t bandwidth_sample_count{0};
         std::size_t total_bytes{0};
+        std::size_t padding_bytes{0};
         double total_seconds{0.0};
         double sum_batch_bandwidth_gbytes_per_sec{0.0};
         double sum_batch_bandwidth_gbits_per_sec{0.0};
@@ -229,6 +231,8 @@ private:
 
     struct LocalIterationSyncHeader;
     struct LocalIterationSyncSlot;
+    using ForwardPaddingBytes = std::array<uint64_t, 6>; // All cyclic slots before the final peer.
+    struct LocalForwardPaddingSlot;
     enum class LocalNvlinkBatchSyncPhase : uint64_t {
         kLocalInputStaging,
         kRemoteForwarding,
@@ -258,6 +262,9 @@ private:
     struct PreparedForwardingState;
     void initialize_prepared_forwarding();
     std::size_t initial_batches_used_by_local_staging(uint64_t iteration) const;
+    void synchronize_prepared_forwarding_batch(PreparedForwardingBatch& batch,
+                                               uint64_t phase_round, int lane = -1) const;
+    CudaForwardCopy forward_padding_copy(std::size_t slot, std::size_t bytes) const;
     void prepare_forwarding_batch(PreparedForwardingBatch& batch, std::size_t peer_index,
                                  uint64_t iteration, PreparedBatchCursor cursor, std::size_t chunks);
     bool publish_prepared_forwarding_batch(uint64_t iteration, std::size_t peer_index,
@@ -339,7 +346,8 @@ private:
     void flush_nvlink_forward_notification_log_queue();
     std::size_t synchronize_prepared_nvlink_batch_start(
         LocalNvlinkBatchSyncPhase phase, uint64_t iteration,
-        uint64_t batch_round, std::size_t batch_chunks, int lane = -1) const;
+        uint64_t batch_round, std::size_t batch_chunks, int lane = -1,
+        ForwardPaddingBytes* padding = nullptr, bool compute_padding = true) const;
     std::size_t synchronize_local_nvlink_batch_start(
         LocalNvlinkBatchSyncPhase phase,
         uint64_t iteration,
@@ -441,7 +449,8 @@ private:
         uint64_t iteration,
         std::size_t batch_index_in_iteration,
         std::size_t batch_start_token,
-        std::size_t batch_tokens);
+        std::size_t batch_tokens,
+        const ForwardPaddingBytes* padding = nullptr);
     void process_local_router_forwarding_iteration(uint64_t iteration);
     void request_local_router_input_ready(uint64_t iteration);
     bool consume_local_router_input_ready();

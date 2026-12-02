@@ -2727,6 +2727,7 @@ The list below covers common transport settings. The complete native field and o
 - `nvlink_forward_prepared_atomic_ring_enabled` (default `false`; requires submit/epilogue mode)
 - `nvlink_forward_prepared_batch_chunks`
 - `nvlink_forward_prepared_first_two_batch_chunks`
+- `nvlink_forward_prepared_first_two_batch_padding_enabled` (default `false`)
 - `nvlink_forward_prepared_queue_depth`
 - `nvlink_forward_prepared_nvtx_enabled`
 - `nvlink_forward_out_of_order_chunks_enabled`
@@ -2793,6 +2794,7 @@ and JSON configuration support these settings:
 | `nvlink_forward_preparation_enabled` | `false` | Enable CPU preparation on the readiness thread. |
 | `nvlink_forward_prepared_batch_chunks` | `0` | Regular chunk limit per batch. Set a positive value when enabling preparation. |
 | `nvlink_forward_prepared_first_two_batch_chunks` | `0` | Optional chunk limit for batches 0 and 1 of each sender's iteration. Zero uses the regular limit throughout. |
+| `nvlink_forward_prepared_first_two_batch_padding_enabled` | `false` | Equalize transfer sizes for the cyclic destinations before the last in each sender's first two batches. Requires local forward batch synchronization. |
 | `nvlink_forward_prepared_queue_depth` | `2` | Reusable slots per proxy, including the slot being submitted; minimum 2. |
 | `nvlink_forward_prepared_nvtx_enabled` | `false` | Enable detailed prepared forwarding/preparation NVTX ranges in CUDA builds. |
 
@@ -2866,6 +2868,34 @@ CUDA/GPUDirect behavior and performance require
 building and profiling on the remote Hopper systems. Compare identical fixed
 batch sizes when measuring preparation time, queue starvation, barrier time,
 submission gaps, and stream wait time.
+
+### Prepared forwarding padding
+
+Set `--nvlink_forward_prepared_first_two_batch_padding_enabled=true` on every
+rank to enable padding at the local batch-start barrier. On eight GPUs, slot
+`k` sends from GPU `g` to `(g + k) % 8`. In slots 1–6, each sender adds the
+difference between its useful byte count and the largest useful count for that
+slot in the same phase and round. A sender with zero useful bytes can issue a
+scratch-only copy. An empty source retires from that phase. The final slot
+and batches after the first two carry their useful payload only. With two GPUs
+the sole peer occupies the final slot.
+
+Local staging and RDMA share the two-batch allowance. If one sender runs out
+of local rows early, it can pad an opening RDMA-fed batch. All active senders
+contribute their actual useful sizes for that round, including senders that
+have already used their allowance. The option works with either configured
+opening chunk size or the inherited regular size.
+
+Each forwarder owns a read-only source allocation on its GPU and a private
+destination allocation on each padded peer GPU. Setup reserves enough space
+for a full opening batch. A run with both local and remote input uses the larger
+of the regular and opening limits so unequal local tails can meet in the remote
+phase. For the two-node BF16 example (7,168 features, 32 rows per chunk, 16/64
+chunks), the scratch allocations total 196 MiB per GPU across the node's
+processes. Copies share the useful payload's stream and completion boundary.
+Compaction cursors, notifications, gather readiness and returns count useful
+rows only. The iteration log reports useful `synchronized_batch_bytes` and
+extra `synchronized_padding_bytes` separately at info level.
 
 ### Profiling the prepared forwarding inter-batch gap
 
@@ -2971,10 +3001,11 @@ scripts/run_node0_torchrun.sh --communication-only \
 
 Run `run_node1_torchrun.sh` with the same options on node 1.
 
-Preparation publishes immutable copy arguments and notification records into one
-shared ring. X waits for local staging, enters the ordinary prepared batch-start
-barrier with the other local X threads, submits the copies on the forwarding
-stream, and calls `cudaStreamSynchronize`. Only successful synchronization permits
+Preparation publishes useful copy arguments and notification records into one
+shared ring. X waits for local staging and enters the prepared batch-start
+barrier with the other local X threads. With opening-batch padding enabled, X
+appends scratch copies in preallocated entries after the barrier. It submits the
+copies on the forwarding stream and calls `cudaStreamSynchronize`. Only successful synchronization permits
 X to publish an atomic completed-prefix count with release ordering. X then
 continues to the next batch without waiting for Y.
 

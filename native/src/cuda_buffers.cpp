@@ -3351,6 +3351,38 @@ void enable_cuda_peer_access(int cuda_device_id, int peer_cuda_device_id, bool m
 #endif
 }
 
+std::shared_ptr<void> allocate_cuda_forward_padding(int device, std::size_t bytes, bool mock_mode) {
+    if (mock_mode) return std::shared_ptr<void>(new uint8_t[bytes]{}, std::default_delete<uint8_t[]>());
+#if RDMA_PROXY_HAVE_CUDA
+    // Access to these peers is already enabled for the sending device. Each
+    // allocation belongs to this process, so no peer can outlive its owner.
+    int previous;
+    check_cuda(cudaGetDevice(&previous), "cudaGetDevice before padding allocation");
+    check_cuda(cudaSetDevice(device), "cudaSetDevice for padding allocation");
+    void* ptr = nullptr;
+    auto status = cudaMalloc(&ptr, bytes);
+    if (status == cudaSuccess) status = cudaMemset(ptr, 0, bytes);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(nullptr);
+    if (status != cudaSuccess && ptr) cudaFree(ptr);
+    const auto restored = cudaSetDevice(previous);
+    check_cuda(status, "initialize forwarding padding");
+    std::shared_ptr<void> storage(ptr, [device](void* allocation) {
+        int current = -1;
+        cudaGetDevice(&current);
+        const auto selected = cudaSetDevice(device);
+        const auto freed = selected == cudaSuccess ? cudaFree(allocation) : selected;
+        if (freed != cudaSuccess)
+            RDMA_PROXY_LOG_WARN("free forwarding padding: ", cudaGetErrorString(freed));
+        if (current >= 0 && current != device) cudaSetDevice(current);
+    });
+    check_cuda(restored, "restore device after padding allocation");
+    return storage;
+#else
+    (void)device;
+    throw std::runtime_error("CUDA forwarding padding requested without CUDA support");
+#endif
+}
+
 void CudaPreparedForwardBatch::reserve(std::size_t capacity) {
     dsts.reserve(capacity);
     srcs.reserve(capacity);

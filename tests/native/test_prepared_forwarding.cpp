@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -570,6 +571,7 @@ struct PreparedForwardingTestAccess {
             }
         }
         for (const auto& destination : source.forwarding_destinations_) {
+            if (destination.gpu_index != receiver.config_.local_gpu_index) continue;
             int imports = 0;
             for (const auto& mapped : destination.source_buffers) {
                 const auto& logical = receiver.cuda_buffers_.nvlink_receive_buffer_for_source(
@@ -718,6 +720,139 @@ struct PreparedForwardingTestAccess {
         }
     }
 
+    static void verify_padding(const std::vector<std::unique_ptr<Proxy>>& proxies, uint64_t iteration) {
+        const auto& config = proxies.front()->config_;
+        const auto gpus = proxies.size();
+        const auto row_bytes = config.token_dimension * dtype_size(config.dtype);
+        struct Round {
+            std::array<std::size_t, 6> useful{};
+            bool padded{false};
+        };
+        std::vector<std::array<Round, 4>> rounds(gpus); // Two local and two remote candidates.
+        std::array<std::array<std::size_t, 6>, 4> maxima{};
+        for (std::size_t g = 0; g < gpus; ++g) {
+            const auto& source = *proxies[g];
+            unsigned batches = 0;
+            for (int phase = 0; phase < 2; ++phase) {
+                const auto& masks = phase == 0 ? source.local_router_forwarding_routing_table_ :
+                                                 source.peers_.at(0).forwarding_routing_table;
+                std::size_t begin = 0;
+                for (int r = 2 * phase; r < 2 * phase + 2 && begin < masks.size(); ++r, ++batches) {
+                    auto& round = rounds[g][r];
+                    round.padded = batches < 2;
+                    const auto chunks = round.padded && config.nvlink_forward_prepared_first_two_batch_chunks ?
+                        config.nvlink_forward_prepared_first_two_batch_chunks : config.nvlink_forward_prepared_batch_chunks;
+                    const auto end = std::min(masks.size(), begin + chunks * config.tokens_per_chunk);
+                    for (std::size_t d = 0; d < gpus - 2; ++d) {
+                        for (auto row = begin; row < end; ++row)
+                            if (masks[row] & (0x80U >> d)) round.useful[d] += row_bytes;
+                        maxima[r][d] = std::max(maxima[r][d], round.useful[d]);
+                    }
+                    begin = end;
+                }
+            }
+        }
+        std::size_t node_padding = 0;
+        for (std::size_t g = 0; g < gpus; ++g) {
+            const auto& source = *proxies[g];
+            std::size_t expected = 0;
+            for (std::size_t d = 0; d < gpus - 2; ++d) {
+                std::size_t largest = 0;
+                for (std::size_t r = 0; r < maxima.size(); ++r) {
+                    if (!rounds[g][r].padded) continue;
+                    const auto delta = maxima[r][d] - rounds[g][r].useful[d];
+                    expected += delta;
+                    largest = std::max(largest, delta);
+                }
+                const auto capacity = config.nvlink_forward_prepared_batch_chunks * config.tokens_per_chunk * row_bytes;
+                const auto scratch = source.forward_padding_copy(d, capacity);
+                const auto* dst = static_cast<const uint8_t*>(scratch.dst);
+                if (largest > capacity ||
+                    !std::all_of(dst, dst + largest, [g](uint8_t x) { return x == g + 1; }) ||
+                    !std::all_of(dst + largest, dst + capacity, [](uint8_t x) { return x == 0xee; }))
+                    throw std::runtime_error("incorrect physical padding for cyclic destination");
+            }
+            if (source.forwarding_iteration_stats_.at(iteration).padding_bytes != expected)
+                throw std::runtime_error("incorrect padding across local and RDMA forwarding batches");
+            node_padding += expected;
+            for (std::size_t dest = 0; dest < gpus; ++dest)
+                if (dest != g) verify(*proxies[g], *proxies[dest], iteration);
+        }
+        if (!node_padding) throw std::runtime_error("fixture did not exercise forwarding padding");
+    }
+
+    static void test_first_two_padding(bool local_staging, bool unified) {
+        ProxyConfig c;
+        c.mock_mode = true;
+        c.fill_test_data = c.validate_data = false;
+        c.num_nodes = 2;
+        c.num_gpus_per_node = unified ? 8 : 4;
+        c.num_tokens = 95;
+        c.token_dimension = 8;
+        c.tokens_per_chunk = 2;
+        c.num_iterations = 2;
+        c.num_qps_per_peer = 2;
+        c.rdma_device_name = "mock0";
+        c.rdma_device_name2 = "mock1";
+        c.peers.push_back({1, "mock-peer", 18515});
+        c.router_routing_enabled = c.nvlink_forwarding_enabled = true;
+        c.router_num_experts = 2 * c.num_gpus_per_node;
+        c.router_top_k = 1;
+        c.sequential_peer_transfers = c.local_iteration_sync_enabled = true;
+        c.nvlink_forward_preparation_enabled = c.nvlink_forward_local_batch_sync_enabled = true;
+        c.nvlink_forward_synchronize_batches = true;
+        c.nvlink_forward_completion_notifications_enabled = unified || !local_staging;
+        if (c.nvlink_forward_completion_notifications_enabled)
+            c.nvlink_forward_notification_scheduling_mode = "complete_round";
+        c.nvlink_forward_prepared_batch_chunks = local_staging ? 30 : 5;
+        c.nvlink_forward_prepared_first_two_batch_chunks = unified ? 6 : local_staging ? 24 : 0;
+        c.nvlink_forward_prepared_first_two_batch_padding_enabled = true;
+        c.router_local_input_staging_enabled = local_staging;
+        c.nvlink_forward_ping_pong2_enabled = !local_staging;
+        c.nvlink_forward_local_staging_prepared_enabled = c.nvlink_forward_submit_epilogue_enabled = unified;
+        c.nvlink_forward_prepared_atomic_ring_enabled = c.router_pooled_up_gemm_enabled = unified;
+        c.local_iteration_sync_run_id = "test_padding_" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        c.nvlink_forward_exchange_dir = "/tmp/" + c.local_iteration_sync_run_id;
+        std::vector<std::unique_ptr<Proxy>> proxies;
+        for (int g = 0; g < c.num_gpus_per_node; ++g) {
+            c.local_gpu_index = c.cuda_device_id = g;
+            // 37 versus 51 local rows straddle the 48-row opening limit.
+            // Only the first pair still pads the first RDMA round.
+            if (local_staging && !unified) c.router_seed = g < 2 ? 256 : 1234;
+            validate_config(c);
+            proxies.push_back(std::make_unique<Proxy>(c));
+        }
+        auto parallel = [&](auto run) {
+            std::vector<std::future<void>> ranks;
+            for (auto& proxy : proxies) ranks.push_back(std::async(std::launch::async, run, std::ref(*proxy)));
+            for (auto& rank : ranks) rank.get();
+        };
+        parallel([](Proxy& p) { p.initialize(); });
+        try {
+            for (uint64_t i = 0; i < c.num_iterations; ++i) {
+                parallel([&](Proxy& p) {
+                    const auto bytes = c.tokens_per_chunk * c.nvlink_forward_prepared_batch_chunks *
+                                       c.token_dimension * dtype_size(c.dtype);
+                    for (int d = 0; d < c.num_gpus_per_node - 2; ++d) {
+                        const auto scratch = p.forward_padding_copy(d, bytes);
+                        std::memset(const_cast<void*>(scratch.src), p.config_.local_gpu_index + 1, bytes);
+                        std::memset(scratch.dst, 0xee, bytes);
+                    }
+                    fill_source(p, i);
+                    p.prepare_iteration_step(i);
+                    if (local_staging) fill_local_source(p, i);
+                    p.run_iteration_step(i);
+                });
+                verify_padding(proxies, i);
+            }
+        } catch (...) {
+            parallel([](Proxy& p) { p.shutdown(); });
+            throw;
+        }
+        parallel([](Proxy& p) { p.finish_run(); p.shutdown(); });
+    }
+
     static void fail(Proxy& proxy) { proxy.set_forwarding_error("injected prepared failure"); }
     static void invalidate_destination(Proxy& proxy) {
         for (auto& destination : proxy.forwarding_destinations_) {
@@ -731,6 +866,53 @@ int main(int argc, char** argv) {
     using namespace rdma_proxy;
     Logger::instance().set_level(LogLevel::kError);
     const std::string mode_arg = argc == 2 ? argv[1] : "";
+    if (mode_arg == "--padding-cuda") {
+#if RDMA_PROXY_HAVE_CUDA
+        int devices = 0, accessible = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 2) return 77;
+        auto check = [](cudaError_t rc) {
+            if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+        };
+        check(cudaDeviceCanAccessPeer(&accessible, 0, 1));
+        if (!accessible) return 77;
+        enable_cuda_peer_access(0, 1, false);
+        auto src = allocate_cuda_forward_padding(0, 32, false);
+        auto payload = allocate_cuda_forward_padding(1, 32, false);
+        auto scratch = allocate_cuda_forward_padding(1, 32, false);
+        int current = -1;
+        check(cudaGetDevice(&current));
+        if (current != 0) throw std::runtime_error("peer allocation changed the submission device");
+        cudaPointerAttributes attributes{};
+        check(cudaPointerGetAttributes(&attributes, scratch.get()));
+        if (attributes.device != 1) throw std::runtime_error("padding sink must reside on the peer");
+        check(cudaMemset(src.get(), 0x34, 32));
+        CudaPreparedForwardBatch batch;
+        batch.reserve(2);
+        batch.append(payload.get(), src.get(), 12);
+        batch.append(scratch.get(), static_cast<char*>(src.get()) + 12, 20);
+        launch_cuda_prepared_forward_batch_async(batch, nullptr, false);
+        check(cudaStreamSynchronize(nullptr));
+        check(cudaSetDevice(1));
+        auto verify = [&](const void* ptr, std::size_t written) {
+            std::array<uint8_t, 32> host{};
+            check(cudaMemcpy(host.data(), ptr, host.size(), cudaMemcpyDeviceToHost));
+            for (std::size_t j = 0; j < host.size(); ++j)
+                if (host[j] != (j < written ? 0x34 : 0))
+                    throw std::runtime_error("incorrect padded peer copy");
+        };
+        verify(payload.get(), 12);
+        verify(scratch.get(), 20);
+        return 0;
+#else
+        return 77;
+#endif
+    }
+    if (mode_arg == "--first-two-padding") {
+        PreparedForwardingTestAccess::test_first_two_padding(true, true);
+        PreparedForwardingTestAccess::test_first_two_padding(true, false);
+        PreparedForwardingTestAccess::test_first_two_padding(false, false);
+        return 0;
+    }
     if (mode_arg == "--early-local-ready" || mode_arg == "--complete-round") {
         PreparedForwardingTestAccess::test_early_local_ready(mode_arg == "--complete-round");
         std::cout << "test_early_local_ready passed\n";

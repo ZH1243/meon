@@ -415,6 +415,7 @@ int main(int argc, char** argv) {
     assert(!config.nvlink_forward_preparation_enabled);
     assert(config.nvlink_forward_prepared_batch_chunks == 0);
     assert(config.nvlink_forward_prepared_first_two_batch_chunks == 0);
+    assert(!config.nvlink_forward_prepared_first_two_batch_padding_enabled);
     assert(config.nvlink_forward_prepared_queue_depth == 2);
     auto prepared_config = ping_pong_config;
     prepared_config.nvlink_forward_ping_pong_enabled = false;
@@ -583,6 +584,24 @@ int main(int argc, char** argv) {
         "nvlink_forward_prepared_batch_chunks=17") != std::string::npos);
     assert(rdma_proxy::config_summary(parsed_prepared).find(
         "nvlink_forward_prepared_first_two_batch_chunks=5") != std::string::npos);
+    auto padding_args = std::vector<const char*>(std::begin(prepared_args), std::end(prepared_args));
+    padding_args.push_back("--nvlink_forward_local_batch_sync_enabled=true");
+    padding_args.push_back("--nvlink_forward_prepared_first_two_batch_padding_enabled=true");
+    const auto padded = rdma_proxy::load_config(static_cast<int>(padding_args.size()),
+                                                const_cast<char**>(padding_args.data()));
+    assert(padded.nvlink_forward_prepared_first_two_batch_padding_enabled);
+    assert(rdma_proxy::config_summary(padded).find(
+        "nvlink_forward_prepared_first_two_batch_padding_enabled=true") != std::string::npos);
+    for (bool prepared : {true, false}) {
+        auto bad = padded;
+        bad.nvlink_forward_preparation_enabled = prepared;
+        bad.nvlink_forward_ping_pong2_enabled = false;
+        bad.nvlink_forward_local_batch_sync_enabled = !prepared;
+        bool rejected = false;
+        try { rdma_proxy::validate_config(bad); }
+        catch (const std::runtime_error&) { rejected = true; }
+        assert(rejected);
+    }
     // Exercise the new CLI flag without replacing coverage of the old mode.
     std::vector<const char*> split_args(std::begin(prepared_args), std::end(prepared_args));
     split_args.push_back("--nvlink_forward_ping_pong2_enabled=false");
@@ -699,6 +718,8 @@ int main(int argc, char** argv) {
                        "nvlink_forward_submit_epilogue_enabled":true,
                        "nvlink_forward_prepared_atomic_ring_enabled":true,
                        "nvlink_forward_local_staging_prepared_enabled":true,
+                       "nvlink_forward_local_batch_sync_enabled":true,
+                       "nvlink_forward_prepared_first_two_batch_padding_enabled":true,
                        "router_local_input_staging_enabled":true,
                        "fill_test_data":false,
                        "nvlink_forward_completion_mode":"stream_query"})json";
@@ -710,6 +731,10 @@ int main(int argc, char** argv) {
     rdma_proxy::validate_config(json_split);
 
     assert(json_split.nvlink_forward_local_staging_prepared_enabled);
+    assert(json_split.nvlink_forward_prepared_first_two_batch_padding_enabled);
+    const char* no_padding[] = {"test_config", "--config", "submit_epilogue_config.json",
+                                "--nvlink_forward_prepared_first_two_batch_padding_enabled=false"};
+    assert(!rdma_proxy::load_config(4, const_cast<char**>(no_padding)).nvlink_forward_prepared_first_two_batch_padding_enabled);
     {
         std::ofstream json("return_notifications_config.json");
         json << R"json({"num_tokens":65, "token_dimension":8, "tokens_per_chunk":4,

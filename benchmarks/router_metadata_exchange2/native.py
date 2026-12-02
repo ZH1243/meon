@@ -78,6 +78,10 @@ class Proxy:
         for name, (args, result) in signatures.items():
             fn = getattr(self.lib, name)
             fn.argtypes, fn.restype = args, result
+        submit_forwarding = getattr(self.lib, "rme2_submit_with_local_forwarding", None)
+        if submit_forwarding is not None:
+            submit_forwarding.argtypes = [*self.lib.rme2_submit.argtypes, C.c_void_p, C.c_void_p, C.c_void_p]
+            submit_forwarding.restype = C.c_int
         if self.supports_device_indices():
             self.lib.rme2_enable_device_indices.argtypes = [C.c_void_p]
             self.lib.rme2_enable_device_indices.restype = C.c_int
@@ -191,11 +195,12 @@ class Proxy:
         plan.launch(stream)
         self.check(self.lib.rme2_staging_capture_end(self.handle))
 
-    def submit(self, iteration, plan, stream):
+    def submit(self, iteration, plan, stream, *, local_forwarding=()):
         route_pointers = ((plan.node_offsets.data_ptr(), plan.x3.data_ptr(), plan.x4.data_ptr())
                           if self.nodes == 2 else (None,) * 3)
-        self.check(self.lib.rme2_submit(self.handle, iteration, plan.expert_offsets.data_ptr(),
-                                       plan.expert_token_indices.data_ptr(), *route_pointers, stream.cuda_stream))
+        submit = self.lib.rme2_submit_with_local_forwarding if local_forwarding else self.lib.rme2_submit
+        self.check(submit(self.handle, iteration, plan.expert_offsets.data_ptr(),
+                          plan.expert_token_indices.data_ptr(), *route_pointers, stream.cuda_stream, *local_forwarding))
 
     def wait_stats(self):
         """Finish staging and return a caller-owned copy of the native counters."""

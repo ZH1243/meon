@@ -113,7 +113,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    fail_prepare=False, fail_up=False, fail_local=False, fail_bind=False, inactive_epoch=None,
                    inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False,
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
-                   fail_stats=False, fail_stream_entry=False, weighted_routes=False):
+                   fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -232,6 +232,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             def enable_handoff_trace(self):
                 test.assertTrue(trace_up_launch)
                 events.append(("enable-handoff-trace",))
+
+            def enable_native_forwarding(self):
+                events.append(("enable-native-forwarding",))
 
             def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
                         split_staging_wait=False, on_metadata_installed=None):
@@ -396,6 +399,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             device=lambda _: contextlib.nullcontext(), stream=use_stream, current_stream=current_stream,
             synchronize=lambda _: events.append(("device-sync",)), nvtx=SimpleNamespace(range=nvtx_range)))
         options = SimpleNamespace(pooled_up_gemm=False, weighted_contributions=weighted_routes,
+                                  benchmark_native_forwarding=benchmark_native_forwarding,
                                   down_projection2=scatter_publication is not None,
                                   cpu_scatter_preparation=scatter_publication is not None,
                                   cpu_scatter_publication=scatter_publication, down_n_tile_major_output=tile_major,
@@ -827,6 +831,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertNotIn(("cancel", 1), events)
                 self.assertIn(("close", False), events)
 
+    def test_native_forwarding_opt_out_keeps_the_split_compute_path(self):
+        events, _ = self.run_worker(compute=True, early=True, native_publication=True, metadata_before_staging=True,
+                                    benchmark_native_forwarding=False, rows_per_epoch=(1, 2))
+        self.assertNotIn(("enable-native-forwarding",), events)
+        self.assertIn(("release", 1), events)
+
     def test_split_staging_release_and_bind_order_on_both_threads(self):
         for thread in ("coordinator", "submission"):
             with self.subTest(thread=thread):
@@ -836,6 +846,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertEqual(output.count(f"metadata_before_staging=1 exchange_metadata_us=1.000 "
                                               f"up_gemm_bind_thread={thread}"), 4)
                 self.assertEqual(output.count("metadata_before_staging=0"), 1)
+                self.assertEqual(events.count(("enable-native-forwarding",)), 1)
+                self.assertLess(events.index(("install", 0)), events.index(("enable-native-forwarding",)))
+                self.assertLess(events.index(("enable-native-forwarding",)), events.index(("install", 1)))
                 self.assertEqual(events.count(("enter-stream", False, 42)), 4 if thread == "coordinator" else 0)
                 self.assertEqual(output.count("publication_state_us="), 3)  # Nonempty native routes.
                 self.assertEqual(output.count("compute_stream_entry_us="), 4 if thread == "submission" else 2)

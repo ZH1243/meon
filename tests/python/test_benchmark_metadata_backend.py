@@ -16,6 +16,8 @@ class ProviderTests(unittest.TestCase):
         p = backend.BenchmarkMetadataBackend.__new__(backend.BenchmarkMetadataBackend)
         p.handle = 3
         p.closed = p.failed = p.owns_group = p.exposed = p.connected = False
+        p.aborted = False
+        p.native_forwarding_submit = None
         p.next_iteration = 0
         p.weighted = False
         p.direct_weights = False
@@ -80,7 +82,7 @@ class ProviderTests(unittest.TestCase):
         p = self.provider()
         enable, check = MagicMock(return_value=0), MagicMock()
         p.session = SimpleNamespace(handle=123, lib=SimpleNamespace(), check=check)
-        p.wait_local_staging = p.wait_metadata = p.install_before_staging = p.device_indices = object()
+        p.wait_metadata = p.install_before_staging = p.device_indices = object()
         p.enable_handoff_trace()  # An older exchange still serves the normal wait.
         check.assert_not_called()
         p.session.lib.rme2_enable_metadata_handoff_trace = enable
@@ -88,7 +90,7 @@ class ProviderTests(unittest.TestCase):
         enable.assert_called_once_with(123)
         self.assertEqual((enable.argtypes, enable.restype), ([C.c_void_p], C.c_int))
         check.assert_called_once_with(0)
-        for missing in ("wait_local_staging", "device_indices"):
+        for missing in ("wait_metadata", "device_indices"):
             with self.subTest(missing=missing), patch.object(p, missing, None):
                 p.enable_handoff_trace()
         enable.assert_called_once()
@@ -454,11 +456,12 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.last_stats["a_idx_storage"], "exchange_device")
 
     def test_early_metadata_releases_staging_with_or_without_an_extents_callback(self):
-        failures = (None, "metadata", "forward", "install", "staging", "release")
-        for callback, event_handoff, failure in itertools.product((False, True), (False, True), failures):
-            if failure == "forward" and not event_handoff:
+        failures = (None, "metadata", "forward", "views", "install", "staging", "release")
+        modes = ("none", "caller", "exchange_worker")
+        for callback, handoff, failure in itertools.product((False, True), modes, failures):
+            if failure == "forward" and handoff != "caller":
                 continue
-            with self.subTest(callback=callback, event_handoff=event_handoff, failure=failure):
+            with self.subTest(callback=callback, handoff=handoff, failure=failure), patch.object(backend, "_RETAINED", []):
                 p = self.provider()
                 events = []
                 def step(name):
@@ -493,7 +496,7 @@ class ProviderTests(unittest.TestCase):
                     self.assertEqual(live, (42, 7))
                     step("bind")
                 p.wait_metadata, p.install_before_staging, p.complete_staging = wait_metadata, install, release
-                if event_handoff:
+                if handoff == "caller":
                     def wait_local(handle, sequence, output):
                         output._obj.epoch = sequence
                         output._obj.staging_event = 0xCAFE
@@ -504,10 +507,17 @@ class ProviderTests(unittest.TestCase):
                         return step("forward")
                     p.wait_local_staging, p.start_local_forwarding = wait_local, start_local
                     p.wait_metadata = MagicMock(side_effect=AssertionError("legacy wait"))
-                p.library = SimpleNamespace(rdma_proxy_get_routing_extents=extents)
+                p.library = SimpleNamespace(rdma_proxy_get_routing_extents=extents, rdma_proxy_last_error=MagicMock())
+                if handoff == "exchange_worker":
+                    if callback:
+                        p.wait_local_staging = MagicMock(side_effect=AssertionError("duplicate staging wait"))
+                    p.start_local_forwarding = MagicMock(side_effect=AssertionError("duplicate forwarding request"))
+                    p.session.lib = MagicMock()
+                    p.session.lib.rme2_abort.return_value = 0
+                    p.enable_native_forwarding()
                 options = {"on_metadata_installed": bind} if callback else {"split_staging_wait": True}
                 expected = ["metadata", "views", "install", "extents"]
-                if event_handoff:
+                if handoff == "caller":
                     expected.insert(1, "forward")
                 if callback:
                     p.torch = MagicMock()
@@ -533,9 +543,50 @@ class ProviderTests(unittest.TestCase):
                     self.assertEqual(stats["exchange_staging_elapsed_ns"], 50)
                     self.assertEqual(stats["install_elapsed_ns"], 20)
                     self.assertEqual(stats["rme2_stats"], {"native_ms": 1.0})
+                    self.assertEqual(stats["local_forwarding_handoff"], handoff)
                     self.assertIs(p.last_stats, stats)
                     self.assertEqual(events, [*expected, "stats"])
                     self.assertEqual(p.next_iteration, 2)
+                if handoff == "exchange_worker":
+                    p.session.submit.assert_called_once_with(2, p.plan, p.stream, local_forwarding=(
+                        p.handle, p.start_local_forwarding, p.library.rdma_proxy_last_error))
+                    if failure:
+                        p.session.lib.rme2_abort.assert_called_once_with(p.session.handle)
+                        self.assertIn(p, backend._RETAINED)
+                    else:
+                        p.session.lib.rme2_abort.assert_not_called()
+                else:
+                    p.session.submit.assert_called_once_with(2, p.plan, p.stream)
+
+    def test_native_forwarding_requires_the_optional_submit_and_abort_symbols(self):
+        for missing in ("rme2_submit_with_local_forwarding", "rme2_abort"):
+            with self.subTest(missing=missing):
+                p = self.provider()
+                p.wait_metadata = p.start_local_forwarding = p.install_before_staging = MagicMock()
+                p.device_indices = backend.BenchmarkDeviceIndices()
+                p.session = MagicMock()
+                delattr(p.session.lib, missing)
+                p.enable_native_forwarding()
+                self.assertIsNone(p.native_forwarding_submit)
+
+    def test_interrupted_submission_joins_native_forwarding_before_unwinding(self):
+        p = self.provider()
+        p.next_iteration, p.plan = 1, object()
+        p._generate = p._barrier = MagicMock()
+        p.stream, p.session = MagicMock(), MagicMock()
+        p.exposed = p.connected = True
+        p.wait_metadata = p.install_before_staging = MagicMock()
+        p.device_indices = backend.BenchmarkDeviceIndices()
+        p.native_forwarding_submit = MagicMock()
+        with patch.object(backend, "_RETAINED", []):
+            with self.assertRaises(KeyboardInterrupt):
+                p.prepare(1, split_staging_wait=True, on_exchange_submitted=MagicMock(side_effect=KeyboardInterrupt))
+            p.native_forwarding_submit.assert_called_once_with(2, p.plan, p.stream)
+            p.session.lib.rme2_abort.assert_called_once_with(p.session.handle)
+            self.assertIn(p, backend._RETAINED)
+            p.close(clean=False)
+            p.session.lib.rme2_abort.assert_called_once()
+            p.wait_metadata.assert_not_called()
 
     def test_split_statistics_belong_to_the_last_successful_epoch(self):
         p = self.provider()
@@ -624,6 +675,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_communication_only_installs_epoch_without_querying_compute_extents(self):
         p = self.provider()
+        p.native_forwarding_submit = MagicMock(side_effect=AssertionError("unsplit exchange armed forwarding"))
         p.plan, p.stream, p.session, p.library = object(), MagicMock(), MagicMock(), MagicMock()
         p._generate, p._barrier, p._install = MagicMock(), MagicMock(), MagicMock()
         record = object()
@@ -634,6 +686,8 @@ class ProviderTests(unittest.TestCase):
         p._barrier.assert_called_once_with()
         self.assertEqual(p.last_stats["release_barrier_ns"], 0)
         p._install.assert_called_once_with(0, record, None)
+        p.session.submit.assert_called_once_with(1, p.plan, p.stream)
+        self.assertEqual(p.last_stats["local_forwarding_handoff"], "none")
         p.library.rdma_proxy_get_routing_extents.assert_not_called()
 
     def test_failed_peer_disconnect_never_frees_export(self):

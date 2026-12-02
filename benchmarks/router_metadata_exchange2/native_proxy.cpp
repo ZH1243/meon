@@ -2,6 +2,7 @@
 #include "benchmark_route_views.hpp"
 #include "exchange.cuh"
 #include "iteration_trace.hpp"
+#include "local_forwarding_handoff.hpp"
 #include "metadata_view.hpp"
 #include "readback_progress.hpp"
 #include "epoch_barrier.hpp"
@@ -116,6 +117,7 @@ struct Rme2Proxy {
     const int32_t* source_r = nullptr;
     uint64_t metadata_ready_epoch = 0;
     uint64_t source_waited_epoch = 0;
+    rme2::LocalForwardingHandoff local_forwarding{};
     std::atomic<bool> trace_metadata_handoff{false};
     rme2::receiver::Result* receiver_results = nullptr;
     rme2::receiver::Result* mapped_receiver_results = nullptr;
@@ -665,12 +667,17 @@ struct Rme2Proxy {
                 if (source_r && staging_graph) {
                     {
                         std::lock_guard<std::mutex> lock(mutex);
+                        if (stopping.load()) return;
                         metadata_ready_epoch = sequence;
                         // A waiter can observe this epoch as soon as we unlock.
                         if (trace_metadata_handoff.load(std::memory_order_relaxed))
                             rdma_proxy::mark_iteration("meon/metadata/native_ready_published", sequence - 1);
                     }
                     changed.notify_all();
+                    if (local_forwarding.request) {
+                        const auto staging = rme2::local_staging_view(sequence, node, tokens, source_host, staging_end);
+                        local_forwarding.signal(staging, mutex, changed);
+                    }
                 }
                 // Drain any remaining gather tail. In serialized mode readback
                 // already observed this event; publication never waits on it.
@@ -1124,9 +1131,9 @@ extern "C" int rme2_capture_begin(Rme2Proxy* p, void* stream) { return capture_b
 extern "C" int rme2_capture_end(Rme2Proxy* p, int launch_barrier) { return capture_end(p, launch_barrier, false); }
 extern "C" int rme2_staging_capture_begin(Rme2Proxy* p, void* stream) { return capture_begin(p, stream, true); }
 extern "C" int rme2_staging_capture_end(Rme2Proxy* p) { return capture_end(p, 0, true); }
-extern "C" int rme2_submit(Rme2Proxy* p, uint64_t iteration, const int32_t* offsets,
-                           const int32_t* indices, const int32_t* node_offsets,
-                           const int32_t* x3, const uint8_t* x4, void* stream) {
+static int submit(Rme2Proxy* p, uint64_t iteration, const int32_t* offsets, const int32_t* indices,
+                  const int32_t* node_offsets, const int32_t* x3, const uint8_t* x4, void* stream,
+                  const rme2::LocalForwardingHandoff* forwarding) {
     return api([&] {
         require(p && offsets && indices && p->connected, "invalid submit arguments");
         require(p->nodes == 1 || (node_offsets && x3 && x4), "two-node submit requires x3/x4 metadata");
@@ -1134,8 +1141,13 @@ extern "C" int rme2_submit(Rme2Proxy* p, uint64_t iteration, const int32_t* offs
         if (p->nodes == 2) rme2::two::send_id(iteration, 0);
         std::lock_guard<std::mutex> lock(p->mutex);
         require(p->failure.empty(), p->failure.c_str());
+        require(!p->stopping.load(), "metadata submission cancelled");
         require(!p->pending && !p->done && !p->capturing && iteration == p->sequence + 1 && iteration != 0,
                 "submit requires prior wait and consecutive iterations starting at 1");
+        if (forwarding)
+            require(forwarding->payload && forwarding->request && forwarding->last_error &&
+                    p->nodes == 2 && iteration > 1 && p->source_r && p->staging_graph,
+                    "native forwarding requires a payload target and a refreshed two-node staging snapshot");
         require(!(p->d2h_after_local_staging || p->local_staging_after_d2h) || p->staging_graph,
                 "serialized staging/D2H requires a captured staging graph");
         check(cudaSetDevice(p->device), "select submit GPU");
@@ -1147,12 +1159,26 @@ extern "C" int rme2_submit(Rme2Proxy* p, uint64_t iteration, const int32_t* offs
         p->local_node_offsets = node_offsets; p->local_x3 = x3; p->local_x4 = x4;
         p->work_stream = s; p->sequence = iteration;
         if (!p->metadata_graph) p->submit_exchange(s);
+        p->local_forwarding = forwarding ? *forwarding : rme2::LocalForwardingHandoff{};
         p->pending = true;
         p->changed.notify_all();
     });
 }
+extern "C" int rme2_submit(Rme2Proxy* p, uint64_t iteration, const int32_t* offsets,
+                           const int32_t* indices, const int32_t* node_offsets,
+                           const int32_t* x3, const uint8_t* x4, void* stream) {
+    return submit(p, iteration, offsets, indices, node_offsets, x3, x4, stream, nullptr);
+}
+extern "C" int rme2_submit_with_local_forwarding(Rme2Proxy* p, uint64_t iteration, const int32_t* offsets,
+        const int32_t* indices, const int32_t* node_offsets, const int32_t* x3, const uint8_t* x4, void* stream,
+        RdmaProxyHandle* payload, Rme2RequestLocalForwarding request, Rme2PayloadLastError last_error) {
+    const rme2::LocalForwardingHandoff forwarding{payload, request, last_error};
+    return submit(p, iteration, offsets, indices, node_offsets, x3, x4, stream, &forwarding);
+}
 static void wait_metadata(Rme2Proxy* p, uint64_t iteration, RdmaProxyBenchmarkLocalStaging* staging) {
     require(p && iteration, "invalid metadata wait");
+    const bool trace = p->trace_metadata_handoff.load(std::memory_order_relaxed);
+    if (trace) rdma_proxy::mark_iteration("meon/metadata/native_wait_enter", iteration - 1);
     std::unique_lock<std::mutex> lock(p->mutex);
     require(p->source_r && p->staging_graph && p->sequence == iteration && (p->pending || p->done),
             "metadata wait requires a submitted staging and source snapshot generation");
@@ -1164,6 +1190,8 @@ static void wait_metadata(Rme2Proxy* p, uint64_t iteration, RdmaProxyBenchmarkLo
     if (staging)
         *staging = rme2::local_staging_view(iteration, p->node, p->tokens, p->source_host, p->staging_end);
     p->source_waited_epoch = iteration;
+    lock.unlock();
+    if (trace) rdma_proxy::mark_iteration("meon/metadata/native_wait_return", iteration - 1);
 }
 extern "C" int rme2_wait_metadata(Rme2Proxy* p, uint64_t iteration) {
     return api([&] { wait_metadata(p, iteration, nullptr); });
@@ -1180,10 +1208,7 @@ extern "C" int rme2_wait_metadata_local_staging(Rme2Proxy* p, uint64_t iteration
                                                RdmaProxyBenchmarkLocalStaging* staging) {
     return api([&] {
         require(staging && staging->struct_size >= sizeof(*staging), "invalid local staging output");
-        const bool trace = p && iteration && p->trace_metadata_handoff.load(std::memory_order_relaxed);
-        if (trace) rdma_proxy::mark_iteration("meon/metadata/native_wait_enter", iteration - 1);
         wait_metadata(p, iteration, staging);
-        if (trace) rdma_proxy::mark_iteration("meon/metadata/native_wait_return", iteration - 1);
     });
 }
 extern "C" int rme2_wait(Rme2Proxy* p, Rme2Stats* stats) {
@@ -1191,8 +1216,9 @@ extern "C" int rme2_wait(Rme2Proxy* p, Rme2Stats* stats) {
         require(p && stats, "null wait argument");
         std::unique_lock<std::mutex> lock(p->mutex);
         require(p->pending || p->done, "wait without submission");
-        p->changed.wait(lock, [&] { return p->done; });
+        p->changed.wait(lock, [&] { return p->done || p->stopping.load(); });
         require(p->failure.empty(), p->failure.c_str());
+        require(p->done, "metadata wait cancelled");
         *stats = p->stats; p->done = false;
         if (p->source_r) p->source_waited_epoch = p->sequence;
     });
@@ -1234,7 +1260,9 @@ extern "C" int rme2_benchmark_route_views(Rme2Proxy* p, uint64_t iteration,
         RdmaProxyBenchmarkHostRoute* host_route) {
     return api([&] {
         require(p && p->nodes == rme2::two::nodes, "benchmark route views require a two-node proxy");
-        std::lock_guard<std::mutex> lock(p->mutex);
+        std::unique_lock<std::mutex> lock(p->mutex);
+        if (p->local_forwarding.request && p->sequence == iteration && p->source_waited_epoch == iteration)
+            p->local_forwarding.wait(lock, p->changed, p->stopping, p->failure);
         const auto& snapshot = p->waited_source_snapshot(iteration);
         rme2::collect_benchmark_route_views(iteration, p->tokens, p->installed, p->installed_x3_x4,
                                            snapshot, sources, source_capacity, routing, host_route);

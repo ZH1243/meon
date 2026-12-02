@@ -2188,7 +2188,8 @@ def print_benchmark_routing(node, gpu, iteration, elapsed_ns, stats, up_submitte
           f"native_local_publication_growth={int(stats.get('native_local_publication_growth', False))} "
           f"metadata_before_staging={int(stats.get('metadata_before_staging', False))}{metadata_wait} "
           f"view_collection_us={stats['view_collection_elapsed_ns'] / 1000:.3f} "
-          f"route_view_mode={stats['route_view_mode']}",
+          f"route_view_mode={stats['route_view_mode']} "
+          f"local_forwarding_handoff={stats.get('local_forwarding_handoff', 'unknown')}",
           flush=True)
     waits = stats.get("completion_wait_ns", {})
     if waits:
@@ -2505,6 +2506,8 @@ def run_proxy_with_concurrent_kernel(
             if use_native_publication:
                 bind_publication_storage()
         early_metadata = use_native_publication and getattr(benchmark_metadata, "supports_metadata_before_staging", False)
+        if early_metadata and getattr(down_options, "benchmark_native_forwarding", True):
+            benchmark_metadata.enable_native_forwarding()
         stream_during_exchange = early_metadata and up_gemm_bind_thread == "submission"
 
         def cancel_polling_up(iteration):
@@ -3063,6 +3066,8 @@ def main() -> int:
                         help="regenerate, exchange and stage routing before each iteration")
     parser.add_argument("--benchmark-metadata-exchange", action=argparse.BooleanOptionalAction, default=None,
                         help="use the CuTe benchmark metadata exchange and staging backend for dynamic routing")
+    parser.add_argument("--benchmark-native-forwarding", action=argparse.BooleanOptionalAction, default=True,
+                        help="request local NVLink forwarding from the benchmark metadata exchange worker when supported")
     parser.add_argument("--benchmark-metadata-validation", action=argparse.BooleanOptionalAction, default=None,
                         help="scan benchmark route values during native installation (default: enabled)")
     parser.add_argument("--gemm-arch", choices=("auto", "hopper", "blackwell"), default="auto",

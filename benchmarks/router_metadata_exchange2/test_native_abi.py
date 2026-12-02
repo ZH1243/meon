@@ -36,6 +36,8 @@ class NativeAbiTests(unittest.TestCase):
                 lib.rme2_connect.assert_not_called()
                 self.assertEqual(lib.rme2_set_receiver_overlap_exchange.argtypes,
                                  [ctypes.c_void_p, ctypes.c_int])
+                self.assertEqual(lib.rme2_submit_with_local_forwarding.argtypes,
+                                 [ctypes.c_void_p, ctypes.c_uint64] + [ctypes.c_void_p] * 9)
             finally:
                 proxy.close()
 
@@ -51,6 +53,21 @@ class NativeAbiTests(unittest.TestCase):
         self.assertEqual(int(layout.pop('size')), ctypes.sizeof(Stats))
         for field, offset in layout.items():
             self.assertEqual(int(offset), getattr(Stats, field).offset, field)
+
+    def test_submit_passes_the_native_target_only_for_armed_epochs(self):
+        proxy = Proxy.__new__(Proxy)
+        proxy.handle, proxy.nodes, proxy.lib = 123, 2, MagicMock()
+        proxy.lib.rme2_submit.return_value = proxy.lib.rme2_submit_with_local_forwarding.return_value = 0
+        plan = MagicMock()
+        for pointer, address in zip((plan.expert_offsets, plan.expert_token_indices, plan.node_offsets,
+                                     plan.x3, plan.x4), range(10, 15)):
+            pointer.data_ptr.return_value = address
+        stream = SimpleNamespace(cuda_stream=20)
+        target = (321, object(), object())
+        proxy.submit(1, plan, stream)
+        proxy.submit(2, plan, stream, local_forwarding=target)
+        proxy.lib.rme2_submit.assert_called_once_with(123, 1, 10, 11, 12, 13, 14, 20)
+        proxy.lib.rme2_submit_with_local_forwarding.assert_called_once_with(123, 2, 10, 11, 12, 13, 14, 20, *target)
 
     def test_full_wait_counters_survive_the_next_wait(self):
         proxy = Proxy.__new__(Proxy)

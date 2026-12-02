@@ -4,7 +4,7 @@ import ctypes as C
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
-from functools import cached_property
+from functools import cached_property, partial
 import importlib.util
 import os
 from pathlib import Path
@@ -113,6 +113,7 @@ class _PreparationStats:
     borrowed_source: bool
     device_indices: bool
     weight_storage: str
+    forwarding_handoff: str
 
     @cached_property
     def report(self):
@@ -122,6 +123,7 @@ class _PreparationStats:
             "install_elapsed_ns": self.installed - self.exchanged, "metadata_before_staging": self.split,
             "view_collection_elapsed_ns": self.collected - self.exchanged,
             "route_view_mode": "batched" if self.batched_views else "per_source",
+            "local_forwarding_handoff": self.forwarding_handoff,
             "r_ready_to_install_elapsed_ns": self.installed - self.r_ready,
             "retire_elapsed_ns": self.reuse_start - self.r_ready,
             "reuse_barrier_ns": self.exchange_start - self.reuse_start,
@@ -154,11 +156,13 @@ class BenchmarkMetadataBackend:
         self.connected = False
         self.closed = False
         self.failed = False
+        self.aborted = False
         self.next_iteration = 0
         self.source_snapshot_view = None
         self.batched_route_view = None
         self.wait_metadata = None
         self.wait_local_staging = None
+        self.native_forwarding_submit = None
         self.local_staging = BenchmarkLocalStaging(C.sizeof(BenchmarkLocalStaging))
         self.device_indices = None
         self.direct_weights = False
@@ -416,9 +420,20 @@ class BenchmarkMetadataBackend:
         return (self.device_indices is not None and self.wait_metadata is not None
                 and self.install_before_staging is not None)
 
+    def enable_native_forwarding(self):
+        """Bind the payload entry points once for refreshed split submissions."""
+        if self.start_local_forwarding is None or not self.supports_metadata_before_staging:
+            return
+        lib = self.session.lib
+        if not hasattr(lib, "rme2_submit_with_local_forwarding") or not hasattr(lib, "rme2_abort"):
+            return
+        # Both entries are C library symbols. The exchange thread never enters Python.
+        target = (self.handle, self.start_local_forwarding, self.library.rdma_proxy_last_error)
+        self.native_forwarding_submit = partial(self.session.submit, local_forwarding=target)
+
     def enable_handoff_trace(self):
-        """Enable exchange-worker and local-staging waiter marks before the first submission."""
-        if self.wait_local_staging is None or not self.supports_metadata_before_staging:
+        """Enable publication and metadata-wait marks before the first submission."""
+        if not self.supports_metadata_before_staging:
             return
         enable = getattr(self.session.lib, "rme2_enable_metadata_handoff_trace", None)
         if enable is not None:
@@ -525,6 +540,8 @@ class BenchmarkMetadataBackend:
         split = split_staging_wait or on_metadata_installed is not None
         if split and not (iteration and compute_extents and self.supports_metadata_before_staging):
             raise RuntimeError("early metadata requires a refreshed direct route and compute extents")
+        native_submit = self.native_forwarding_submit if split else None
+        caller_forwarding = split and native_submit is None and self.wait_local_staging is not None
         try:
             started = time.perf_counter_ns()
             self._generate(iteration)
@@ -539,11 +556,10 @@ class BenchmarkMetadataBackend:
                 reuse_start = time.perf_counter_ns()
             self._barrier()
             exchange_start = time.perf_counter_ns()
-            self.session.submit(iteration + 1, self.plan, self.stream)
+            (native_submit or self.session.submit)(iteration + 1, self.plan, self.stream)
             if on_exchange_submitted is not None:
                 on_exchange_submitted()
-            early_forwarding = split and self.wait_local_staging is not None
-            if early_forwarding:
+            if caller_forwarding:
                 self.session.check(self.wait_local_staging(self.session.handle, iteration + 1, C.byref(self.local_staging)))
             elif split:
                 self.session.check(self.wait_metadata(self.session.handle, iteration + 1))
@@ -552,7 +568,7 @@ class BenchmarkMetadataBackend:
             exchanged = time.perf_counter_ns()
             if split and trace_route_views:
                 self.torch.cuda.nvtx.mark("meon/metadata/ready")
-            if early_forwarding:
+            if caller_forwarding:
                 self._check(self.start_local_forwarding(self.handle, iteration, C.byref(self.local_staging)),
                             "starting benchmark local NVLink forwarding")
             if trace_route_views:
@@ -581,8 +597,8 @@ class BenchmarkMetadataBackend:
             if split:
                 if on_metadata_installed is not None:
                     on_metadata_installed(extents)
-                # This thread owns both native handles. Release publication as soon
-                # as the gather completes, independently of where the views bind.
+                # Release publication as soon as the gather completes, independently
+                # of where the views bind.
                 with trace_range("meon/metadata/wait_staging"):
                     counters = self.session.wait_stats()
                 staged = time.perf_counter_ns()
@@ -595,16 +611,26 @@ class BenchmarkMetadataBackend:
             weight_storage = "unweighted"
             if self.weighted:
                 weight_storage = "exchange_device" if self.direct_weights else "host_upload"
+            forwarding_handoff = "none"
+            if native_submit is not None:
+                forwarding_handoff = "exchange_worker"
+            elif caller_forwarding:
+                forwarding_handoff = "caller"
             snapshot = _PreparationStats(
                 started, r_ready, reuse_start, exchange_start, exchanged, collected, installed, staged,
                 split, counters, batched_views=self.batched_route_view is not None,
                 source_snapshot=has_source_snapshot, borrowed_source=has_source_snapshot and self.borrow_source_route,
-                device_indices=self.device_indices is not None, weight_storage=weight_storage)
+                device_indices=self.device_indices is not None, weight_storage=weight_storage,
+                forwarding_handoff=forwarding_handoff)
             self._last_stats = snapshot if split else snapshot.report
             self.next_iteration += 1
             return extents, released - started
         except BaseException:
             self.failed = True
+            if native_submit is not None:
+                # Payload shutdown may run as soon as we unwind. Join the worker
+                # before its borrowed payload handle can be destroyed.
+                self._abort_and_retain()
             raise
 
     def close(self, clean=True):
@@ -632,6 +658,8 @@ class BenchmarkMetadataBackend:
             raise
 
     def _abort_and_retain(self):
+        if self.aborted:
+            return
         if self not in _RETAINED:
             _RETAINED.append(self)
         # ABI 15 libraries built before rme2_abort still bound waits using the
@@ -642,3 +670,4 @@ class BenchmarkMetadataBackend:
                 abort.argtypes = [C.c_void_p]
                 abort.restype = C.c_int
                 self.session.check(abort(self.session.handle))
+                self.aborted = True

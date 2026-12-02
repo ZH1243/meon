@@ -67,6 +67,24 @@ class StagingReleaseReportTests(unittest.TestCase):
             for key in ("ready_and_waiting_to_return_us", "native_return_to_python_us", "publish_to_request_us"):
                 self.assertIsNone(row[key])
 
+    def test_exchange_worker_request_can_precede_the_wait_or_follow_python(self):
+        prefix = "meon/metadata/"
+        for epoch, entered, returned, python, request in (
+            (1, 12000, 17000, 20000, 11000), (2, 9000, 12000, 14000, 16000)
+        ):
+            base = epoch * 100000
+            self.event(8, epoch, prefix + "native_ready_published", base + 10000, thread=2)
+            self.event(8, epoch, "router/staging_release/local_forwarding_requested", base + request, thread=2)
+            self.event(8, epoch, prefix + "native_wait_enter", base + entered)
+            self.event(8, epoch, prefix + "native_wait_return", base + returned)
+            self.event(8, None, prefix + "ready", base + python)
+            self.event(8, epoch, prefix + "native_wait_return", base + returned - 1, thread=3)
+        early, late = self.db.execute(HANDOFF_REPORT)
+        fields = ("handoff_mode", "publish_to_request_us", "python_to_request_us",
+                  "wait_entry_from_publish_us", "ready_and_waiting_to_return_us", "native_return_to_python_us")
+        self.assertEqual(tuple(early[key] for key in fields), ("exchange_worker", 1, -9, 2, 5, 3))
+        self.assertEqual(tuple(late[key] for key in fields), ("exchange_worker", 6, 2, -1, 2, 2))
+
     def test_install_phases_match_the_call_thread_and_clip_at_first_cuda_api(self):
         parent = "meon/metadata/install_before_staging"
         trace = "router/route_install/"

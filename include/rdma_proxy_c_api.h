@@ -417,7 +417,9 @@ RDMA_PROXY_C_API int rdma_proxy_install_benchmark_before_staging(
  * release. Supply epoch = iteration + 1 and the same immutable local x4 slice
  * later passed to install_benchmark_before_staging. Keep x4 and the current
  * event recording alive through retirement or confirmed shutdown. Serialize
- * the calls and tear down a partially submitted generation on failure. */
+ * the calls and tear down a partially submitted generation on failure. When
+ * rme2_submit_with_local_forwarding owns the request, collect its batched route
+ * views or full wait before installation, and join it before destroying handle. */
 RDMA_PROXY_C_API int rdma_proxy_start_benchmark_local_forwarding(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkLocalStaging* staging);
 RDMA_PROXY_C_API int rdma_proxy_complete_benchmark_staging(RdmaProxyHandle* handle, uint64_t iteration);

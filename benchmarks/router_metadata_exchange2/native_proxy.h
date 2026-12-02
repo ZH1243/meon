@@ -150,6 +150,22 @@ int rme2_staging_capture_end(Rme2Proxy*);
 int rme2_submit(Rme2Proxy*, uint64_t iteration, const int32_t* offsets,
                 const int32_t* indices, const int32_t* node_offsets,
                 const int32_t* x3, const uint8_t* x4, void* cuda_stream);
+struct RdmaProxyHandle;
+struct RdmaProxyBenchmarkLocalStaging;
+typedef int (*Rme2RequestLocalForwarding)(struct RdmaProxyHandle*, uint64_t,
+                                          const struct RdmaProxyBenchmarkLocalStaging*);
+typedef const char* (*Rme2PayloadLastError)(void);
+/* Optional ABI 15 submission for one refreshed two-node split epoch. Retire the
+ * preceding payload on every rank first. After publishing metadata, the worker
+ * calls the native payload request once with epoch - 1 and the recorded staging
+ * event. wait_metadata can return independently. A successful benchmark_route_views
+ * or full wait confirms the request finished. Serialize other payload handle calls
+ * with the request. On failure abort/join the exchange before payload teardown,
+ * retaining both libraries, the handle and borrowed storage until readers retire. */
+int rme2_submit_with_local_forwarding(Rme2Proxy*, uint64_t iteration, const int32_t* offsets,
+                const int32_t* indices, const int32_t* node_offsets,
+                const int32_t* x3, const uint8_t* x4, void* cuda_stream,
+                struct RdmaProxyHandle* payload, Rme2RequestLocalForwarding request, Rme2PayloadLastError last_error);
 int rme2_wait(Rme2Proxy*, Rme2Stats*);
 /* Optional two-node wait for the submitted 1-based epoch with a captured
  * staging graph and source snapshot. Opens source_snapshot_view and
@@ -162,10 +178,9 @@ int rme2_wait_metadata(Rme2Proxy*, uint64_t iteration);
  * recorded after this epoch's staging graph. Initialize struct_size. Readers
  * may consume staged bytes after the event completes. Retire users of the
  * slice and event before the next submit or destroy and collect the full wait. */
-struct RdmaProxyBenchmarkLocalStaging;
 int rme2_wait_metadata_local_staging(Rme2Proxy*, uint64_t iteration, struct RdmaProxyBenchmarkLocalStaging*);
 /* Optional before the first submit. Mark host metadata publication and entry
- * and successful return of the local-staging wait in NVTX. Payloads use the
+ * and successful return of either metadata wait in NVTX. Payloads use the
  * zero-based Meon iteration (the exchange epoch minus one). */
 int rme2_enable_metadata_handoff_trace(Rme2Proxy*);
 int rme2_view(Rme2Proxy*, int source, const int32_t** offsets,

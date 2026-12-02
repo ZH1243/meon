@@ -6,6 +6,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 REPORT = (SCRIPTS / "staging_release.sql").read_text()
 INSTALL_REPORT = (SCRIPTS / "route_install.sql").read_text()
+HANDOFF_REPORT = (SCRIPTS / "metadata_handoff.sql").read_text()
 
 
 class StagingReleaseReportTests(unittest.TestCase):
@@ -28,6 +29,43 @@ class StagingReleaseReportTests(unittest.TestCase):
 
     def phase(self, process, iteration, name, start, end=None):
         self.event(process, iteration, "router/staging_release/" + name, start, end)
+
+    def test_metadata_handoff_splits_late_entry_native_wakeup_and_python_return(self):
+        prefix = "meon/metadata/"
+        self.db.execute("INSERT INTO StringIds VALUES (3, ?)", (prefix + "native_ready_published",))
+        for process, entered, returned, observed, request in (
+            (8, 100_000, 520_000, 521_000, 526_000),  # Already waiting, slow native return.
+            (9, 210_000, 212_000, 530_000, 536_000),  # Late entry, slow Python resumption.
+        ):
+            self.db.execute("INSERT INTO NVTX_EVENTS VALUES (?, 3, NULL, 3, 200000, NULL)",
+                            ((process << 24) + 2,))
+            self.event(process, 3, prefix + "native_wait_enter", entered)
+            self.event(process, 3, prefix + "native_wait_return", returned)
+            self.event(process, None, prefix + "ready", observed)
+            self.event(process, 3, prefix + "native_wait_return", observed - 1, thread=3)
+            self.event(process, 2, prefix + "native_ready_published", 190_000, thread=2)
+            self.phase(process, 3, "local_forwarding_requested", request)
+
+        last, first = self.db.execute(HANDOFF_REPORT)
+        fields = ("gpu", "ranks_seen", "request_rank", "wait_entry_from_publish_us", "ready_and_waiting_to_return_us",
+                  "native_return_to_python_us", "python_to_request_us", "publish_to_request_us")
+        self.assertEqual(tuple(last[key] for key in fields), (7, 2, 1, 10, 2, 318, 6, 336))
+        self.assertEqual(tuple(first[key] for key in fields), (4, 2, 2, -100, 320, 1, 5, 326))
+
+    def test_metadata_handoff_handles_older_and_incomplete_captures(self):
+        prefix = "meon/metadata/"
+        self.event(8, None, prefix + "ready", 5000)
+        self.phase(8, 1, "local_forwarding_requested", 7000)
+        self.event(8, 2, prefix + "native_wait_enter", 12000)
+        self.event(8, None, prefix + "ready", 15000, thread=3)
+        self.phase(8, 2, "local_forwarding_requested", 18000)
+        self.event(8, 3, prefix + "native_wait_enter", 24000)  # Cancelled without a request.
+        old, partial = self.db.execute(HANDOFF_REPORT)
+        self.assertEqual(old["python_to_request_us"], 2)
+        self.assertIsNone(partial["python_to_request_us"])
+        for row in (old, partial):
+            for key in ("ready_and_waiting_to_return_us", "native_return_to_python_us", "publish_to_request_us"):
+                self.assertIsNone(row[key])
 
     def test_install_phases_match_the_call_thread_and_clip_at_first_cuda_api(self):
         parent = "meon/metadata/install_before_staging"

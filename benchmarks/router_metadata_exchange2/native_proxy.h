@@ -164,6 +164,10 @@ int rme2_wait_metadata(Rme2Proxy*, uint64_t iteration);
  * slice and event before the next submit or destroy and collect the full wait. */
 struct RdmaProxyBenchmarkLocalStaging;
 int rme2_wait_metadata_local_staging(Rme2Proxy*, uint64_t iteration, struct RdmaProxyBenchmarkLocalStaging*);
+/* Optional before the first submit. Mark host metadata publication and entry
+ * and successful return of the local-staging wait in NVTX. Payloads use the
+ * zero-based Meon iteration (the exchange epoch minus one). */
+int rme2_enable_metadata_handoff_trace(Rme2Proxy*);
 int rme2_view(Rme2Proxy*, int source, const int32_t** offsets,
               const int32_t** indices, int* count);
 /* Two-node only: remote same-index source's slice for this node, borrowed

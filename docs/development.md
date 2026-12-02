@@ -1427,6 +1427,56 @@ ctest --test-dir build/mock --output-on-failure
 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
+### Tracing the NVLink forwarding handoff after H800 report 66
+
+On node 0 in iteration 3, the exchange worker on GPU 2 had observed local staging completion 309.584 µs before the Python `meon/metadata/ready` mark. GPU 2 issued the node's last forwarding request 4.971 µs after that mark. The first physical NVLink copy followed the request by 22.316 µs. [Report 66 measurements](../results/h800-report-66/measurement-notes.txt)
+
+Update both H800 checkouts, then rebuild the exchange library in the launcher's build directory on each host. If `MEON_BENCHMARK_METADATA_LIBRARY` selects a different copy, deploy the rebuilt library there. Repeat the report 66 run with `--trace-up-launch`, `--nvlink_forward_prepared_nvtx_enabled=false`, the 64-chunk batch-start handshake and `complete_round`.
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target router_metadata_exchange2 -j4
+```
+
+Export the new node 0 capture and run the query from the checkout.
+
+```bash
+nsys export --type sqlite --output node0.sqlite node0.nsys-rep
+sqlite3 -readonly -header -column node0.sqlite '.read scripts/metadata_handoff.sql'
+```
+
+Start with `request_rank = 1` and `ranks_seen = 8` for each refreshed iteration. The query uses the iteration payload on the native marks and matches the Python mark on the requesting thread. Iteration 0 uses the full wait. An older exchange library still runs and only supplies the pre-existing timing boundaries. [Handoff query](../scripts/metadata_handoff.sql)
+
+| Interval | How to read it |
+| --- | --- |
+| `wait_entry_from_publish_us` | The exchange worker marks `meon/metadata/native_ready_published` after setting the epoch under the mutex, immediately before unlock and notification. The caller marks `meon/metadata/native_wait_enter` before acquiring the mutex. A positive offset measures late entry. A negative offset means the caller entered before publication. |
+| `ready_and_waiting_to_return_us` | From the later of publication and wait entry to `meon/metadata/native_wait_return`. This includes any wakeup, host scheduling, mutex acquisition and staging-descriptor work within that interval. The success mark follows descriptor validation and mutex release. |
+| `native_return_to_python_us` | From the successful native exit mark to Python's existing ready mark. This includes returning through ctypes and resuming Python. Attributing a long interval specifically to the GIL requires additional evidence. |
+| `python_to_request_us` | From the Python mark to `router/staging_release/local_forwarding_requested` on the same thread. The payload emits this mark immediately after releasing its sender. |
+
+Use the GPU timeline to decide whether a host delay holds up the batch. For each GPU take the later of native metadata publication and the end of its local staging graph. Compare the latest of those eight timestamps to the first physical outgoing NVLink copy on the node. This measures forwarding startup with the receiver checks, staging-event wait and batch-start handshake in place. A new two-node capture is required to measure the three native boundaries.
+
+Local checks ran on arm64 macOS 15.6.1 with Python 3.9.12, CPU PyTorch 1.13.1 and Debug native builds. The mock suite passed 47 tests and skipped seven CUDA tests. All ten exchange host tests passed. The Python suite passed 156 tests and skipped eight. The query reproduced all 32 request timestamps and Python-to-request intervals from report 66.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+sqlite3 -readonly -header -column /private/tmp/meon-nsys66.qxwolm/report.sqlite '.read scripts/metadata_handoff.sql'
+```
+
+A temporary CPU replay ran the exchange worker and the C wait API on separate threads with stubbed CUDA calls. It checked the NVTX labels, iteration payloads and thread IDs for entry before and after publication, zero marks with tracing disabled, and successful-exit marks only for valid descriptors. It also exercised cancellation during the wait. The replay passed under ThreadSanitizer.
+
+```bash
+replay_dir=/private/tmp/meon-handoff-G4gABM
+nvtx_include='/Applications/NVIDIA Nsight Systems.app/Contents/target-linux-x64/nvtx/include'
+c++ -std=c++17 -g -O1 -fsanitize=thread -DNVTX_NO_IMPL -DRDMA_PROXY_HAVE_CUDA=1 -DRDMA_PROXY_HAVE_VERBS=0 \
+  -I"$replay_dir" -Ibenchmarks/router_metadata_exchange2 -Inative/include -I"$nvtx_include" \
+  "$replay_dir/smoke.cpp" build/mock/librdma_cpu_proxy_lib.a -o "$replay_dir/smoke-tsan"
+"$replay_dir/smoke-tsan"
+```
+
 ## Pooled up GEMM on H200
 
 Use eight H200s per host. Start in the Meon checkout with the GPU/NIC maps and CUDA 12.9 environment from the [Hopper quick start](#hopper-h100-quick-start). The paired runs use one build and QuACK checkout. The pooled reference was inspected at QuACK revision `05e4efc4bb70fed084b3e2f8488f3ed316b1838b`. Run this setup on each host.

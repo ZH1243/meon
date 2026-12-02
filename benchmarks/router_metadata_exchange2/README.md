@@ -101,6 +101,13 @@ reusing inputs or disconnecting. Per-source
 `rme2_view` and `rme2_x3_x4_view` also use the full wait. The embedding
 retains each borrowed route until its payload readers retire.
 
+An embedding can call `rme2_enable_metadata_handoff_trace(proxy)` once before
+the first submit. The exchange worker marks publication of each metadata-ready
+epoch. The caller marks entry and successful return of the local-staging wait.
+The NVTX payload is the exchange epoch minus one, matching Meon's forwarding
+request. Meon's `--trace-up-launch` enables these marks during setup when the
+split handoff and the optional ABI 15 symbol are available. [Capture and analysis](../../docs/development.md#tracing-the-nvlink-forwarding-handoff-after-h800-report-66)
+
 Flags live beyond the registered wire arena, use separate 64-byte slots and are
 never reset between iterations. The existing all-rank consumption barrier protects
 reuse. Setup checks mapped-host access and native P2P atomic support for every

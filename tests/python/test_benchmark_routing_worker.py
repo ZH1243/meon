@@ -229,6 +229,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 test.assertEqual(weighted, weighted_routes)
                 events.append(("provider",))
 
+            def enable_handoff_trace(self):
+                test.assertTrue(trace_up_launch)
+                events.append(("enable-handoff-trace",))
+
             def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
                         split_staging_wait=False, on_metadata_installed=None):
                 nonlocal epoch_installed, native_state
@@ -538,6 +542,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         records = [dict(field.split("=") for field in line.split()[1:])
                    for line in output.splitlines() if line.strip().startswith("up_launch_timing ")]
         self.assertEqual([r["plan_cache"] for r in records], ["miss", "miss", "empty", "hit"])
+        self.assertEqual(events.count(("enable-handoff-trace",)), 1)
+        self.assertLess(events.index(("enable-handoff-trace",)), events.index(("install", 0)))
         for epoch, record in enumerate(records):
             self.assertEqual((record["node"], record["gpu"], record["iteration"],
                               record["source_index_rows"], record["table_rows"]),

@@ -1,6 +1,7 @@
 #include "native_proxy.h"
 #include "benchmark_route_views.hpp"
 #include "exchange.cuh"
+#include "iteration_trace.hpp"
 #include "metadata_view.hpp"
 #include "readback_progress.hpp"
 #include "epoch_barrier.hpp"
@@ -115,6 +116,7 @@ struct Rme2Proxy {
     const int32_t* source_r = nullptr;
     uint64_t metadata_ready_epoch = 0;
     uint64_t source_waited_epoch = 0;
+    std::atomic<bool> trace_metadata_handoff{false};
     rme2::receiver::Result* receiver_results = nullptr;
     rme2::receiver::Result* mapped_receiver_results = nullptr;
     cudaStream_t receiver_stream = nullptr;
@@ -664,6 +666,9 @@ struct Rme2Proxy {
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         metadata_ready_epoch = sequence;
+                        // A waiter can observe this epoch as soon as we unlock.
+                        if (trace_metadata_handoff.load(std::memory_order_relaxed))
+                            rdma_proxy::mark_iteration("meon/metadata/native_ready_published", sequence - 1);
                     }
                     changed.notify_all();
                 }
@@ -1163,11 +1168,22 @@ static void wait_metadata(Rme2Proxy* p, uint64_t iteration, RdmaProxyBenchmarkLo
 extern "C" int rme2_wait_metadata(Rme2Proxy* p, uint64_t iteration) {
     return api([&] { wait_metadata(p, iteration, nullptr); });
 }
+extern "C" int rme2_enable_metadata_handoff_trace(Rme2Proxy* p) {
+    return api([&] {
+        require(p, "null metadata handoff trace handle");
+        std::lock_guard<std::mutex> lock(p->mutex);
+        require(p->sequence == 0, "enable metadata handoff trace before the first submit");
+        p->trace_metadata_handoff.store(true, std::memory_order_relaxed);
+    });
+}
 extern "C" int rme2_wait_metadata_local_staging(Rme2Proxy* p, uint64_t iteration,
                                                RdmaProxyBenchmarkLocalStaging* staging) {
     return api([&] {
         require(staging && staging->struct_size >= sizeof(*staging), "invalid local staging output");
+        const bool trace = p && iteration && p->trace_metadata_handoff.load(std::memory_order_relaxed);
+        if (trace) rdma_proxy::mark_iteration("meon/metadata/native_wait_enter", iteration - 1);
         wait_metadata(p, iteration, staging);
+        if (trace) rdma_proxy::mark_iteration("meon/metadata/native_wait_return", iteration - 1);
     });
 }
 extern "C" int rme2_wait(Rme2Proxy* p, Rme2Stats* stats) {

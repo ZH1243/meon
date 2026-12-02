@@ -416,6 +416,15 @@ class BenchmarkMetadataBackend:
         return (self.device_indices is not None and self.wait_metadata is not None
                 and self.install_before_staging is not None)
 
+    def enable_handoff_trace(self):
+        """Enable exchange-worker and local-staging waiter marks before the first submission."""
+        if self.wait_local_staging is None or not self.supports_metadata_before_staging:
+            return
+        enable = getattr(self.session.lib, "rme2_enable_metadata_handoff_trace", None)
+        if enable is not None:
+            enable.argtypes, enable.restype = [C.c_void_p], C.c_int
+            self.session.check(enable(self.session.handle))
+
     def _capture(self):
         import cuda.bindings.driver as cuda
         import cutlass

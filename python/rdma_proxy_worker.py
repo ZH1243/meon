@@ -2348,6 +2348,7 @@ def run_proxy_with_concurrent_kernel(
         prepare_epoch = (benchmark_metadata.prepare if benchmark_metadata is not None
                          else partial(prepare_routing, library, handle))
         if trace_up_launch and benchmark_metadata is not None:
+            benchmark_metadata.enable_handoff_trace()
             prepare_epoch = partial(prepare_epoch, trace_route_views=True)
         routing_times_ns = []
         benchmark_timings = []

@@ -76,6 +76,23 @@ class ProviderTests(unittest.TestCase):
         extra = (cutlass.cute.runtime.from_dlpack.return_value,) if weighted else ()
         p.generator.assert_called_once_with(p.r_argument, backend._generation_seed(0, 11, 0), p.cu_stream, *extra)
 
+    def test_handoff_trace_requires_split_wait_and_optional_exchange_symbol(self):
+        p = self.provider()
+        enable, check = MagicMock(return_value=0), MagicMock()
+        p.session = SimpleNamespace(handle=123, lib=SimpleNamespace(), check=check)
+        p.wait_local_staging = p.wait_metadata = p.install_before_staging = p.device_indices = object()
+        p.enable_handoff_trace()  # An older exchange still serves the normal wait.
+        check.assert_not_called()
+        p.session.lib.rme2_enable_metadata_handoff_trace = enable
+        p.enable_handoff_trace()
+        enable.assert_called_once_with(123)
+        self.assertEqual((enable.argtypes, enable.restype), ([C.c_void_p], C.c_int))
+        check.assert_called_once_with(0)
+        for missing in ("wait_local_staging", "device_indices"):
+            with self.subTest(missing=missing), patch.object(p, missing, None):
+                p.enable_handoff_trace()
+        enable.assert_called_once()
+
     def test_source_snapshot_requires_support_in_both_libraries(self):
         enable, view = MagicMock(return_value=0), MagicMock()
         for use_payload, use_enable, use_view in ((True, True, True), (True, True, False),

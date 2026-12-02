@@ -212,6 +212,8 @@ struct Proxy::PreparedForwardingBatch {
     std::size_t batch_index{0};
     std::size_t bytes{0};
     ForwardPaddingBytes slot_bytes{};
+    // The preparer can advance the live cursors before the submitter pads this batch.
+    std::array<ForwardPaddingTail, kMaxPaddedForwardSlots> padding_tails{};
     std::size_t padding_bytes{0};
     std::vector<CudaPreparedForwardBatch> destinations;
     std::array<NvlinkForwardNotification, 8> notifications;
@@ -221,7 +223,7 @@ struct Proxy::PreparedForwardingBatch {
 struct Proxy::PreparedForwardingState {
     std::size_t padding_capacity{0};
     std::shared_ptr<void> padding_source;
-    std::vector<std::shared_ptr<void>> padding_destinations;
+    std::array<std::shared_ptr<void>, kMaxPaddedForwardSlots> padding_overflow_destinations;
     struct LaneQueue {
         std::mutex mutex;
         std::condition_variable changed;
@@ -5820,11 +5822,13 @@ void Proxy::issue_local_router_forwarding_batch(
         }
         flush_run();
         local_router_next_destination_token_[destination_index] += routed_tokens;
-        if (padding && destination_index + 1 < forwarding_destinations_.size() && (*padding)[destination_index])
-            copies.push_back(forward_padding_copy(destination_index, (*padding)[destination_index]));
+        const auto bytes = routed_tokens * token_bytes;
+        if (padding && destination_index + 1 < forwarding_destinations_.size() && (*padding)[destination_index]) {
+            const auto tail = forward_padding_tail(destination_buffer, 0, destination_base_offset + bytes);
+            copies.push_back(forward_padding_copy(destination_index, tail, (*padding)[destination_index]));
+        }
         if (copies.empty()) continue;
 
-        const auto bytes = routed_tokens * token_bytes;
         batch_bytes += bytes;
         launch_cuda_forward_copy_batch_async(
             copies,
@@ -5986,7 +5990,7 @@ void Proxy::process_local_router_forwarding_iteration(uint64_t iteration) {
                 const auto first = local_router_forwarding_chunks_[next_chunk].start_token;
                 const auto& last = local_router_forwarding_chunks_[next_chunk + batch_chunks - 1];
                 const auto row_bytes = config_.token_dimension * dtype_size(config_.dtype);
-                for (std::size_t d = 0; d < prepared_forwarding_->padding_destinations.size(); ++d) {
+                for (std::size_t d = 0; d + 1 < forwarding_destinations_.size(); ++d) {
                     const auto mask = routing_column_mask(d);
                     for (auto row = first; row < last.start_token + last.num_tokens; ++row)
                         if (routes[row] & mask) padding[d] += row_bytes;
@@ -6072,9 +6076,6 @@ void Proxy::initialize_prepared_forwarding() {
             dtype_size(config_.dtype), "forwarding row bytes"), "forwarding padding capacity");
         state.padding_source = allocate_cuda_forward_padding(config_.cuda_device_id, state.padding_capacity,
                                                              config_.mock_mode);
-        for (std::size_t d = 0; d + 1 < forwarding_destinations_.size(); ++d)
-            state.padding_destinations.push_back(allocate_cuda_forward_padding(
-                forwarding_destinations_[d].cuda_device_id, state.padding_capacity, config_.mock_mode));
     }
     max_tokens = std::min(max_tokens, max_batch_chunks * config_.tokens_per_chunk);
     // A selected/unselected alternating sequence maximizes consecutive runs.
@@ -6102,15 +6103,34 @@ std::size_t Proxy::initial_batches_used_by_local_staging(uint64_t iteration) con
     return chunks <= prepared_batch_chunk_limit(config_, 0) ? 1 : 2;
 }
 
-CudaForwardCopy Proxy::forward_padding_copy(std::size_t slot, std::size_t bytes) const {
-    const auto& state = *prepared_forwarding_;
+Proxy::ForwardPaddingTail Proxy::forward_padding_tail(
+    const ForwardDestinationBufferState& buffer, std::size_t slice_offset, std::size_t compacted_end_bytes) const {
+    if (!buffer.ptr || slice_offset > buffer.bytes)
+        throw std::runtime_error("forwarding padding has no receive slice");
+    // A manual destination can contain several peers' slices in the same buffer.
+    const auto capacity = std::min(cuda_buffers_.token_buffer_bytes(), buffer.bytes - slice_offset);
+    if (compacted_end_bytes > capacity)
+        throw std::runtime_error("forwarding padding cursor exceeds receive slice");
+    return {static_cast<char*>(buffer.ptr) + slice_offset + compacted_end_bytes,
+            capacity - compacted_end_bytes};
+}
+
+CudaForwardCopy Proxy::forward_padding_copy(std::size_t slot, ForwardPaddingTail tail, std::size_t bytes) {
+    auto& state = *prepared_forwarding_;
     if (bytes > state.padding_capacity)
         throw std::runtime_error("forwarding padding exceeds scratch capacity; check peer batch settings");
-    return {state.padding_destinations.at(slot).get(), state.padding_source.get(), bytes};
+    if (bytes <= tail.capacity) return {tail.dst, state.padding_source.get(), bytes};
+    // A larger peer round can exceed the remaining tail. Only the active submitter
+    // accesses this scratch, and consecutive batches complete on the forwarding stream.
+    auto& overflow = state.padding_overflow_destinations.at(slot);
+    if (!overflow)
+        overflow = allocate_cuda_forward_padding(forwarding_destinations_[slot].cuda_device_id,
+                                                 state.padding_capacity, config_.mock_mode);
+    return {overflow.get(), state.padding_source.get(), bytes};
 }
 
 void Proxy::synchronize_prepared_forwarding_batch(PreparedForwardingBatch& batch,
-                                                   uint64_t phase_round, int lane) const {
+                                                 uint64_t phase_round, int lane) {
     if (!config_.nvlink_forward_local_batch_sync_enabled || config_.num_gpus_per_node <= 1) return;
     if (!local_iteration_sync_header_) throw std::runtime_error("prepared batch barrier requires local shared memory");
     const auto phase = batch.local_source ? LocalNvlinkBatchSyncPhase::kLocalInputStaging :
@@ -6122,9 +6142,9 @@ void Proxy::synchronize_prepared_forwarding_batch(PreparedForwardingBatch& batch
     const auto chunks = synchronize_prepared_nvlink_batch_start(phase, batch.iteration, barrier_round,
         batch.chunk_count, lane, exchange_sizes ? &batch.slot_bytes : nullptr, pad);
     if (!pad || !chunks) return;
-    for (std::size_t d = 0; d < prepared_forwarding_->padding_destinations.size(); ++d) {
+    for (std::size_t d = 0; d + 1 < batch.destinations.size(); ++d) {
         if (batch.slot_bytes[d] == 0) continue;
-        const auto copy = forward_padding_copy(d, batch.slot_bytes[d]);
+        const auto copy = forward_padding_copy(d, batch.padding_tails[d], batch.slot_bytes[d]);
         batch.destinations[d].append(copy.dst, copy.src, copy.bytes);
         batch.padding_bytes += copy.bytes;
     }
@@ -6229,7 +6249,7 @@ void Proxy::prepare_forwarding_batch(
             config_.local_gpu_index, destination.gpu_index, config_.num_gpus_per_node));
         const auto destination_start = destination_cursors[d];
         const auto slot_offset = buffer.source_node_rank >= 0 ? std::size_t{0} :
-            cuda_buffers_.token_buffer_bytes() * peer_index;
+            checked_multiply(peer_index, cuda_buffers_.token_buffer_bytes(), "forwarding receive slice offset");
         const auto base = slot_offset + destination_start * token_bytes;
         std::size_t selected = 0;
         for (std::size_t token = start; token < end;) {
@@ -6249,8 +6269,11 @@ void Proxy::prepare_forwarding_batch(
         }
         destination_cursors[d] += selected;
         batch.bytes += selected * token_bytes;
-        if (config_.nvlink_forward_prepared_first_two_batch_padding_enabled && d + 1 < batch.destinations.size())
+        if (config_.nvlink_forward_prepared_first_two_batch_padding_enabled && cursor.batch_index < 2 &&
+            d + 1 < batch.destinations.size()) {
             batch.slot_bytes[d] = selected * token_bytes;
+            batch.padding_tails[d] = forward_padding_tail(buffer, slot_offset, destination_cursors[d] * token_bytes);
+        }
         if (selected != 0) notify(destination.gpu_index, destination_start, selected, base, 0);
     }
     complete_forwarding_round_records(batch.notifications.data(), batch.notification_count,

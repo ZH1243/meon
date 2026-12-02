@@ -592,6 +592,9 @@ int main(int argc, char** argv) {
     assert(padded.nvlink_forward_prepared_first_two_batch_padding_enabled);
     assert(rdma_proxy::config_summary(padded).find(
         "nvlink_forward_prepared_first_two_batch_padding_enabled=true") != std::string::npos);
+    padding_args.back() = "--nvlink_forward_prepared_first_two_batch_padding_enable=true";
+    assert(rdma_proxy::load_config(static_cast<int>(padding_args.size()), const_cast<char**>(padding_args.data()))
+               .nvlink_forward_prepared_first_two_batch_padding_enabled);
     for (bool prepared : {true, false}) {
         auto bad = padded;
         bad.nvlink_forward_preparation_enabled = prepared;

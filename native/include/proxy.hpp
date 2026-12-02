@@ -231,7 +231,12 @@ private:
 
     struct LocalIterationSyncHeader;
     struct LocalIterationSyncSlot;
-    using ForwardPaddingBytes = std::array<uint64_t, 6>; // All cyclic slots before the final peer.
+    static constexpr std::size_t kMaxPaddedForwardSlots = 6; // Cyclic slots before the final peer on eight GPUs.
+    using ForwardPaddingBytes = std::array<uint64_t, kMaxPaddedForwardSlots>;
+    struct ForwardPaddingTail {
+        void* dst{};
+        std::size_t capacity{};
+    };
     struct LocalForwardPaddingSlot;
     enum class LocalNvlinkBatchSyncPhase : uint64_t {
         kLocalInputStaging,
@@ -263,8 +268,10 @@ private:
     void initialize_prepared_forwarding();
     std::size_t initial_batches_used_by_local_staging(uint64_t iteration) const;
     void synchronize_prepared_forwarding_batch(PreparedForwardingBatch& batch,
-                                               uint64_t phase_round, int lane = -1) const;
-    CudaForwardCopy forward_padding_copy(std::size_t slot, std::size_t bytes) const;
+                                               uint64_t phase_round, int lane = -1);
+    ForwardPaddingTail forward_padding_tail(const ForwardDestinationBufferState& buffer,
+                                            std::size_t slice_offset, std::size_t compacted_end_bytes) const;
+    CudaForwardCopy forward_padding_copy(std::size_t slot, ForwardPaddingTail tail, std::size_t bytes);
     void prepare_forwarding_batch(PreparedForwardingBatch& batch, std::size_t peer_index,
                                  uint64_t iteration, PreparedBatchCursor cursor, std::size_t chunks);
     bool publish_prepared_forwarding_batch(uint64_t iteration, std::size_t peer_index,

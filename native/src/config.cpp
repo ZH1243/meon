@@ -393,7 +393,8 @@ void apply_arg(ProxyConfig& config, const std::string& key, const std::string& v
         if (result.ec != std::errc{} || result.ptr != end)
             throw std::runtime_error(key + " must be a nonnegative integer chunk count");
     }
-    else if (key == "nvlink_forward_prepared_first_two_batch_padding_enabled") {
+    else if (key == "nvlink_forward_prepared_first_two_batch_padding_enabled" ||
+             key == "nvlink_forward_prepared_first_two_batch_padding_enable") {
         config.nvlink_forward_prepared_first_two_batch_padding_enabled =
             (value == "1" || value == "true" || value == "yes");
     }

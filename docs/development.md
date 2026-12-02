@@ -1572,8 +1572,9 @@ flag to both launchers for the padded run.
 --nvlink_forward_prepared_first_two_batch_padding_enabled=true
 ```
 
-On a Hopper host, the focused CUDA check exercises a batched transfer with
-separate useful and scratch destinations on a peer GPU.
+On a Hopper host, the focused CUDA check submits disjoint useful source
+ranges and a separate padding source to contiguous addresses on a peer GPU.
+It checks the useful bytes, the padding bytes and the guards on both sides.
 
 ```bash
 cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared test_prepared_forwarding -j4
@@ -1584,18 +1585,26 @@ For the two-node numerical run, enable projection, return and combine checks.
 For the paired timing run use the same validation settings on both runs. In
 iterations 1–4 compare cyclic slot start times, the first positive peer-ready
 prefix after local work, the up-GEMM Tensor Active gap, and the slowest rank's
-full iteration time. The GPU checks and paired H800 timings require hardware.
+full iteration time. To compare with reports 72 and 73, use their 32-chunk
+opening batches. Count source-side `Memcpy PtoP` activities per forwarding
+`cudaMemcpyBatchAsync` correlation ID in each process to verify how the
+driver grouped the descriptors.
 
 Host verification used Debug C++ on arm64 macOS 15.6.1 and CPU PyTorch 1.13.1
-with Python 3.9.12. The mock padding test checks per-destination scratch
-writes, useful payloads and ready frontiers over repeated iterations. The
+with Python 3.9.12. The mock padding test checks receive-slice tails, useful
+payloads and ready frontiers over repeated iterations. It also checks an
+exact fit and overflow at the boundary between two manual source slices. The
 weighted benchmark-routing regression also exercises padding with changing
-routes, pooled inputs and the early staging event.
+routes, pooled inputs and the early staging event. The host runs passed 48
+native tests, 160 Python tests and all 11 exchange tests, with eight skips
+each in the native and Python suites. The CUDA peer-copy check, two-node
+numerical checks and Nsight Systems activity counts await verification on H800.
 
 ```bash
 cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/mock -R '^test_forward_padding$' --repeat until-fail:5 --output-on-failure
 ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```

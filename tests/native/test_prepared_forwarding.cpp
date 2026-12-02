@@ -753,24 +753,38 @@ struct PreparedForwardingTestAccess {
             }
         }
         std::size_t node_padding = 0;
+        std::size_t visible_padding = 0;
         for (std::size_t g = 0; g < gpus; ++g) {
             const auto& source = *proxies[g];
             std::size_t expected = 0;
-            for (std::size_t d = 0; d < gpus - 2; ++d) {
-                std::size_t largest = 0;
-                for (std::size_t r = 0; r < maxima.size(); ++r) {
-                    if (!rounds[g][r].padded) continue;
-                    const auto delta = maxima[r][d] - rounds[g][r].useful[d];
-                    expected += delta;
-                    largest = std::max(largest, delta);
+            for (std::size_t d = 0; d < gpus - 1; ++d) {
+                const auto& receiver = *proxies[(g + d + 1) % gpus];
+                for (int phase = 0; phase < 2; ++phase) {
+                    const auto& masks = phase == 0 ? source.local_router_forwarding_routing_table_ :
+                                                     source.peers_.at(0).forwarding_routing_table;
+                    std::size_t useful_end = 0, padded_end = 0;
+                    if (d < gpus - 2) {
+                        for (int r = 2 * phase; r < 2 * phase + 2; ++r) {
+                            const auto& round = rounds[g][r];
+                            useful_end += round.useful[d];
+                            if (!round.padded) continue;
+                            const auto delta = maxima[r][d] - round.useful[d];
+                            expected += delta;
+                            padded_end = std::max(padded_end, useful_end + delta);
+                        }
+                    }
+                    const auto live = row_bytes * std::count_if(masks.begin(), masks.end(),
+                        [d](uint8_t mask) { return mask & (0x80U >> d); });
+                    const auto written = std::max(live, padded_end);
+                    const int node = phase == 0 ? config.node_rank : source.peers_.at(0).peer_rank;
+                    const auto& output = receiver.cuda_buffers_.nvlink_receive_buffer_for_source(node, g).recv;
+                    const auto* dst = static_cast<const uint8_t*>(output.ptr);
+                    if (written > output.bytes ||
+                        !std::all_of(dst + live, dst + written, [](uint8_t x) { return x == 0; }) ||
+                        !std::all_of(dst + written, dst + output.bytes, [](uint8_t x) { return x == 0xee; }))
+                        throw std::runtime_error("incorrect padding tail in forwarding receive slice");
+                    visible_padding += written - live;
                 }
-                const auto capacity = config.nvlink_forward_prepared_batch_chunks * config.tokens_per_chunk * row_bytes;
-                const auto scratch = source.forward_padding_copy(d, capacity);
-                const auto* dst = static_cast<const uint8_t*>(scratch.dst);
-                if (largest > capacity ||
-                    !std::all_of(dst, dst + largest, [g](uint8_t x) { return x == g + 1; }) ||
-                    !std::all_of(dst + largest, dst + capacity, [](uint8_t x) { return x == 0xee; }))
-                    throw std::runtime_error("incorrect physical padding for cyclic destination");
             }
             if (source.forwarding_iteration_stats_.at(iteration).padding_bytes != expected)
                 throw std::runtime_error("incorrect padding across local and RDMA forwarding batches");
@@ -778,7 +792,7 @@ struct PreparedForwardingTestAccess {
             for (std::size_t dest = 0; dest < gpus; ++dest)
                 if (dest != g) verify(*proxies[g], *proxies[dest], iteration);
         }
-        if (!node_padding) throw std::runtime_error("fixture did not exercise forwarding padding");
+        if (!node_padding || !visible_padding) throw std::runtime_error("fixture did not exercise padding tails");
     }
 
     static void test_first_two_padding(bool local_staging, bool unified) {
@@ -831,14 +845,13 @@ struct PreparedForwardingTestAccess {
         parallel([](Proxy& p) { p.initialize(); });
         try {
             for (uint64_t i = 0; i < c.num_iterations; ++i) {
-                parallel([&](Proxy& p) {
-                    const auto bytes = c.tokens_per_chunk * c.nvlink_forward_prepared_batch_chunks *
-                                       c.token_dimension * dtype_size(c.dtype);
-                    for (int d = 0; d < c.num_gpus_per_node - 2; ++d) {
-                        const auto scratch = p.forward_padding_copy(d, bytes);
-                        std::memset(const_cast<void*>(scratch.src), p.config_.local_gpu_index + 1, bytes);
-                        std::memset(scratch.dst, 0xee, bytes);
+                for (const auto& p : proxies) {
+                    for (const auto& buffer : p->cuda_buffers_.nvlink_receive_buffers()) {
+                        if (buffer.source_gpu_index != p->config_.local_gpu_index)
+                            std::memset(buffer.recv.ptr, 0xee, buffer.recv.bytes);
                     }
+                }
+                parallel([&](Proxy& p) {
                     fill_source(p, i);
                     p.prepare_iteration_step(i);
                     if (local_staging) fill_local_source(p, i);
@@ -851,6 +864,33 @@ struct PreparedForwardingTestAccess {
             throw;
         }
         parallel([](Proxy& p) { p.finish_run(); p.shutdown(); });
+    }
+
+    static void test_padding_slice_bounds() {
+        ProxyConfig config;
+        config.mock_mode = config.router_routing_enabled = true;
+        config.num_tokens = 8;
+        config.token_dimension = 1;
+        config.nvlink_forward_prepared_batch_chunks = 4;
+        config.nvlink_forward_prepared_first_two_batch_padding_enabled = true;
+        // One manual destination spanning two source-node slices of 16 bytes each.
+        std::array<uint8_t, 32> receive;
+        receive.fill(0xee);
+        Proxy proxy(config);
+        proxy.forwarding_destinations_.resize(2);
+        proxy.initialize_prepared_forwarding();
+        const Proxy::ForwardDestinationBufferState buffer{-1, receive.data(), receive.size()};
+        const auto empty = proxy.forward_padding_copy(0, proxy.forward_padding_tail(buffer, 16, 0), 4);
+        const auto exact = proxy.forward_padding_copy(0, proxy.forward_padding_tail(buffer, 0, 12), 4);
+        if (empty.dst != receive.data() + 16 || exact.dst != receive.data() + 12)
+            throw std::runtime_error("padding used the wrong compact cursor or source slice");
+        const Proxy::ForwardDestinationBufferState short_view{1, receive.data(), 10};
+        if (proxy.forward_padding_tail(short_view, 0, 8).capacity != 2)
+            throw std::runtime_error("padding ignored the advertised receive extent");
+        const auto overflow = proxy.forward_padding_copy(0, proxy.forward_padding_tail(buffer, 0, 14), 4);
+        launch_cuda_forward_copy_batch_async(overflow, nullptr, true, true);
+        if (overflow.bytes != 4 || !std::all_of(receive.begin(), receive.end(), [](uint8_t x) { return x == 0xee; }))
+            throw std::runtime_error("overflow padding must send the full size and preserve the receive slices");
     }
 
     static void fail(Proxy& proxy) { proxy.set_forwarding_error("injected prepared failure"); }
@@ -877,37 +917,38 @@ int main(int argc, char** argv) {
         if (!accessible) return 77;
         enable_cuda_peer_access(0, 1, false);
         auto src = allocate_cuda_forward_padding(0, 32, false);
-        auto payload = allocate_cuda_forward_padding(1, 32, false);
-        auto scratch = allocate_cuda_forward_padding(1, 32, false);
+        auto padding = allocate_cuda_forward_padding(0, 20, false);
+        auto receive = allocate_cuda_forward_padding(1, 40, false);
         int current = -1;
         check(cudaGetDevice(&current));
         if (current != 0) throw std::runtime_error("peer allocation changed the submission device");
-        cudaPointerAttributes attributes{};
-        check(cudaPointerGetAttributes(&attributes, scratch.get()));
-        if (attributes.device != 1) throw std::runtime_error("padding sink must reside on the peer");
-        check(cudaMemset(src.get(), 0x34, 32));
+        const auto release_stream = [](void* stream) { destroy_cuda_stream(stream, false); };
+        std::unique_ptr<void, decltype(release_stream)> stream(create_cuda_stream(0, true, false), release_stream);
+        const auto cuda_stream = static_cast<cudaStream_t>(stream.get());
+        check(cudaMemsetAsync(src.get(), 0x34, 32, cuda_stream));
+        check(cudaMemsetAsync(padding.get(), 0xa7, 20, cuda_stream));
+        auto* dst = static_cast<uint8_t*>(receive.get());
         CudaPreparedForwardBatch batch;
-        batch.reserve(2);
-        batch.append(payload.get(), src.get(), 12);
-        batch.append(scratch.get(), static_cast<char*>(src.get()) + 12, 20);
-        launch_cuda_prepared_forward_batch_async(batch, nullptr, false);
-        check(cudaStreamSynchronize(nullptr));
+        batch.reserve(3);
+        batch.append(dst + 4, src.get(), 8);
+        batch.append(dst + 12, static_cast<char*>(src.get()) + 24, 4);
+        batch.append(dst + 16, padding.get(), 20);
+        launch_cuda_prepared_forward_batch_async(batch, stream.get(), false);
+        check(cudaStreamSynchronize(cuda_stream));
+        stream.reset();
         check(cudaSetDevice(1));
-        auto verify = [&](const void* ptr, std::size_t written) {
-            std::array<uint8_t, 32> host{};
-            check(cudaMemcpy(host.data(), ptr, host.size(), cudaMemcpyDeviceToHost));
-            for (std::size_t j = 0; j < host.size(); ++j)
-                if (host[j] != (j < written ? 0x34 : 0))
-                    throw std::runtime_error("incorrect padded peer copy");
-        };
-        verify(payload.get(), 12);
-        verify(scratch.get(), 20);
+        std::array<uint8_t, 40> host{}, expected{};
+        check(cudaMemcpy(host.data(), dst, host.size(), cudaMemcpyDeviceToHost));
+        std::fill(expected.begin() + 4, expected.begin() + 16, 0x34);
+        std::fill(expected.begin() + 16, expected.begin() + 36, 0xa7);
+        if (host != expected) throw std::runtime_error("incorrect contiguous padded peer copy");
         return 0;
 #else
         return 77;
 #endif
     }
     if (mode_arg == "--first-two-padding") {
+        PreparedForwardingTestAccess::test_padding_slice_bounds();
         PreparedForwardingTestAccess::test_first_two_padding(true, true);
         PreparedForwardingTestAccess::test_first_two_padding(true, false);
         PreparedForwardingTestAccess::test_first_two_padding(false, false);

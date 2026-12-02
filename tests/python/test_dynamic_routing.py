@@ -220,10 +220,11 @@ class DynamicRoutingTests(unittest.TestCase):
         with self.up_runner_factory(**modules) as make_up:
             up = make_up(activation="swiglu", routing_extents=(63, 3), sm_count=12)
             trace = UpLaunchTiming(SimpleNamespace(range=lambda _: nullcontext()))
+            bind = trace.timed("bind_routing", partial(up.bind_routing, timed=trace.timed))
             launch = trace.timed("up_call", partial(up.launch, plan_observer=trace.mark))
             for epoch, extents in enumerate(((63, 3), (79, 1), (1, 0), (60, 6), (80, 2))):
                 if epoch:
-                    up.bind_routing(*extents)
+                    bind(*extents)
                 launch()
                 trace.finish_iteration(extents)
                 self.assertEqual(factory.call_count, 1 if epoch < 4 else 2)
@@ -242,6 +243,8 @@ class DynamicRoutingTests(unittest.TestCase):
             self.assertEqual(logs.getvalue().count("plan_cache=prepared"), 4)
             self.assertEqual(logs.getvalue().count("plan_lookup_us=0.000 plan_build_us=0.000"), 4)
             self.assertIn("iteration=2 source_index_rows=1 table_rows=0 plan_cache=empty", logs.getvalue())
+            self.assertNotIn("bind_weight_views_us", logs.getvalue())
+            self.assertNotIn("quack_bind_launch_us", logs.getvalue())
             eager.assert_not_called()
 
             make_up(activation="swiglu", routing_extents=(3, 1), prepared_up_gemm=False).launch()
@@ -302,6 +305,67 @@ class DynamicRoutingTests(unittest.TestCase):
                 self.assertIs(eager.call_args[0][0], up.x_pool)
                 with self.assertRaisesRegex(RuntimeError, "updated QuACK"):
                     make_up(activation="swiglu", routing_extents=(3, 2), prepared_up_gemm=True)
+
+    def test_bind_trace_attributes_weight_slicing_and_quack_call_to_current_epoch(self):
+        active = []
+        now = 0
+
+        @contextmanager
+        def nvtx_range(name):
+            nonlocal now
+            active.append(name)
+            now += 1000
+            try:
+                yield
+            finally:
+                now += 1000
+                self.assertEqual(active.pop(), name)
+
+        trace = UpLaunchTiming(SimpleNamespace(range=nvtx_range))
+        with self.up_runner_factory(pooled=True, weighted=True) as make_up:
+            up = make_up(activation=None, routing_extents=(4, 1))
+            trace.finish_iteration((4, 1))  # Construction precedes the measured loop.
+            weights = up.weight_storage
+            getitem = self.torch.Tensor.__getitem__
+            outer = "meon/up/bind_routing"
+
+            def slice_tensor(tensor, index):
+                nonlocal now
+                if any(tensor is weight for weight in weights):
+                    self.assertEqual(active, [outer, "meon/up/bind_weight_views"])
+                    now += 3000
+                return getitem(tensor, index)
+
+            def bind_launch(rows, work):
+                nonlocal now
+                self.assertEqual(active, [outer, "meon/up/quack_bind_launch"])
+                now += 7000
+                return SimpleNamespace(indices=(up.pooled_index_storage[:rows],), table=up.pooled_table_storage[:work],
+                                       output=up.output_storage[:rows], launch=Mock())
+
+            factory = Mock()
+            up._prepared_plan = SimpleNamespace(bind_launch=bind_launch)
+            bind = trace.timed("bind_routing", partial(up.bind_routing, timed=trace.timed))
+            with patch.object(self.torch.Tensor, "__getitem__", slice_tensor), \
+                    patch("up_launch_timing.perf_counter_ns", side_effect=lambda: now):
+                for epoch_weights, plan_factory, extents in (
+                        (weights, factory, (4, 2)), (None, factory, (1, 0)), (weights, None, (3, 1))):
+                    up.weight_storage, up._prepared_plan_factory = epoch_weights, plan_factory
+                    bind(*extents)
+                    trace.finish_iteration(extents)
+                up._prepared_plan_factory = factory
+                up._prepared_plan.bind_launch = Mock(side_effect=RuntimeError("failed bind"))
+                with self.assertRaisesRegex(RuntimeError, "failed bind"):
+                    bind(2, 1)
+                self.assertEqual(active, [])
+                factory.assert_not_called()
+        with redirect_stdout(io.StringIO()) as output:
+            trace.report(0, 0)
+        records = [dict(field.split("=") for field in line.split()[1:]) for line in output.getvalue().splitlines()]
+        keys = ("bind_routing_us", "bind_weight_views_us", "quack_bind_launch_us", "bind_other_us")
+        self.assertEqual([tuple(record.get(k) for k in keys) for record in records], [
+            (None, None, None, None), ("17.000", "6.000", "7.000", "4.000"),
+            ("9.000", None, "7.000", "2.000"), ("8.000", "6.000", None, "2.000")])
 
     def test_prepared_launch_defers_logical_indices_until_a_consumer_reads_them(self):
         reads, launches = [], []

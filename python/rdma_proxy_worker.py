@@ -574,7 +574,10 @@ class GroupedGemmRunner:
             return None
         return self.torch.stack(self.route_weights)
 
-    def bind_routing(self, source_index_rows, table_rows):
+    def _route_weight_views(self, source_index_rows):
+        return tuple(weight[:source_index_rows] for weight in self.weight_storage)
+
+    def bind_routing(self, source_index_rows, table_rows, *, timed=None):
         """Bind QuACK to live prefixes. Padding is storage, never scheduler work."""
         max_source_rows = self.index_storage[0].numel()
         if (not 1 <= source_index_rows <= max_source_rows
@@ -582,7 +585,10 @@ class GroupedGemmRunner:
             raise ValueError("native routing extents exceed their allocated storage")
         weights = None
         if self.weight_storage is not None:
-            weights = tuple(t[:source_index_rows] for t in self.weight_storage)
+            weight_views = self._route_weight_views
+            if timed is not None:
+                weight_views = timed("bind_weight_views", weight_views)
+            weights = weight_views(source_index_rows)
         source_count = len(self.index_storage)
         output_rows = source_index_rows * source_count
         storage = self.output_storage
@@ -609,6 +615,8 @@ class GroupedGemmRunner:
                     postact_out=storage, config=self.activation_config, sm_count=self.sm_count)
             bind_launch = getattr(plan, "bind_launch", None)
             if bind_launch is not None:
+                if timed is not None:
+                    bind_launch = timed("quack_bind_launch", bind_launch)
                 binding = bind_launch(output_rows if pooled else source_index_rows, table_rows)
                 table, output, launch = binding.table, binding.output, binding.launch
                 if pooled:
@@ -2641,7 +2649,7 @@ def run_proxy_with_concurrent_kernel(
                 raise RuntimeError("--trace-up-launch requires a QuACK checkout with plan_observer "
                                    "support. Select it with --quack-root or QUACK_ROOT.")
             up_trace = UpLaunchTiming(torch.cuda.nvtx)
-            bind_routing = up_trace.timed("bind_routing", bind_routing)
+            bind_routing = up_trace.timed("bind_routing", partial(bind_routing, timed=up_trace.timed))
             submit_coordinator = up_trace.timed("coordinator_submit", submit_coordinator)
             launch_up = up_trace.timed("up_call", partial(launch_up, plan_observer=up_trace.mark))
             query_launch_state = up_trace.timed("publication_state", publication_state)
@@ -3035,8 +3043,8 @@ def main() -> int:
                              "up kernels and compare their outputs and timings")
     parser.add_argument("--trace-up-launch", action="store_true",
                         help="record host up-GEMM submission and QuACK plan-cache timings and NVTX ranges, "
-                             "including benchmark route installation, staging release, publication-state queries, "
-                             "stream entry and statistics formatting")
+                             "including routing-weight views, prepared launch binding, benchmark route installation, "
+                             "staging release, publication-state queries, stream entry and statistics formatting")
     parser.add_argument("--prepared-up-gemm", action=argparse.BooleanOptionalAction, default=None,
                         help="reuse the QuACK host plan for dynamic Hopper SwiGLU gather "
                              "(default: automatic when the selected QuACK supports it)")

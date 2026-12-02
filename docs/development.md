@@ -1391,6 +1391,28 @@ ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
+### Measuring up-GEMM binding after H800 report 64
+
+In report 64, the first local gather rows were ready a median 169 µs before up-GEMM started. The submission thread spent 101 µs in `meon/up/bind_routing`. The GPU started the kernel 15 µs after CUDA launch API entry. Each median covers node 0's eight GPUs and refreshed iterations 1–4.
+
+Deploy `python/rdma_proxy_worker.py` and `python/up_launch_timing.py` on both H800 nodes and repeat the report 64 capture. Its arguments include `--trace-up-launch --up-gemm-bind-thread=submission --prepared-up-gemm --pooled-up-gemm --weighted-contributions --nvlink_forward_prepared_nvtx_enabled=false`, 64-chunk batches and the batch-start handshake. [8,192-token launch arguments](#profiling-scatter-registration-after-h800-report-61)
+
+| Field on the worker's `up_launch_timing` line | Host time inside `bind_routing_us` |
+|---|---|
+| `bind_weight_views_us` | Slicing the live FP32 routing-weight prefix for each source and collecting those views into a tuple. Report 64 has 16 sources. |
+| `quack_bind_launch_us` | The prepared plan's `bind_launch` call, from entry to return of the current launch binding. |
+| `bind_other_us` | Time remaining after subtracting the measured child intervals for this bind. It includes reading the returned binding, replacing the previous views, tracing overhead and any output growth or plan construction. A legacy plan's `bind` call also falls here. |
+
+The first two fields correspond to the nested NVTX ranges `meon/up/bind_weight_views` and `meon/up/quack_bind_launch`. Each appears only when its operation runs. The residual is computed after the measured iterations. Iteration 0 binds during construction, before tracing begins. Compare the three host intervals within the same GPU and iteration. To track when computation can start, also measure the kernel start and the first positive local ready write from the later of that GPU's metadata-ready mark and the end of its staging graph.
+
+Local verification used arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. Both two-node launchers parsed the report 64 flags for all eight ranks in worker dry runs. The regression exercises weighted, unweighted, empty and failed binds and checks that the reported child times and residual account for the enclosing bind. Measuring the split on the H800 submission threads requires a new capture.
+
+```bash
+cmake --build build/mock --target test_benchmark_routing -j4
+ctest --test-dir build/mock -R '^test_benchmark_routing$' --output-on-failure
+OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
 ## Pooled up GEMM on H200
 
 Use eight H200s per host. Start in the Meon checkout with the GPU/NIC maps and CUDA 12.9 environment from the [Hopper quick start](#hopper-h100-quick-start). The paired runs use one build and QuACK checkout. The pooled reference was inspected at QuACK revision `05e4efc4bb70fed084b3e2f8488f3ed316b1838b`. Run this setup on each host.

@@ -48,12 +48,15 @@ class UpLaunchTiming:
 
     def report(self, node, gpu):
         for iteration, ((source_rows, table_rows), marks) in enumerate(self.iterations):
-            fields = []
+            durations = {}
             for name in ("bind_routing", "coordinator_submit", "up_call", "publication_state",
-                         "compute_stream_entry", "format_metadata_stats"):
+                         "compute_stream_entry", "format_metadata_stats", "bind_weight_views", "quack_bind_launch"):
                 if f"{name}_start" in marks:
-                    elapsed = marks[f"{name}_end"] - marks[f"{name}_start"]
-                    fields.append(f"{name}_us={elapsed / 1000:.3f}")
+                    durations[name] = marks[f"{name}_end"] - marks[f"{name}_start"]
+            if "bind_routing" in durations:
+                durations["bind_other"] = (durations["bind_routing"] - durations.get("bind_weight_views", 0)
+                                           - durations.get("quack_bind_launch", 0))
+            fields = [f"{name}_us={ns / 1000:.3f}" for name, ns in durations.items()]
             if table_rows and "bind_routing_end" in marks and "up_call_start" in marks:
                 gap = marks["up_call_start"] - marks["bind_routing_end"]
                 fields.append(f"bind_to_up_call_us={gap / 1000:.3f}")

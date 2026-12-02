@@ -300,8 +300,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.cached_extents = set()
                 self.bind_routing(*routing_extents)
 
-            def bind_routing(self, source_rows, rows):
+            def bind_routing(self, source_rows, rows, *, timed=None):
                 self.epoch = getattr(self, "epoch", -1) + 1
+                test.assertEqual(timed is not None, trace_up_launch and self.epoch > 0)
                 self.empty_epoch = not rows
                 self.extents = (source_rows, rows)
                 events.append(("bind", rows))

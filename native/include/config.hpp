@@ -102,6 +102,7 @@ struct ProxyConfig {
     std::string nvlink_forward_completion_mode{"stream_sync"};
     bool nvlink_forward_prepared_nvtx_enabled{false};
     std::size_t nvlink_forward_prepared_batch_chunks{0};
+    std::size_t nvlink_forward_prepared_first_two_batch_chunks{0}; // Zero inherits the regular size.
     std::size_t nvlink_forward_prepared_queue_depth{2};
     std::size_t nvlink_forward_threshold_tokens{0};
     std::size_t nvlink_forward_threshold_chunks{0};

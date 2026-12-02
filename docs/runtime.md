@@ -2726,6 +2726,7 @@ The list below covers common transport settings. The complete native field and o
 - `nvlink_forward_submit_epilogue_enabled` (default `false`)
 - `nvlink_forward_prepared_atomic_ring_enabled` (default `false`; requires submit/epilogue mode)
 - `nvlink_forward_prepared_batch_chunks`
+- `nvlink_forward_prepared_first_two_batch_chunks`
 - `nvlink_forward_prepared_queue_depth`
 - `nvlink_forward_prepared_nvtx_enabled`
 - `nvlink_forward_out_of_order_chunks_enabled`
@@ -2772,7 +2773,7 @@ Command-line overrides use `--key=value`. `--listen_port=value` also updates eve
 
 `nvlink_forward_preparation_enabled` defaults to `false`; disabling it retains
 legacy readiness counters, batching, barrier size negotiation, and submission.
-Enable it on **all local proxies** with an explicit fixed chunk count:
+Enable it on **all local proxies** with an explicit regular chunk count:
 
 ```bash
 # Example n=32; choose/tune this value on the Hopper nodes.
@@ -2790,7 +2791,8 @@ and JSON configuration support these settings:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `nvlink_forward_preparation_enabled` | `false` | Enable CPU preparation on the readiness thread. |
-| `nvlink_forward_prepared_batch_chunks` | `0` | Required explicit positive `n` when enabled; no automatically chosen batch size. |
+| `nvlink_forward_prepared_batch_chunks` | `0` | Regular chunk limit per batch. Set a positive value when enabling preparation. |
+| `nvlink_forward_prepared_first_two_batch_chunks` | `0` | Optional chunk limit for batches 0 and 1 of each sender's iteration. Zero uses the regular limit throughout. |
 | `nvlink_forward_prepared_queue_depth` | `2` | Reusable slots per proxy, including the slot being submitted; minimum 2. |
 | `nvlink_forward_prepared_nvtx_enabled` | `false` | Enable detailed prepared forwarding/preparation NVTX ranges in CUDA builds. |
 
@@ -2798,11 +2800,17 @@ The mode requires router routing, ordered chunks, batch API submission, and
 synchronization of all destination copies after each batch. Round-robin and ping-pong must be off.
 These conditions are validated at startup.
 
-In this mode the legacy token/chunk/min/max thresholds are ignored. Each remote
-peer's iteration is divided into exactly `n` received chunks per batch, except
-for its shorter final batch; the last chunk may itself contain fewer tokens.
-Local staging also uses `n` chunks plus a tail, but remains on the iteration
-coordinator thread. With `nvlink_forward_local_batch_sync_enabled=true`, both
+The prepared chunk limits take precedence over the legacy token/chunk/min/max
+thresholds. Each batch takes the configured number of chunks or the remainder of its source,
+whichever is smaller. The last chunk can contain fewer than `tokens_per_chunk` rows.
+For example, with `--nvlink_forward_prepared_first_two_batch_chunks=16` and
+`--nvlink_forward_prepared_batch_chunks=64`, each sender starts every iteration
+with limits of 16, 16, 64, 64, … chunks. Local staging goes first. If it takes
+one batch, the first RDMA-fed batch uses the second 16-chunk limit. If it takes
+two or more, every RDMA-fed batch uses 64. An empty source uses zero batches.
+The same sizes apply with local staging on the coordinator or in the prepared ring.
+
+With `nvlink_forward_local_batch_sync_enabled=true`, both
 phases use a one-stage local batch-start barrier without negotiating chunk
 counts or waiting for a second acknowledgment round. Each proxy publishes its
 arrival and waits for every active local proxy to arrive or retire. Independent

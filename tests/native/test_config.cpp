@@ -414,6 +414,7 @@ int main(int argc, char** argv) {
     assert(!config.nvlink_forward_local_staging_prepared_enabled);
     assert(!config.nvlink_forward_preparation_enabled);
     assert(config.nvlink_forward_prepared_batch_chunks == 0);
+    assert(config.nvlink_forward_prepared_first_two_batch_chunks == 0);
     assert(config.nvlink_forward_prepared_queue_depth == 2);
     auto prepared_config = ping_pong_config;
     prepared_config.nvlink_forward_ping_pong_enabled = false;
@@ -529,7 +530,7 @@ int main(int argc, char** argv) {
     auto large_prepared = prepared_config;
     large_prepared.nvlink_forward_prepared_batch_chunks = large_prepared.num_tokens + 1;
     rdma_proxy::validate_config(large_prepared);
-    for (int invalid = 0; invalid < 11; ++invalid) {
+    for (int invalid = 0; invalid < 12; ++invalid) {
         auto bad = prepared_config;
         if (invalid == 0) bad.nvlink_forward_prepared_batch_chunks = 0;
         if (invalid == 1) bad.nvlink_forward_prepared_queue_depth = 1;
@@ -545,6 +546,7 @@ int main(int argc, char** argv) {
         if (invalid == 8) bad.router_routing_enabled = false;
         if (invalid == 9) bad.nvlink_forwarding_enabled = false;
         if (invalid == 10) bad.nvlink_forward_prepared_batch_chunks = std::numeric_limits<std::size_t>::max();
+        if (invalid == 11) bad.nvlink_forward_prepared_first_two_batch_chunks = std::numeric_limits<std::size_t>::max();
         bool rejected = false;
         try { rdma_proxy::validate_config(bad); }
         catch (const std::runtime_error&) { rejected = true; }
@@ -561,6 +563,7 @@ int main(int argc, char** argv) {
         "--nvlink_forward_preparation_enabled=true",
         "--nvlink_forward_ping_pong2_enabled=true",
         "--nvlink_forward_prepared_batch_chunks=17",
+        "--nvlink_forward_prepared_first_two_batch_chunks=5",
         "--nvlink_forward_prepared_queue_depth=3",
     };
     const auto parsed_prepared = rdma_proxy::load_config(
@@ -574,9 +577,12 @@ int main(int argc, char** argv) {
     assert(!parsed_prepared.nvlink_forward_completion_notifications_enabled);
     rdma_proxy::validate_config(parsed_prepared);
     assert(parsed_prepared.nvlink_forward_prepared_batch_chunks == 17);
+    assert(parsed_prepared.nvlink_forward_prepared_first_two_batch_chunks == 5);
     assert(parsed_prepared.nvlink_forward_prepared_queue_depth == 3);
     assert(rdma_proxy::config_summary(parsed_prepared).find(
         "nvlink_forward_prepared_batch_chunks=17") != std::string::npos);
+    assert(rdma_proxy::config_summary(parsed_prepared).find(
+        "nvlink_forward_prepared_first_two_batch_chunks=5") != std::string::npos);
     // Exercise the new CLI flag without replacing coverage of the old mode.
     std::vector<const char*> split_args(std::begin(prepared_args), std::end(prepared_args));
     split_args.push_back("--nvlink_forward_ping_pong2_enabled=false");
@@ -656,6 +662,7 @@ int main(int argc, char** argv) {
                        "nvlink_forward_preparation_enabled":true,
                        "nvlink_forward_ping_pong2_enabled":true,
                        "nvlink_forward_prepared_batch_chunks":19,
+                       "nvlink_forward_prepared_first_two_batch_chunks":7,
                        "nvlink_forward_prepared_queue_depth":4})json";
     }
     const auto json_prepared = rdma_proxy::load_config_file("prepared_forwarding_config.json");
@@ -665,7 +672,19 @@ int main(int argc, char** argv) {
     assert(!json_prepared.nvlink_forward_completion_notifications_enabled);
     rdma_proxy::validate_config(json_prepared);
     assert(json_prepared.nvlink_forward_prepared_batch_chunks == 19);
+    assert(json_prepared.nvlink_forward_prepared_first_two_batch_chunks == 7);
     assert(json_prepared.nvlink_forward_prepared_queue_depth == 4);
+    const char* override_chunks[] = {"test_config", "--config", "prepared_forwarding_config.json",
+                                     "--nvlink_forward_prepared_first_two_batch_chunks=0"};
+    assert(rdma_proxy::load_config(4, const_cast<char**>(override_chunks)).nvlink_forward_prepared_first_two_batch_chunks == 0);
+    for (const char* invalid : {"--nvlink_forward_prepared_first_two_batch_chunks=-1",
+                                "--nvlink_forward_prepared_first_two_batch_chunks=1.5"}) {
+        override_chunks[3] = invalid;
+        bool rejected = false;
+        try { rdma_proxy::load_config(4, const_cast<char**>(override_chunks)); }
+        catch (const std::runtime_error&) { rejected = true; }
+        assert(rejected);
+    }
 
     {
         std::ofstream json("submit_epilogue_config.json");

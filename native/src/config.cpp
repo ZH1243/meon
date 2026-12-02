@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -386,6 +387,12 @@ void apply_arg(ProxyConfig& config, const std::string& key, const std::string& v
     else if (key == "nvlink_forward_prepared_batch_chunks") {
         config.nvlink_forward_prepared_batch_chunks = static_cast<std::size_t>(std::stoull(value));
     }
+    else if (key == "nvlink_forward_prepared_first_two_batch_chunks") {
+        const auto end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, config.nvlink_forward_prepared_first_two_batch_chunks);
+        if (result.ec != std::errc{} || result.ptr != end)
+            throw std::runtime_error(key + " must be a nonnegative integer chunk count");
+    }
     else if (key == "nvlink_forward_prepared_queue_depth") {
         config.nvlink_forward_prepared_queue_depth = static_cast<std::size_t>(std::stoull(value));
     }
@@ -753,6 +760,12 @@ static ProxyConfig parse_config_file(const std::string& path) {
         object, "nvlink_forward_prepared_nvtx_enabled", config.nvlink_forward_prepared_nvtx_enabled);
     config.nvlink_forward_prepared_batch_chunks = number_as<std::size_t>(
         object, "nvlink_forward_prepared_batch_chunks", config.nvlink_forward_prepared_batch_chunks);
+    const auto first_two_chunks = get_number(object, "nvlink_forward_prepared_first_two_batch_chunks",
+                                             config.nvlink_forward_prepared_first_two_batch_chunks);
+    if (first_two_chunks < 0 || first_two_chunks != std::floor(first_two_chunks) ||
+        first_two_chunks >= std::ldexp(1.0, std::numeric_limits<std::size_t>::digits))
+        throw std::runtime_error("nvlink_forward_prepared_first_two_batch_chunks must be a nonnegative integer chunk count");
+    config.nvlink_forward_prepared_first_two_batch_chunks = static_cast<std::size_t>(first_two_chunks);
     config.nvlink_forward_prepared_queue_depth = number_as<std::size_t>(
         object, "nvlink_forward_prepared_queue_depth", config.nvlink_forward_prepared_queue_depth);
     config.nvlink_forward_threshold_tokens = number_as<std::size_t>(
@@ -1134,6 +1147,10 @@ void validate_config(const ProxyConfig& config) {
                 std::numeric_limits<std::size_t>::max() / config.tokens_per_chunk) {
             throw std::runtime_error("nvlink_forward_prepared_batch_chunks must be > 0 and fit in tokens");
         }
+        if (config.nvlink_forward_prepared_first_two_batch_chunks >
+            std::numeric_limits<std::size_t>::max() / config.tokens_per_chunk) {
+            throw std::runtime_error("nvlink_forward_prepared_first_two_batch_chunks must fit in tokens");
+        }
         if (config.nvlink_forward_prepared_queue_depth < 2) {
             throw std::runtime_error("nvlink_forward_prepared_queue_depth must be >= 2");
         }
@@ -1482,6 +1499,7 @@ std::string config_summary(const ProxyConfig& config) {
         << " nvlink_forward_prepared_atomic_ring_enabled=" << (config.nvlink_forward_prepared_atomic_ring_enabled ? "true" : "false")
         << " nvlink_forward_prepared_nvtx_enabled=" << (config.nvlink_forward_prepared_nvtx_enabled ? "true" : "false")
         << " nvlink_forward_prepared_batch_chunks=" << config.nvlink_forward_prepared_batch_chunks
+        << " nvlink_forward_prepared_first_two_batch_chunks=" << config.nvlink_forward_prepared_first_two_batch_chunks
         << " nvlink_forward_prepared_queue_depth=" << config.nvlink_forward_prepared_queue_depth
         << " nvlink_forward_threshold_tokens=" << config.nvlink_forward_threshold_tokens
         << " nvlink_forward_threshold_chunks=" << config.nvlink_forward_threshold_chunks

@@ -634,7 +634,34 @@ struct PreparedForwardingTestAccess {
             throw std::runtime_error("disabled notifications still allocated or published");
         }
         const auto token_bytes = config.token_dimension * dtype_size(config.dtype);
-        std::size_t remote_batches = 0;
+        std::size_t expected_batches = 0;
+        auto check_batches = [&](int source_node, const auto& chunks) {
+            for (std::size_t first = 0, batch = 0; first < chunks.size(); ++batch) {
+                auto limit = config.nvlink_forward_prepared_batch_chunks;
+                if (expected_batches < 2 && config.nvlink_forward_prepared_first_two_batch_chunks)
+                    limit = config.nvlink_forward_prepared_first_two_batch_chunks;
+                const auto next = first + std::min(chunks.size() - first, limit);
+                if (config.nvlink_forward_notification_log_enabled) {
+                    // The direct input covers every source row, including the final partial chunk.
+                    const auto gpu = std::to_string(config.local_gpu_index);
+                    const auto sender = " src_gpu=" + gpu + " dst_gpu=" + gpu +
+                        " peer_rank=" + std::to_string(source_node) + " ";
+                    const auto start = chunks[first].start_token;
+                    const auto end = chunks[next - 1].start_token + chunks[next - 1].num_tokens;
+                    const auto range = " iteration=" + std::to_string(iteration) +
+                        " round=" + std::to_string(batch) + " batch=" + std::to_string(batch) +
+                        " start_token=" + std::to_string(start) + " num_tokens=" + std::to_string(end - start) + " ";
+                    std::lock_guard<std::mutex> lock(source.nvlink_forward_notification_log_mutex_);
+                    const auto& records = source.nvlink_forward_notification_log_queue_;
+                    if (std::none_of(records.begin(), records.end(), [&](const auto& record) {
+                            return record.find(sender) != std::string::npos && record.find(range) != std::string::npos;
+                        }))
+                        throw std::runtime_error("missing direct forwarding completion:" + sender + range);
+                }
+                first = next;
+                ++expected_batches;
+            }
+        };
         auto check_input = [&](int node, const void* input, const std::vector<uint8_t>& masks) {
             const auto column = (receiver.config_.local_gpu_index - config.local_gpu_index - 1 +
                 config.num_gpus_per_node) % config.num_gpus_per_node;
@@ -668,30 +695,26 @@ struct PreparedForwardingTestAccess {
                 throw std::runtime_error("direct input notification range mismatch");
             }
         };
+        if (config.router_local_input_staging_enabled) {
+            if (source.local_router_forwarding_completed_iterations_.load() != iteration + 1)
+                throw std::runtime_error("local forwarding returned before epilogue completion");
+            check_batches(config.node_rank, source.local_router_forwarding_chunks_);
+            check_input(config.node_rank, source.local_router_staging_buffer_->ptr,
+                        source.local_router_forwarding_routing_table_);
+        }
         for (std::size_t p = 0; p < source.peers_.size(); ++p) {
             const auto& peer = source.peers_[p];
             const auto chunks = peer.receive_chunks.size();
-            remote_batches += (chunks + config.nvlink_forward_prepared_batch_chunks - 1) /
-                config.nvlink_forward_prepared_batch_chunks;
+            check_batches(peer.peer_rank, peer.receive_chunks);
             check_input(peer.peer_rank, source.cuda_buffers_.peer_buffers()[p].recv.ptr,
                         peer.forwarding_routing_table);
             if (source.forwarding_next_chunk_by_peer_[p] != (iteration + 1) * chunks) {
                 throw std::runtime_error("completion cursor mismatch");
             }
         }
-        std::size_t local_batches = 0;
-        if (config.router_local_input_staging_enabled) {
-            if (source.local_router_forwarding_completed_iterations_.load() != iteration + 1)
-                throw std::runtime_error("local forwarding returned before epilogue completion");
-            const auto chunks = source.local_router_forwarding_chunks_.size();
-            local_batches = (chunks + config.nvlink_forward_prepared_batch_chunks - 1) /
-                config.nvlink_forward_prepared_batch_chunks;
-            check_input(config.node_rank, source.local_router_staging_buffer_->ptr,
-                        source.local_router_forwarding_routing_table_);
-        }
         std::lock_guard<std::mutex> lock(source.forwarding_mutex_);
-        if (source.forwarding_iteration_stats_.at(iteration).batch_count != remote_batches + local_batches) {
-            throw std::runtime_error("barrier changed a fixed batch size");
+        if (source.forwarding_iteration_stats_.at(iteration).batch_count != expected_batches) {
+            throw std::runtime_error("unexpected number of local and remote forwarding batches");
         }
     }
 
@@ -791,12 +814,17 @@ int main(int argc, char** argv) {
         config.nvlink_forward_completion_mode = scenario_query ? "stream_query" : "stream_sync";
         config.nvlink_forward_prepared_atomic_ring_enabled = scenario_atomic;
         config.nvlink_forward_prepared_batch_chunks = mode == 0 ? 1 : mode == 2 ? 1000 : 3;
+        if (mode == 1 || mode == 3 || mode == 5)
+            config.nvlink_forward_prepared_first_two_batch_chunks = 1;
         config.nvlink_forward_prepared_queue_depth = atomic_ring_depth4 ? 4 : 2;
         config.nvlink_forward_synchronize_batches = true;
         config.nvlink_forward_synchronize_iteration = false;
         config.nvlink_forward_local_batch_sync_enabled = local_batch_sync;
         config.nvlink_forward_completion_notifications_enabled = notifications;
-        if (complete_round_forwarding)
+        // Check the exact per-source rounds and token ranges on the split submitter as well.
+        config.nvlink_forward_notification_log_enabled = notifications && local_batch_sync &&
+            (mode == 1 || mode == 5) && (complete_round_forwarding || unified);
+        if (complete_round_forwarding || config.nvlink_forward_notification_log_enabled)
             config.nvlink_forward_notification_scheduling_mode = "complete_round";
         config.nvlink_forward_notification_queue_depth = 1;
         config.local_iteration_sync_enabled = true;
@@ -811,6 +839,7 @@ int main(int argc, char** argv) {
         const auto nonce = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         config.local_iteration_sync_run_id = "test_prepared_" + nonce;
         config.nvlink_forward_exchange_dir = "/tmp/test_prepared_" + nonce;
+        config.nvlink_forward_notification_log_dir = config.nvlink_forward_exchange_dir;
         for (int node = 1; node < config.num_nodes; ++node) {
             config.peers.push_back(PeerAddress{node, "mock-peer", 18515});
         }

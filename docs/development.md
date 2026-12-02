@@ -1518,6 +1518,50 @@ c++ -std=c++17 -g -O1 -fsanitize=thread -DNVTX_NO_IMPL -DRDMA_PROXY_HAVE_CUDA=1 
 "$replay_dir/worker"
 ```
 
+### Sizing the first two forward batches on H800
+
+In node 0 report 68, GPU 0's first peer-ready prefix followed up-kernel start by
+525, 577, 666 and 665 µs in iterations 1–4. At the 10 kHz sampling rate those
+intervals contained runs of 2, 1, 2 and 2 consecutive zero Tensor Active samples.
+Across the eight senders, the first 64-chunk round took 745–778 µs from the
+first peer copy start to the last peer copy end. The earliest peer-ready prefix
+on the node followed another 134–147 µs later. [Report 68 measurements](../results/h800-report-68/measurement-notes.txt)
+
+Rebuild on both Hopper hosts with
+`cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4`.
+Keep the report 68 arguments on both launchers and compare the following options
+with the original 64-chunk run.
+
+```bash
+--nvlink_forward_prepared_batch_chunks=64 \
+--nvlink_forward_prepared_first_two_batch_chunks=16
+```
+
+With 32 rows per chunk, the first two rounds each cover up to 512 source rows.
+Each later round covers up to 2,048. A source can end with a shorter batch.
+In `complete_round` mode a smaller round can publish sooner once the participating
+senders finish and enough expert rows are ready for an M cluster. Check the
+first three positive peer-dependent prefixes and GPU 0 Tensor Active in
+iterations 1–4 to see whether a gap moves to a later round. Also compare the
+slowest rank's full iteration time across both nodes with profiling off.
+The two-node weighted projection/return checks and paired timings require Hopper.
+
+Host verification used an Apple M1 Max on macOS 15.6.1, Debug C++ and CPU
+PyTorch 1.13.1. The native suite passed 47 tests and skipped seven CUDA tests.
+The worker suite ran 168 tests with eight skips. The mock checked batch ordinals,
+token ranges, payloads and completion frontiers across repeated iterations.
+With 8,192 rows per source and 32 rows per chunk, the observed local batches
+contained 16, 16, 64, 64, 64 and 32 chunks, followed by four 64-chunk remote
+batches. Both launchers passed the report 68 options and the 16-chunk override
+through the worker and native handle creation for all 16 rank mappings.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
 ## Pooled up GEMM on H200
 
 Use eight H200s per host. Start in the Meon checkout with the GPU/NIC maps and CUDA 12.9 environment from the [Hopper quick start](#hopper-h100-quick-start). The paired runs use one build and QuACK checkout. The pooled reference was inspected at QuACK revision `05e4efc4bb70fed084b3e2f8488f3ed316b1838b`. Run this setup on each host.

@@ -253,13 +253,15 @@ private:
     void enqueue_empty_forwarding_phases(uint64_t iteration);
     struct ForwardingBatchCompletion;
     struct ForwardingPingPongState;
+    struct PreparedBatchCursor;
     struct PreparedForwardingBatch;
     struct PreparedForwardingState;
     void initialize_prepared_forwarding();
+    std::size_t initial_batches_used_by_local_staging(uint64_t iteration) const;
     void prepare_forwarding_batch(PreparedForwardingBatch& batch, std::size_t peer_index,
-                                 uint64_t iteration, std::size_t first_chunk, std::size_t chunks);
+                                 uint64_t iteration, PreparedBatchCursor cursor, std::size_t chunks);
     bool publish_prepared_forwarding_batch(uint64_t iteration, std::size_t peer_index,
-                                          std::size_t first_chunk, std::size_t count, std::size_t& published);
+                                          PreparedBatchCursor cursor, std::size_t count, std::size_t& published);
     void request_benchmark_local_input(uint64_t iteration);
     void release_benchmark_local_forwarding(uint64_t iteration);
     bool wait_for_local_staging_receivers(uint64_t iteration);

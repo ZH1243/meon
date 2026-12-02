@@ -97,7 +97,8 @@ class CommunicationOnlyCliTests(unittest.TestCase):
                 recorder.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
                 recorder.chmod(0o700)
                 launched = subprocess.run(
-                    ["bash", str(script)], capture_output=True, text=True,
+                    ["bash", str(script), "--nvlink_forward_prepared_first_two_batch_chunks=16"],
+                    capture_output=True, text=True,
                     env={**os.environ, "TORCHRUN_BIN": str(recorder),
                          "RDMA_PROXY_GEMM_ARCH": "blackwell", "MASTER_ADDR": "127.0.0.1",
                          "PEER_HOST": "127.0.0.2", "CUDA_DEVICE_MAP": "0,1,2,3,4,5,6,7",
@@ -125,6 +126,8 @@ class CommunicationOnlyCliTests(unittest.TestCase):
                     values = dict(arg[2:].split("=", 1) for arg in native
                                   if arg.startswith("--") and "=" in arg)
                     self.assertEqual(values["num_nodes"], str(nodes))
+                    self.assertEqual(values["nvlink_forward_prepared_batch_chunks"], "64")
+                    self.assertEqual(values["nvlink_forward_prepared_first_two_batch_chunks"], "16")
                     for key in ("router_routing_enabled", "router_local_input_staging_enabled",
                                 "nvlink_forwarding_enabled", "nvlink_forward_preparation_enabled",
                                 "nvlink_forward_submit_epilogue_enabled"):

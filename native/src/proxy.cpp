@@ -178,6 +178,16 @@ struct Proxy::ForwardingRoundState {
     uint64_t rounds{0}, delay_ns{0}, max_delay_ns{0};
 };
 
+struct Proxy::PreparedBatchCursor {
+    std::size_t first_chunk{0};
+    std::size_t batch_index{0};
+
+    void advance(std::size_t chunks) {
+        first_chunk += chunks;
+        ++batch_index;
+    }
+};
+
 struct Proxy::PreparedForwardingBatch {
     bool local_source{false};
     bool local_phase_end{false};
@@ -257,6 +267,12 @@ namespace {
 // Transport-only arrivals are deliberately unequal to the ordinary epoch.
 // Existing readers wait for the plain value before activating NVLink or compute.
 constexpr uint64_t kTransportOnlyStart = uint64_t{1} << 63;
+
+std::size_t prepared_batch_chunk_limit(const ProxyConfig& config, std::size_t iteration_batch) {
+    if (iteration_batch < 2 && config.nvlink_forward_prepared_first_two_batch_chunks)
+        return config.nvlink_forward_prepared_first_two_batch_chunks;
+    return config.nvlink_forward_prepared_batch_chunks;
+}
 
 #if RDMA_PROXY_HAVE_CUDA
 class ScopedHandoffWaitRange {
@@ -5898,7 +5914,7 @@ void Proxy::process_local_router_forwarding_iteration(uint64_t iteration) {
         while (next_chunk < local_router_forwarding_chunks_.size()) {
             auto batch_chunks = std::min(
                 config_.nvlink_forward_preparation_enabled ?
-                    config_.nvlink_forward_prepared_batch_chunks : config_.nvlink_forward_max_threshold_chunks,
+                    prepared_batch_chunk_limit(config_, batch_index) : config_.nvlink_forward_max_threshold_chunks,
                 local_router_forwarding_chunks_.size() - next_chunk);
             batch_chunks = synchronize_local_nvlink_batch_start(
                 LocalNvlinkBatchSyncPhase::kLocalInputStaging,
@@ -5968,8 +5984,9 @@ void Proxy::initialize_prepared_forwarding() {
     }
     if (config_.nvlink_forward_local_staging_prepared_enabled)
         max_tokens = std::max(max_tokens, local_forwarding_masks().size());
-    max_tokens = std::min(max_tokens,
-        config_.nvlink_forward_prepared_batch_chunks * config_.tokens_per_chunk);
+    const auto max_batch_chunks = std::max(config_.nvlink_forward_prepared_batch_chunks,
+                                           config_.nvlink_forward_prepared_first_two_batch_chunks);
+    max_tokens = std::min(max_tokens, max_batch_chunks * config_.tokens_per_chunk);
     // A selected/unselected alternating sequence maximizes consecutive runs.
     const auto max_segments = max_tokens / 2 + max_tokens % 2;
     auto reserve = [&](std::vector<PreparedForwardingBatch>& slots) {
@@ -5982,9 +5999,21 @@ void Proxy::initialize_prepared_forwarding() {
     for (auto& lane : state.lanes) reserve(lane.slots);
 }
 
+std::size_t Proxy::initial_batches_used_by_local_staging(uint64_t iteration) const {
+    const auto initial = config_.nvlink_forward_prepared_first_two_batch_chunks;
+    if (!initial || !config_.router_local_input_staging_enabled) return 0;
+    // Remote descriptors can be built while the coordinator is still copying local rows.
+    // Count the first two nonempty local batches from the published route.
+    const auto chunks = prepared_forwarding_->staging.epoch == iteration + 1 ?
+        prepared_forwarding_->staging_chunks : local_router_forwarding_chunks_.size();
+    if (!chunks) return 0;
+    return chunks <= initial ? 1 : 2;
+}
+
 void Proxy::prepare_forwarding_batch(
     PreparedForwardingBatch& batch, std::size_t peer_index,
-    uint64_t iteration, std::size_t first_chunk, std::size_t chunk_count) {
+    uint64_t iteration, PreparedBatchCursor cursor, std::size_t chunk_count) {
+    const auto first_chunk = cursor.first_chunk;
     const bool local = config_.nvlink_forward_local_staging_prepared_enabled && peer_index == peers_.size();
     const auto& chunks = local ? local_router_forwarding_chunks_ : peers_.at(peer_index).receive_chunks;
     const bool packed_staging = local && prepared_forwarding_->staging.epoch == iteration + 1;
@@ -6046,7 +6075,7 @@ void Proxy::prepare_forwarding_batch(
     batch.peer_index = peer_index;
     batch.first_chunk = first_chunk;
     batch.chunk_count = chunk_count;
-    batch.batch_index = first_chunk / config_.nvlink_forward_prepared_batch_chunks;
+    batch.batch_index = cursor.batch_index;
     batch.bytes = 0;
     batch.notification_count = 0;
     auto notify = [&](int gpu, std::size_t token_start, std::size_t tokens,
@@ -6141,7 +6170,7 @@ bool Proxy::wait_for_local_staging_receivers(uint64_t iteration) {
 }
 
 bool Proxy::publish_prepared_forwarding_batch(uint64_t iteration, std::size_t peer_index,
-    std::size_t first_chunk, std::size_t count, std::size_t& published) {
+    PreparedBatchCursor cursor, std::size_t count, std::size_t& published) {
     auto& state = *prepared_forwarding_;
     const bool atomic_ring = config_.nvlink_forward_prepared_atomic_ring_enabled;
     const auto cancelled = [&] { return forwarding_stop_.load() || state.failed.load(); };
@@ -6179,7 +6208,7 @@ bool Proxy::publish_prepared_forwarding_batch(uint64_t iteration, std::size_t pe
     }
     // No queue or stream lock while scanning metadata.
     ScopedPreparedRange prepare(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepare/build_batch");
-    prepare_forwarding_batch(state.slots[slot_index], peer_index, iteration, first_chunk, count);
+    prepare_forwarding_batch(state.slots[slot_index], peer_index, iteration, cursor, count);
     prepare.end();
     ScopedPreparedRange publish(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepare/publish_batch");
     if (atomic_ring) {
@@ -6200,7 +6229,7 @@ bool Proxy::publish_prepared_forwarding_batch(uint64_t iteration, std::size_t pe
 void Proxy::prepared_forwarding_ready_loop() {
     auto& state = *prepared_forwarding_;
     const auto order = nvlink_forward_peer_order();
-    std::vector<std::size_t> next_chunk(peers_.size());
+    std::vector<PreparedBatchCursor> cursors(peers_.size());
     std::size_t published = 0;
     const auto cancelled = [&] { return forwarding_stop_.load() || state.failed.load(); };
     const auto wait_for_release = [&](uint64_t marker, bool local) {
@@ -6232,12 +6261,13 @@ void Proxy::prepared_forwarding_ready_loop() {
                 prepare_local_forwarding_routing_table();
             }
             const auto chunks = packed_staging ? state.staging_chunks : local_router_forwarding_chunks_.size();
-            std::size_t first_chunk = 0;
+            PreparedBatchCursor local;
             do {
-                const auto count = std::min(config_.nvlink_forward_prepared_batch_chunks, chunks - first_chunk);
-                if (!publish_prepared_forwarding_batch(iteration, peers_.size(), first_chunk, count, published)) return;
-                first_chunk += count;
-            } while (first_chunk < chunks);
+                const auto count = std::min(prepared_batch_chunk_limit(config_, local.batch_index),
+                                            chunks - local.first_chunk);
+                if (!publish_prepared_forwarding_batch(iteration, peers_.size(), local, count, published)) return;
+                local.advance(count);
+            } while (local.first_chunk < chunks);
         }
 
         // Wait outside the route lock so the coordinator can finish peer transport setup.
@@ -6246,26 +6276,29 @@ void Proxy::prepared_forwarding_ready_loop() {
         if (config_.router_dynamic_routing_enabled && routing_iteration_ != iteration)
             throw std::runtime_error("forwarding activated before installing the iteration routes");
         const auto required_count = config_.router_dynamic_routing_enabled ? 1 : marker;
-        std::fill(next_chunk.begin(), next_chunk.end(), 0);
+        std::fill(cursors.begin(), cursors.end(), PreparedBatchCursor{});
+        auto iteration_batch = initial_batches_used_by_local_staging(iteration);
         while (!cancelled()) {
             bool all_prepared = true;
             bool progressed = false;
             for (const auto p : order) {
                 const auto& chunks = peers_[p].receive_chunks;
-                if (next_chunk[p] == chunks.size()) continue;
+                auto& cursor = cursors[p];
+                if (cursor.first_chunk == chunks.size()) continue;
                 all_prepared = false;
-                const auto count = std::min(config_.nvlink_forward_prepared_batch_chunks,
-                                            chunks.size() - next_chunk[p]);
+                const auto count = std::min(prepared_batch_chunk_limit(config_, iteration_batch),
+                                            chunks.size() - cursor.first_chunk);
                 bool ready = true;
                 for (std::size_t c = 0; c < count; ++c) {
-                    if (!forwarding_chunk_available(peers_[p], chunks[next_chunk[p] + c], required_count)) {
+                    if (!forwarding_chunk_available(peers_[p], chunks[cursor.first_chunk + c], required_count)) {
                         ready = false;
                         break;
                     }
                 }
                 if (!ready) continue;
-                if (!publish_prepared_forwarding_batch(iteration, p, next_chunk[p], count, published)) return;
-                next_chunk[p] += count;
+                if (!publish_prepared_forwarding_batch(iteration, p, cursor, count, published)) return;
+                cursor.advance(count);
+                ++iteration_batch;
                 progressed = true;
             }
             if (all_prepared) break;
@@ -6282,7 +6315,7 @@ void Proxy::ping_pong2_ready_loop() {
     auto& state = *prepared_forwarding_;
     uint64_t sequence = 0;
     const auto order = nvlink_forward_peer_order();
-    std::vector<std::size_t> next_chunk(peers_.size(), 0);
+    std::vector<PreparedBatchCursor> cursors(peers_.size());
     const auto cancelled = [&] { return forwarding_stop_.load() || state.failed.load(); };
     for (uint64_t iteration = 0;
          !cancelled() && (config_.num_iterations == 0 || iteration < config_.num_iterations);
@@ -6299,20 +6332,22 @@ void Proxy::ping_pong2_ready_loop() {
         auto routes_lock = lock_forwarding_routes();
         if (config_.router_dynamic_routing_enabled && routing_iteration_ != iteration)
             throw std::runtime_error("forwarding activated before installing the iteration routes");
-        std::fill(next_chunk.begin(), next_chunk.end(), 0);
+        std::fill(cursors.begin(), cursors.end(), PreparedBatchCursor{});
+        const auto initial_local_batches = initial_batches_used_by_local_staging(iteration);
         while (!cancelled()) {
             bool all_prepared = true;
             bool progressed = false;
             for (const auto p : order) {
                 const auto& peer = peers_[p];
                 const auto& chunks = peer.receive_chunks;
-                if (next_chunk[p] == chunks.size()) continue;
+                auto& cursor = cursors[p];
+                if (cursor.first_chunk == chunks.size()) continue;
                 all_prepared = false;
-                const auto count = std::min(config_.nvlink_forward_prepared_batch_chunks,
-                                            chunks.size() - next_chunk[p]);
+                const auto count = std::min(prepared_batch_chunk_limit(config_, initial_local_batches + ordinal),
+                                            chunks.size() - cursor.first_chunk);
                 bool ready = true;
                 for (std::size_t c = 0; c < count; ++c) {
-                    if (!forwarding_chunk_available(peer, chunks[next_chunk[p] + c], required_count)) {
+                    if (!forwarding_chunk_available(peer, chunks[cursor.first_chunk + c], required_count)) {
                         ready = false;
                         break;
                     }
@@ -6336,7 +6371,7 @@ void Proxy::ping_pong2_ready_loop() {
                 }
                 // No queue or stream lock while scanning metadata.
                 ScopedPreparedRange prepare(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepare/build_batch");
-                prepare_forwarding_batch(queue.slots[slot_index], p, iteration, next_chunk[p], count);
+                prepare_forwarding_batch(queue.slots[slot_index], p, iteration, cursor, count);
                 queue.slots[slot_index].submission_sequence = sequence++;
                 queue.slots[slot_index].lane_round = ordinal / 2 + 1;
                 ++ordinal;
@@ -6348,7 +6383,7 @@ void Proxy::ping_pong2_ready_loop() {
                     ++queue.produced; // mutex release publishes all argument arrays
                 }
                 queue.changed.notify_all();
-                next_chunk[p] += count;
+                cursor.advance(count);
                 progressed = true;
             }
             if (all_prepared) break;

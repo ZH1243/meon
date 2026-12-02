@@ -1146,18 +1146,28 @@ extern "C" int rme2_submit(Rme2Proxy* p, uint64_t iteration, const int32_t* offs
         p->changed.notify_all();
     });
 }
+static void wait_metadata(Rme2Proxy* p, uint64_t iteration, RdmaProxyBenchmarkLocalStaging* staging) {
+    require(p && iteration, "invalid metadata wait");
+    std::unique_lock<std::mutex> lock(p->mutex);
+    require(p->source_r && p->staging_graph && p->sequence == iteration && (p->pending || p->done),
+            "metadata wait requires a submitted staging and source snapshot generation");
+    p->changed.wait(lock, [&] {
+        return p->metadata_ready_epoch == iteration || p->done || p->stopping.load();
+    });
+    require(p->failure.empty(), p->failure.c_str());
+    require(!p->stopping.load() && p->metadata_ready_epoch == iteration, "metadata wait cancelled");
+    if (staging)
+        *staging = rme2::local_staging_view(iteration, p->node, p->tokens, p->source_host, p->staging_end);
+    p->source_waited_epoch = iteration;
+}
 extern "C" int rme2_wait_metadata(Rme2Proxy* p, uint64_t iteration) {
+    return api([&] { wait_metadata(p, iteration, nullptr); });
+}
+extern "C" int rme2_wait_metadata_local_staging(Rme2Proxy* p, uint64_t iteration,
+                                               RdmaProxyBenchmarkLocalStaging* staging) {
     return api([&] {
-        require(p && iteration, "invalid metadata wait");
-        std::unique_lock<std::mutex> lock(p->mutex);
-        require(p->source_r && p->staging_graph && p->sequence == iteration && (p->pending || p->done),
-                "metadata wait requires a submitted staging and source snapshot generation");
-        p->changed.wait(lock, [&] {
-            return p->metadata_ready_epoch == iteration || p->done || p->stopping.load();
-        });
-        require(p->failure.empty(), p->failure.c_str());
-        require(!p->stopping.load() && p->metadata_ready_epoch == iteration, "metadata wait cancelled");
-        p->source_waited_epoch = iteration;
+        require(staging && staging->struct_size >= sizeof(*staging), "invalid local staging output");
+        wait_metadata(p, iteration, staging);
     });
 }
 extern "C" int rme2_wait(Rme2Proxy* p, Rme2Stats* stats) {

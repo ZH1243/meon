@@ -6,6 +6,16 @@
 #include <stdexcept>
 
 namespace rme2 {
+inline RdmaProxyBenchmarkLocalStaging local_staging_view(uint64_t epoch, int node, int tokens,
+        const receiver::SourceSnapshot& local, void* event) {
+    const auto* offsets = local.node_offsets;
+    if (!epoch || !event || node < 0 || node >= two::nodes || !offsets ||
+        !receiver::valid_source_offsets(offsets[0], offsets[1], offsets[2], tokens) || (offsets[2] && !local.x4))
+        throw std::runtime_error("invalid local staging source");
+    return {sizeof(RdmaProxyBenchmarkLocalStaging), epoch, static_cast<uint64_t>(offsets[node + 1] - offsets[node]),
+            local.x4 ? local.x4 + offsets[node] : nullptr, event};
+}
+
 // The caller holds the proxy mutex and has observed a successful wait for iteration.
 inline void collect_benchmark_route_views(uint64_t iteration, int tokens,
         const std::array<Installed, two::sources>& installed, const two::InstalledX3X4& remote,

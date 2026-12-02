@@ -154,9 +154,16 @@ int rme2_wait(Rme2Proxy*, Rme2Stats*);
 /* Optional two-node wait for the submitted 1-based epoch with a captured
  * staging graph and source snapshot. Opens source_snapshot_view and
  * benchmark_route_views once the host records and owner-GPU indices are visible.
- * Staging can still be writing its destinations. A successful full rme2_wait
- * remains required before consuming those destinations, resubmitting or disconnecting. */
+ * Staging can still be writing its destinations. With this wait alone, a
+ * successful full rme2_wait is required before consuming those destinations,
+ * resubmitting or disconnecting. */
 int rme2_wait_metadata(Rme2Proxy*, uint64_t iteration);
+/* Same wait, also returning this node's packed x4 slice and the event already
+ * recorded after this epoch's staging graph. Initialize struct_size. Readers
+ * may consume staged bytes after the event completes. Retire users of the
+ * slice and event before the next submit or destroy and collect the full wait. */
+struct RdmaProxyBenchmarkLocalStaging;
+int rme2_wait_metadata_local_staging(Rme2Proxy*, uint64_t iteration, struct RdmaProxyBenchmarkLocalStaging*);
 int rme2_view(Rme2Proxy*, int source, const int32_t** offsets,
               const int32_t** indices, int* count);
 /* Two-node only: remote same-index source's slice for this node, borrowed

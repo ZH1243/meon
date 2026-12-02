@@ -92,8 +92,12 @@ With a captured staging graph and source snapshot, an embedding can call
 ABI 15 call waits for the host records and owner-GPU index writes. It opens
 `rme2_benchmark_route_views` and `rme2_source_snapshot_view` for the submitted
 1-based epoch, so route installation can overlap the local staging gather.
-The embedding must still call `rme2_wait` successfully before using the staged
-tokens, reusing inputs or disconnecting. Per-source
+An embedding using `rme2_wait_metadata_local_staging` also receives the
+local-node x4 slice and the CUDA event recorded after that epoch's gather.
+It can prepare copies immediately and read the staged tokens once the event
+completes. Retire both the borrowed slice and the event's readers before the
+next submit. The embedding still collects the full `rme2_wait` result before
+reusing inputs or disconnecting. Per-source
 `rme2_view` and `rme2_x3_x4_view` also use the full wait. The embedding
 retains each borrowed route until its payload readers retire.
 

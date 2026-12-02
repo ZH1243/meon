@@ -49,6 +49,7 @@ public:
                                                 const RdmaProxyBenchmarkHostRoute& host_route,
                                                 const RdmaProxyBenchmarkDeviceIndices* device_indices = nullptr,
                                                 BenchmarkInstall mode = BenchmarkInstall::Synchronous);
+    void start_benchmark_local_forwarding(uint64_t iteration, const RdmaProxyBenchmarkLocalStaging& staging);
     void complete_benchmark_staging(uint64_t iteration);
     void retire_borrowed_benchmark_routing(uint64_t iteration);
     void run();
@@ -260,6 +261,7 @@ private:
     bool publish_prepared_forwarding_batch(uint64_t iteration, std::size_t peer_index,
                                           std::size_t first_chunk, std::size_t count, std::size_t& published);
     void request_benchmark_local_input(uint64_t iteration);
+    void release_benchmark_local_forwarding(uint64_t iteration);
     bool wait_for_local_staging_receivers(uint64_t iteration);
     void prepared_forwarding_ready_loop();
     void prepared_forwarding_loop();
@@ -560,6 +562,7 @@ private:
     std::atomic<uint64_t> local_router_input_early_ready_requested_{0};
     std::atomic<uint64_t> local_router_input_early_ready_completed_{0};
     std::size_t local_router_input_early_ready_tokens_{0};
+    bool (*benchmark_staging_event_ready_)(void*, bool) = query_recorded_cuda_event;
     // Installed only by the friend fixture before the receiver can consume work.
     std::function<void()> local_router_input_early_ready_test_hook_;
     std::string forwarding_error_;

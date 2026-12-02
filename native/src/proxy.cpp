@@ -219,7 +219,11 @@ struct Proxy::PreparedForwardingState {
     std::size_t produced{0};
     std::size_t consumed{0};
     std::atomic<bool> failed{false};
-    std::atomic<uint64_t> local_iteration{0};  // receiver armed for early staged forwarding
+    // Written by the exchange caller before local_iteration is released. The previous
+    // generation's producer and submitter retire before its route can be replaced.
+    RdmaProxyBenchmarkLocalStaging staging{};
+    std::size_t staging_chunks{0};
+    std::atomic<uint64_t> local_iteration{0};  // local destination buffers may receive copies
     std::atomic<uint64_t> active_iteration{0}; // payload start barrier passed
     std::atomic<uint64_t> scanned_iteration{0}; // final metadata read by the preparer
 
@@ -635,6 +639,25 @@ void Proxy::install_borrowed_benchmark_route_views(uint64_t iteration, const Rdm
     }
 }
 
+void Proxy::start_benchmark_local_forwarding(uint64_t iteration, const RdmaProxyBenchmarkLocalStaging& staging) {
+    if (staging.struct_size < sizeof(staging) || !iteration || !staging.epoch || staging.epoch != iteration + 1 ||
+        !staging.staging_event || staging.rows > config_.num_tokens || (staging.rows && !staging.x4))
+        throw std::runtime_error("invalid benchmark local staging handoff");
+    if (!config_.router_benchmark_metadata_enabled || !local_publication_binding_.stream ||
+        config_.num_nodes != 2 || config_.num_gpus_per_node != 8 || !routing_install_required(iteration) ||
+        benchmark_expert_lists_borrowed_)
+        throw std::runtime_error("local forwarding requires a refreshed bound route after retirement");
+    if (!config_.nvlink_forward_local_staging_prepared_enabled || !forwarding_rounds_) return;
+    if (prepared_forwarding_->staging.epoch == staging.epoch)
+        throw std::runtime_error("benchmark local forwarding already released for this iteration");
+    prepared_forwarding_->staging = staging;
+    prepared_forwarding_->staging_chunks = staging.rows / config_.tokens_per_chunk +
+        (staging.rows % config_.tokens_per_chunk != 0);
+    release_benchmark_local_forwarding(iteration);
+    if (config_.router_benchmark_staging_release_nvtx_enabled)
+        mark_iteration("router/staging_release/local_forwarding_requested", iteration);
+}
+
 void Proxy::complete_benchmark_staging(uint64_t iteration) {
     if (routing_failed_ || !has_split_benchmark_route(iteration) || local_router_input_staged_)
         throw std::runtime_error("staging completion requires the matching pending benchmark route");
@@ -652,6 +675,10 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
         throw std::runtime_error("benchmark routing already installed for this iteration");
     if (benchmark_expert_lists_borrowed_)
         throw std::runtime_error("retire the previous borrowed benchmark routing before installing its successor");
+    const auto* staging = prepared_forwarding_ && prepared_forwarding_->staging.epoch == iteration + 1 ?
+        &prepared_forwarding_->staging : nullptr;
+    if (staging && mode != BenchmarkInstall::BeforeStaging)
+        throw std::runtime_error("released local forwarding requires the matching split installer");
     const int world = config_.num_nodes * config_.num_gpus_per_node;
     if (handoff.struct_size < sizeof(handoff) || handoff.num_sources != world || !handoff.sources)
         throw std::runtime_error("invalid benchmark routing descriptor or source count");
@@ -727,6 +754,11 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
         ScopedPreparedRange source_route(trace_install, "router/route_install/source_route_validation", iteration);
         route.source->borrow_benchmark_host(host_route->r, host_route->node_offsets, host_route->x3,
                                            host_route->x4, host_route->packed_count, local_weights);
+        if (staging) {
+            const auto masks = route.source->token_masks_view(config_.node_rank);
+            if (masks.size() != staging->rows || (staging->rows && masks.data() != staging->x4))
+                throw std::runtime_error("compute route does not match the released local forwarding slice");
+        }
     } else if (host_route) {
         route.source->initialize_benchmark_host(host_route->r, host_route->node_offsets, host_route->x3,
                                                 host_route->x4, host_route->packed_count, local_weights);
@@ -786,12 +818,7 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
         if (config_.nvlink_forwarding_enabled) {
             cuda_buffers_.install_iteration_expert_metadata(std::move(route.incoming_experts), iteration,
                                                            device_indices, trace_install);
-            if (split) {
-                // The allocation is stable during the gather. Publication also
-                // requires this iteration's staging completion.
-                local_router_staging_buffer_ = &cuda_buffers_.nvlink_receive_buffer_for_source(
-                    config_.node_rank, config_.local_gpu_index).recv;
-            } else {
+            if (!split) {
                 prepare_forwarding_routing_tables();
                 reset_peer_forwarding_progress();
                 prepare_local_forwarding_routing_table();
@@ -1093,8 +1120,15 @@ void Proxy::request_benchmark_local_input(uint64_t iteration) {
     if (!config_.nvlink_forward_local_staging_prepared_enabled) return;
     const auto marker = iteration + 1;
     if (forwarding_rounds_) forwarding_round_requested_.store(marker, std::memory_order_release);
-    // Reserve round zero of the existing staged-batch arrival for receiver readiness.
-    // The submitter can publish round one only after the local producer sees this epoch.
+    // An event-backed sender may already have advanced to round one or later.
+    if (prepared_forwarding_->local_iteration.load(std::memory_order_acquire) != marker)
+        release_benchmark_local_forwarding(iteration);
+}
+
+void Proxy::release_benchmark_local_forwarding(uint64_t iteration) {
+    const auto marker = iteration + 1;
+    // Round zero advertises reusable destination storage. The first real batch
+    // still participates in the existing per-round bandwidth handshake.
     auto& arrival = local_iteration_sync_slot(config_.local_gpu_index)->prepared_arrivals[
         static_cast<std::size_t>(LocalNvlinkBatchSyncPhase::kLocalInputStaging)];
     atomic_store_u64(&arrival.round, 0);
@@ -1583,7 +1617,8 @@ void Proxy::arm_return_copies(uint64_t iteration) {
 
 void Proxy::finish_run() {
     if (!initialized_) throw std::runtime_error("proxy is not initialized");
-    if (payload_state_ != PayloadState::Pending || early_forward_result_.valid())
+    if (payload_state_ != PayloadState::Pending || early_forward_result_.valid() ||
+        (prepared_forwarding_ && prepared_forwarding_->staging.epoch > completed_routing_iterations_.load()))
         throw std::runtime_error("cannot finish run with an incomplete iteration");
     if (config_.num_iterations != 0) {
         report_rdma_bandwidth_summary();
@@ -3595,8 +3630,16 @@ void Proxy::drain_nvlink_forward_notification_queue(NvlinkForwardNotificationQue
             // Do not feed it to either readiness or the current collector.
             // Use the receiver's installed epoch: the coordinator can publish
             // a new request after begin_forwarding_round_iteration() above.
-            if (notification.iteration >= forwarding_rounds_->receiver_epoch)
+            if (notification.iteration >= forwarding_rounds_->receiver_epoch) {
+                // A staged-only generation can be torn down before its gather
+                // scheduler is armed. Drain these records without exposing rows.
+                if (forwarding_stop_.load() && (notification.flags & kForwardRoundLocalFlag) &&
+                    prepared_forwarding_ && prepared_forwarding_->local_only(notification.iteration + 1)) {
+                    atomic_store_u64(&queue->tail, tail + 1);
+                    continue;
+                }
                 return;
+            }
             collect_forwarding_round_notification(notification);
         } else if (config_.router_routing_enabled) {
             cuda_buffers_.process_router_notification_completion(
@@ -4586,6 +4629,9 @@ void Proxy::start_forwarding_thread() {
     prepare_forwarding_destinations();
     prepare_forwarding_notification_destinations();
     initialize_nvlink_forward_notification_dispatch();
+    if (config_.router_local_input_staging_enabled)
+        local_router_staging_buffer_ = &cuda_buffers_.nvlink_receive_buffer_for_source(
+            config_.node_rank, config_.local_gpu_index).recv;
     if (!config_.router_dynamic_routing_enabled) {
         if (!config_.nvlink_forward_use_round_robin) prepare_forwarding_routing_tables();
         prepare_local_forwarding_routing_table();
@@ -4805,7 +4851,6 @@ void Proxy::prepare_local_forwarding_routing_table() {
     local_router_forwarding_chunks_.clear();
     local_router_forwarding_routing_table_.clear();
     local_router_next_destination_token_.clear();
-    local_router_staging_buffer_ = nullptr;
     if (config_.router_local_input_staging_enabled) {
         const auto local_x3 = active_routing().token_indices_view(config_.node_rank);
         const auto local_x4 = active_routing().token_masks_view(config_.node_rank);
@@ -4823,8 +4868,6 @@ void Proxy::prepare_local_forwarding_routing_table() {
             local_router_forwarding_routing_table_ = normalize_router_x4_view_for_nvlink(
                 local_x4, config_.num_gpus_per_node);
         }
-        local_router_staging_buffer_ = &cuda_buffers_.nvlink_receive_buffer_for_source(
-            config_.node_rank, config_.local_gpu_index).recv;
         local_router_next_destination_token_.assign(
             forwarding_destinations_.size(), 0);
         RDMA_PROXY_LOG_INFO(
@@ -5944,10 +5987,12 @@ void Proxy::prepare_forwarding_batch(
     uint64_t iteration, std::size_t first_chunk, std::size_t chunk_count) {
     const bool local = config_.nvlink_forward_local_staging_prepared_enabled && peer_index == peers_.size();
     const auto& chunks = local ? local_router_forwarding_chunks_ : peers_.at(peer_index).receive_chunks;
+    const bool packed_staging = local && prepared_forwarding_->staging.epoch == iteration + 1;
+    const auto total_chunks = packed_staging ? prepared_forwarding_->staging_chunks : chunks.size();
     batch.local_source = local;
-    batch.local_phase_end = local && first_chunk + chunk_count == chunks.size();
+    batch.local_phase_end = local && first_chunk + chunk_count == total_chunks;
     // Empty local sources still retire a phase marker, releasing other proxies' barriers.
-    if (local && chunks.empty()) {
+    if (local && total_chunks == 0) {
         batch.iteration = iteration;
         batch.peer_index = peer_index;
         batch.first_chunk = batch.chunk_count = batch.batch_index = batch.bytes = batch.notification_count = 0;
@@ -5956,16 +6001,25 @@ void Proxy::prepare_forwarding_batch(
             iteration, config_.node_rank, peer_index, false, true);
         return;
     }
-    if (chunk_count == 0 || first_chunk >= chunks.size() ||
-        chunk_count > chunks.size() - first_chunk) {
+    if (chunk_count == 0 || first_chunk >= total_chunks || chunk_count > total_chunks - first_chunk) {
         throw std::runtime_error("invalid prepared forwarding chunk range");
     }
-    const auto start = chunks[first_chunk].start_token;
-    const auto& last = chunks[first_chunk + chunk_count - 1];
-    const auto end = last.start_token + last.num_tokens;
-    const auto routes = local ? local_forwarding_masks() :
-        TokenMaskView{peers_[peer_index].forwarding_routing_table.data(),
-                      peers_[peer_index].forwarding_routing_table.size()};
+    const auto next_chunk = first_chunk + chunk_count;
+    std::size_t start, end;
+    TokenMaskView routes;
+    if (packed_staging) {
+        const auto& staging = prepared_forwarding_->staging;
+        routes = {staging.x4, staging.rows};
+        start = first_chunk * config_.tokens_per_chunk;
+        end = next_chunk == total_chunks ? staging.rows : next_chunk * config_.tokens_per_chunk;
+    } else {
+        routes = local ? local_forwarding_masks() :
+            TokenMaskView{peers_[peer_index].forwarding_routing_table.data(),
+                          peers_[peer_index].forwarding_routing_table.size()};
+        start = chunks[first_chunk].start_token;
+        const auto& last = chunks[next_chunk - 1];
+        end = last.start_token + last.num_tokens;
+    }
     if (end > routes.size() || start >= end) {
         throw std::runtime_error("invalid prepared forwarding routing range");
     }
@@ -6048,7 +6102,7 @@ void Proxy::prepare_forwarding_batch(
         if (selected != 0) notify(destination.gpu_index, destination_start, selected, base, 0);
     }
     complete_forwarding_round_records(batch.notifications.data(), batch.notification_count,
-        iteration, source_node, peer_index, true, first_chunk + chunk_count == chunks.size());
+        iteration, source_node, peer_index, true, next_chunk == total_chunks);
     if (!local) forwarding_compaction_next_source_token_by_peer_[peer_index] = end;
 }
 
@@ -6056,6 +6110,15 @@ bool Proxy::wait_for_local_staging_receivers(uint64_t iteration) {
     ScopedPreparedRange wait(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/local_receivers_ready");
     const auto marker = iteration + 1;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.completion_timeout_ms);
+    if (prepared_forwarding_->staging.epoch == marker) {
+        ScopedPreparedRange staging(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/staging_event_wait");
+        while (!benchmark_staging_event_ready_(prepared_forwarding_->staging.staging_event, config_.mock_mode)) {
+            if (forwarding_stop_.load() || prepared_forwarding_->failed.load()) return false;
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("timed out waiting for the local staging gather");
+            cpu_relax();
+        }
+    }
     for (int gpu = 0; gpu < config_.num_gpus_per_node; ++gpu) {
         const auto& arrival = local_iteration_sync_slot(gpu)->prepared_arrivals[
             static_cast<std::size_t>(LocalNvlinkBatchSyncPhase::kLocalInputStaging)];
@@ -6159,12 +6222,16 @@ void Proxy::prepared_forwarding_ready_loop() {
         const auto marker = iteration + 1;
         if (config_.nvlink_forward_local_staging_prepared_enabled) {
             if (!wait_for_release(marker, true)) return;
-            if (state.local_iteration.load(std::memory_order_acquire) == marker) {
+            const bool packed_staging = state.staging.epoch == marker;
+            if (packed_staging) {
+                // The first batch needs only its packed row range and seven cursors.
+                local_router_next_destination_token_.resize(forwarding_destinations_.size());
+            } else if (state.local_iteration.load(std::memory_order_acquire) == marker) {
                 // This producer owns local chunks and cursors. The borrowed source stays live
                 // through the final scan and iteration_done. Peer transport owns separate tables.
                 prepare_local_forwarding_routing_table();
             }
-            const auto chunks = local_router_forwarding_chunks_.size();
+            const auto chunks = packed_staging ? state.staging_chunks : local_router_forwarding_chunks_.size();
             std::size_t first_chunk = 0;
             do {
                 const auto count = std::min(config_.nvlink_forward_prepared_batch_chunks, chunks - first_chunk);

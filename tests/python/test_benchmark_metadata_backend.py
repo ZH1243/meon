@@ -24,6 +24,8 @@ class ProviderTests(unittest.TestCase):
         p.install_host_routing = p.source_snapshot_view = None
         p.batched_route_view = None
         p.wait_metadata = p.install_before_staging = p.complete_staging = None
+        p.wait_local_staging = p.start_local_forwarding = None
+        p.local_staging = backend.BenchmarkLocalStaging(C.sizeof(backend.BenchmarkLocalStaging))
         p.install_device_indices = p.device_indices = None
         p.borrow_source_route = False
         p._last_stats = {}
@@ -355,6 +357,10 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue(p.supports_metadata_before_staging)
         self.assertEqual(p.install_before_staging.argtypes, p.install_device_indices.argtypes)
         self.assertEqual(p.complete_staging.argtypes, [C.c_void_p, C.c_uint64])
+        self.assertIsNone(p.start_local_forwarding)
+        lib.rdma_proxy_start_benchmark_local_forwarding = MagicMock()
+        p._bind(concurrent_compute=True)
+        self.assertEqual(p.start_local_forwarding.argtypes, [C.c_void_p, C.c_uint64, C.POINTER(backend.BenchmarkLocalStaging)])
         p.wait_metadata = None
         self.assertFalse(p.supports_metadata_before_staging)
         del lib.rdma_proxy_install_borrowed_benchmark_route_views
@@ -431,8 +437,11 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.last_stats["a_idx_storage"], "exchange_device")
 
     def test_early_metadata_releases_staging_with_or_without_an_extents_callback(self):
-        for callback, failure in itertools.product((False, True), (None, "metadata", "install", "staging", "release")):
-            with self.subTest(callback=callback, failure=failure):
+        failures = (None, "metadata", "forward", "install", "staging", "release")
+        for callback, event_handoff, failure in itertools.product((False, True), (False, True), failures):
+            if failure == "forward" and not event_handoff:
+                continue
+            with self.subTest(callback=callback, event_handoff=event_handoff, failure=failure):
                 p = self.provider()
                 events = []
                 def step(name):
@@ -449,7 +458,7 @@ class ProviderTests(unittest.TestCase):
                 p.session = SimpleNamespace(handle=123, submit=MagicMock(), check=lambda status: self.assertEqual(status, 0),
                                             wait_stats=lambda: step("staging") or counters)
                 record, host = backend.BenchmarkRouting(), backend.BenchmarkHostRoute()
-                p._collect_route_views = lambda epoch: (record, host)
+                p._collect_route_views = lambda epoch: step("views") or (record, host)
                 p._install = MagicMock(side_effect=AssertionError("used post-staging installer"))
                 def wait_metadata(handle, sequence):
                     self.assertEqual((handle, sequence), (123, 2))
@@ -467,9 +476,22 @@ class ProviderTests(unittest.TestCase):
                     self.assertEqual(live, (42, 7))
                     step("bind")
                 p.wait_metadata, p.install_before_staging, p.complete_staging = wait_metadata, install, release
+                if event_handoff:
+                    def wait_local(handle, sequence, output):
+                        output._obj.epoch = sequence
+                        output._obj.staging_event = 0xCAFE
+                        return wait_metadata(handle, sequence)
+                    def start_local(handle, epoch, staging):
+                        self.assertEqual((handle, epoch, staging._obj.epoch, staging._obj.staging_event),
+                                         (p.handle, 1, 2, 0xCAFE))
+                        return step("forward")
+                    p.wait_local_staging, p.start_local_forwarding = wait_local, start_local
+                    p.wait_metadata = MagicMock(side_effect=AssertionError("legacy wait"))
                 p.library = SimpleNamespace(rdma_proxy_get_routing_extents=extents)
                 options = {"on_metadata_installed": bind} if callback else {"split_staging_wait": True}
-                expected = ["metadata", "install", "extents"]
+                expected = ["metadata", "views", "install", "extents"]
+                if event_handoff:
+                    expected.insert(1, "forward")
                 if callback:
                     p.torch = MagicMock()
                     p.torch.cuda.nvtx.mark.side_effect = step

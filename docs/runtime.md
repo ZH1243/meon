@@ -344,13 +344,18 @@ arrived and are handled by the same scheduler lock.
 
 With `nvlink_forward_local_staging_prepared_enabled=true`, a refreshed direct
 benchmark route can start same-node staged copies before the RDMA start
-exchange. Each receiver publishes round zero of its local-staging arrival
-after its scheduler reset, own-source request, and any complete-round collector
-request. The producer can build copy descriptors immediately. The submitter
-waits for all eight receiver epochs before issuing the first batch. With batch
-synchronization enabled, that batch uses round one. Receivers with an empty
-gather table participate during ordinary preparation. A receiver that needs
-a larger scatter slab participates after rebinding.
+exchange. With complete-round scheduling and the exchange's local staging
+handoff, the metadata wait returns the local x4 slice and the event already
+recorded after this gather. The worker advertises reusable destination storage
+in round zero before collecting the expert views. The copy producer builds
+each batch from its packed row interval, x4 masks and stable IPC addresses.
+The submitter checks the gather event, waits for all eight destination epochs,
+and enters the configured batch-start handshake at round one. Empty sources
+announce phase completion. Completed peer records can wait in the receiver
+queues until the gather scheduler resets and the receiver processes its own
+staged input. This allows expert routing, scatter setup and up launch to
+overlap transport. With the older split handoff or per-notification scheduling,
+round zero follows the local publication request.
 The global payload start also releases the local worker when synchronous ranks
 are present. When early forward RDMA is enabled, the transport worker builds
 the remote receive chunks from x3 and the forwarding masks from x4 under a

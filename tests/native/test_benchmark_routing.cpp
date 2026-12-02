@@ -19,6 +19,9 @@
 using namespace rdma_proxy;
 
 namespace {
+struct MockStagingEvent {
+    std::atomic<bool> queried{false}, ready{true};
+};
 template<class F> void expect_error(F operation) {
     try { operation(); } catch (const std::runtime_error&) { return; }
     throw std::runtime_error("accepted invalid benchmark routing operation");
@@ -27,6 +30,14 @@ template<class F> void expect_error(F operation) {
 
 namespace rdma_proxy {
 struct BenchmarkRoutingTestAccess {
+    static void use_mock_staging_event(Proxy& proxy) {
+        proxy.benchmark_staging_event_ready_ = [](void* handle, bool) {
+            auto& event = *static_cast<MockStagingEvent*>(handle);
+            event.queried.store(true);
+            return event.ready.load();
+        };
+    }
+    static auto hold_compute_install(Proxy& proxy) { return proxy.lock_forwarding_routes(); }
     static std::pair<uint64_t, uint64_t> forward_completions(const Proxy& proxy) {
         std::pair<uint64_t, uint64_t> counts{};
         for (const auto& worker : proxy.peers_.at(0).workers) {
@@ -106,6 +117,7 @@ struct Rank {
     std::array<uint8_t*, nodes*gpus> inputs{};
     std::array<int32_t*, nodes*gpus> device_indices{};
     bool weighted{};
+    MockStagingEvent staging_event;
     std::array<float*, nodes*gpus> device_weights{};
     std::array<std::array<float, tokens*experts_per_gpu>, nodes*gpus> expert_weights{};
     std::array<float, tokens*experts_per_gpu> source_weights{};
@@ -338,7 +350,7 @@ void wait_for_staged_descriptor(const Rank& rank, int epoch, int source) {
 
 void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transport, bool prebound,
                              std::atomic<int>& finished_consumers, const std::function<void()>& after_install,
-                             const std::function<void()>& before_staging) {
+                             const std::function<void()>& before_staging, bool event_forwarding) {
     std::array<std::vector<int32_t>, nodes> rows;
     std::vector<int32_t> r;
     // Rotate eight positive slots per token. The remote and local GPUs with
@@ -544,6 +556,22 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
                 if (direct_weights) rank.device_weights.at(live)[0] = -11.f;
                 const bool automatic = split_transport && gpu != 5 && (epoch == 2 || prebound);
                 if (automatic && !prebound) rank.bind_scatter(sizeof(rank.scatter_slab));
+                if (event_forwarding && mode == BenchmarkInstall::BeforeStaging) {
+                    RdmaProxyBenchmarkLocalStaging staging{sizeof(staging), uint64_t(epoch + 1),
+                        uint64_t(node_offsets[1]), host.x4, &rank.staging_event};
+                    auto stale = staging;
+                    --stale.epoch;
+                    expect_error([&] { rank.proxy->start_benchmark_local_forwarding(epoch, stale); });
+                    rank.proxy->start_benchmark_local_forwarding(epoch, staging);
+                    expect_error([&] { rank.proxy->start_benchmark_local_forwarding(epoch, staging); });
+                    expect_error([&] { install(host); }); // A synchronous reinstall would race the producer.
+                    if (staging.rows) {
+                        auto other = host;
+                        other.x4 = x4.data();
+                        expect_error([&] { rank.proxy->install_borrowed_benchmark_route_views(
+                            epoch, extended.routing, other, &views, mode); });
+                    }
+                }
                 direct_install(views);
                 std::fill(remote_rows.begin(), remote_rows.end(), -1);
                 std::fill(remote_masks.begin(), remote_masks.end(), 0);
@@ -899,7 +927,7 @@ void check_final_borrowed_install(Rank& rank, uint64_t epoch, std::vector<int32_
     expect_error([&] { rank.proxy->install_borrowed_benchmark_route_views(epoch, routing, source); });
 }
 
-void check_empty_device_indices(Rank& rank, uint64_t epoch, bool split_transport) {
+void check_empty_device_indices(Rank& rank, uint64_t epoch, bool split_transport, bool abandon_before_arm = false) {
     std::array<RdmaProxyBenchmarkSource, nodes*gpus> sources{};
     for (int s = 0; s < nodes*gpus; ++s) {
         rank.offsets[s].fill(0);
@@ -919,8 +947,13 @@ void check_empty_device_indices(Rank& rank, uint64_t epoch, bool split_transport
     if (rank.weighted) slots.device_indices.struct_size = sizeof(slots);
     if (split_transport) rank.proxy->bind_native_local_publication(1, nullptr, 0);
     auto extended = rank.handoff(routing);
+    if (abandon_before_arm) {
+        RdmaProxyBenchmarkLocalStaging staging{sizeof(staging), epoch + 1, 0, nullptr, &rank.staging_event};
+        rank.proxy->start_benchmark_local_forwarding(epoch, staging);
+    }
     rank.proxy->install_borrowed_benchmark_route_views(epoch, extended.routing, host, &slots.device_indices,
         split_transport ? BenchmarkInstall::BeforeStaging : BenchmarkInstall::Synchronous);
+    if (abandon_before_arm) return;
     if (split_transport) {
         expect_error([&] { rank.proxy->prepare_iteration_step(epoch); });
         rank.proxy->complete_benchmark_staging(epoch);
@@ -1012,7 +1045,7 @@ void check_cancelled_publication(Rank& rank, int gpu, bool publish_local, bool g
 }
 
 void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = false, bool batch_sync = false,
-         bool early_rdma = true, bool pooled = false, bool weighted = false) {
+         bool early_rdma = true, bool pooled = false, bool weighted = false, bool event_forwarding = false) {
     ProxyConfig config;
     config.num_nodes = nodes;
     config.num_gpus_per_node = gpus;
@@ -1079,6 +1112,8 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         });
     }
     on_all_gpus([&](int gpu) { ranks[gpu].proxy->initialize(); });
+    if (event_forwarding)
+        for (auto& rank : ranks) BenchmarkRoutingTestAccess::use_mock_staging_event(*rank.proxy);
     std::function<void()> check_previous_peer_tables;
     for (int epoch = 0; epoch < 3; ++epoch) {
         std::atomic<int> finished_consumers{0};
@@ -1106,6 +1141,38 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             exchange("iteration_start");
             done_reply = std::async(std::launch::async, [&] { exchange("iteration_done"); });
         };
+        std::future<void> delayed_install;
+        if (event_forwarding && hold_remote) {
+            auto& last = ranks.back();
+            last.staging_event.queried.store(false);
+            last.staging_event.ready.store(false);
+            std::promise<void> locked;
+            auto acquired = locked.get_future();
+            delayed_install = std::async(std::launch::async, [&, locked = std::move(locked)]() mutable {
+                auto reader = BenchmarkRoutingTestAccess::hold_compute_install(*last.proxy);
+                locked.set_value();
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!last.staging_event.queried.load()) {
+                    if (std::chrono::steady_clock::now() >= deadline)
+                        throw std::runtime_error("local submitter waited for compute route installation");
+                    std::this_thread::yield();
+                }
+                // GPU 7 has reached its staging fence. GPU 1 must still wait for it at the batch handshake.
+                if (BenchmarkRoutingTestAccess::completed_local_iterations(*ranks[1].proxy) != uint64_t(epoch))
+                    throw std::runtime_error("first local batch passed a pending source gather");
+                last.staging_event.ready.store(true);
+                for (auto& rank : ranks) {
+                    while (BenchmarkRoutingTestAccess::completed_local_iterations(*rank.proxy) != uint64_t(epoch + 1)) {
+                        if (std::chrono::steady_clock::now() >= deadline)
+                            throw std::runtime_error("NVLink copies waited for the last compute route or scatter setup");
+                        std::this_thread::yield();
+                    }
+                }
+                if (ranks[2].inputs[1][0] != payload_value(epoch, 1, 1))
+                    throw std::runtime_error("copy during installation used the wrong staged token");
+            });
+            acquired.get();
+        }
         on_all_gpus([&](int gpu) {
             std::function<void()> after_install, before_staging;
             if (gpu == 0 && prepared && split_transport && !early_rdma && epoch > 0) {
@@ -1132,9 +1199,9 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                             std::this_thread::yield();
                         }
                         const auto state = ranks[2].proxy->router_computation_scheduler_state();
-                        if (state.iteration != static_cast<uint64_t>(epoch) || state.published_rows ||
+                        if (!event_forwarding && (state.iteration != static_cast<uint64_t>(epoch) || state.published_rows ||
                             !std::all_of(ranks[2].inputs[1], ranks[2].inputs[1] + row_bytes,
-                                         [](uint8_t byte) { return byte == 0xee; }))
+                                         [](uint8_t byte) { return byte == 0xee; })))
                             throw std::runtime_error("peer copy or gather prefix preceded the last staged receiver");
                         if (send_before_staging) {
                             expect_error([&] { ranks.back().proxy->finish_run(); });
@@ -1168,8 +1235,9 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 }
             }
             run_benchmark_iteration(ranks[gpu], gpu, epoch, split_transport, prepared && split_transport,
-                                    finished_consumers, after_install, before_staging);
+                                    finished_consumers, after_install, before_staging, event_forwarding);
         });
+        if (delayed_install.valid()) delayed_install.get();
         if (done_reply.valid()) done_reply.get();
         uint64_t remote_chunks = 0;
         for (int token = 0; token < tokens; ++token) remote_chunks += destination_node(epoch, token) == 1;
@@ -1238,11 +1306,24 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
     std::unique_ptr<IterationControlChannel> withheld_peer;
     int withheld_fd = -1;
     if (batch_sync) {
-        // Release a staging round from ordinary preparation on eight empty destinations,
-        // then shut down with the remote phase still closed.
+        // Shut down with the remote phase still closed. In the event-backed
+        // run, also abandon a sender after its local handoff, before route install.
         ranks[0].proxy->retire_borrowed_benchmark_routing(2);
         withheld_peer = BenchmarkRoutingTestAccess::attach_peer(*ranks[0].proxy, withheld_fd);
-        for (auto& rank : ranks) check_empty_device_indices(rank, 3, true);
+        for (int gpu = 0; gpu < gpus; ++gpu) {
+            auto& rank = ranks[gpu];
+            if (event_forwarding && gpu == 1) {
+                rank.source_x4.fill(0x80); // Both staged rows go from GPU 1 to GPU 2, in separate batches.
+                for (int row = 0; row < tokens; ++row)
+                    std::memset(rank.inputs[gpu] + row * row_bytes, 40 + row, row_bytes);
+                RdmaProxyBenchmarkLocalStaging staging{sizeof(staging), 4, tokens, rank.source_x4.data(),
+                                                       &rank.staging_event};
+                rank.proxy->start_benchmark_local_forwarding(3, staging);
+                expect_error([&] { rank.proxy->finish_run(); });
+            } else {
+                check_empty_device_indices(rank, 3, true, event_forwarding);
+            }
+        }
         pollfd waiting{withheld_fd, POLLIN, 0};
         if (::poll(&waiting, 1, 5000) != 1 || !(waiting.revents & POLLIN))
             throw std::runtime_error("early transport did not start on the empty route");
@@ -1252,6 +1333,13 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 if (std::chrono::steady_clock::now() >= deadline)
                     throw std::runtime_error("empty staging phase waited for payload startup");
                 std::this_thread::yield();
+            }
+        }
+        if (event_forwarding) {
+            for (int row = 0; row < tokens; ++row) {
+                const auto* begin = ranks[2].inputs[1] + row * row_bytes;
+                if (!std::all_of(begin, begin + row_bytes, [row](uint8_t value) { return value == 40 + row; }))
+                    throw std::runtime_error("early forwarding lost a packed row across batches");
             }
         }
     } else {
@@ -1311,5 +1399,5 @@ int main() {
     run(true, false, true, true, true);
     run(true, false, true, true, true, true, /*pooled=*/true);
     run(true, true, true, true, false, true, /*pooled=*/true, /*weighted=*/true);
-    run(true, false, true, true, true, true, /*pooled=*/true, /*weighted=*/true);
+    run(true, false, true, true, true, true, /*pooled=*/true, /*weighted=*/true, /*event_forwarding=*/true);
 }

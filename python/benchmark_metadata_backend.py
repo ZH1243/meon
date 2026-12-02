@@ -27,6 +27,11 @@ class BenchmarkSource(C.Structure):
     _fields_ = [("offsets", _I32P), ("indices", _I32P), ("count", C.c_uint64)]
 
 
+class BenchmarkLocalStaging(C.Structure):
+    _fields_ = [("struct_size", C.c_uint64), ("epoch", C.c_uint64), ("rows", C.c_uint64),
+                ("x4", _U8P), ("staging_event", C.c_void_p)]
+
+
 class BenchmarkRouting(C.Structure):
     _fields_ = [
         ("struct_size", C.c_uint64), ("num_sources", C.c_int32),
@@ -153,6 +158,8 @@ class BenchmarkMetadataBackend:
         self.source_snapshot_view = None
         self.batched_route_view = None
         self.wait_metadata = None
+        self.wait_local_staging = None
+        self.local_staging = BenchmarkLocalStaging(C.sizeof(BenchmarkLocalStaging))
         self.device_indices = None
         self.direct_weights = False
         self._last_stats = {}
@@ -180,6 +187,7 @@ class BenchmarkMetadataBackend:
         self.install_host_routing = None
         self.install_device_indices = None
         self.install_before_staging = self.complete_staging = None
+        self.start_local_forwarding = None
         self.borrow_source_route = False
         if retire is not None:
             retire.argtypes, retire.restype = [C.c_void_p, C.c_uint64], C.c_int
@@ -211,6 +219,11 @@ class BenchmarkMetadataBackend:
                             early.argtypes, early.restype = self.install_device_indices.argtypes, C.c_int
                             complete.argtypes, complete.restype = [C.c_void_p, C.c_uint64], C.c_int
                             self.install_before_staging, self.complete_staging = early, complete
+                            start = getattr(self.library, "rdma_proxy_start_benchmark_local_forwarding", None)
+                            if start is not None:
+                                start.argtypes = [C.c_void_p, C.c_uint64, C.POINTER(BenchmarkLocalStaging)]
+                                start.restype = C.c_int
+                                self.start_local_forwarding = start
         calls = (
             (self.library.rdma_proxy_get_benchmark_routing_config, [C.c_void_p, C.POINTER(BenchmarkConfig)]),
             (install, [C.c_void_p, C.c_uint64, C.POINTER(BenchmarkRouting)]),
@@ -392,6 +405,11 @@ class BenchmarkMetadataBackend:
             self.wait_metadata = getattr(self.session.lib, "rme2_wait_metadata", None)
             if self.wait_metadata is not None:
                 self.wait_metadata.argtypes, self.wait_metadata.restype = [C.c_void_p, C.c_uint64], C.c_int
+            if self.start_local_forwarding is not None:
+                self.wait_local_staging = getattr(self.session.lib, "rme2_wait_metadata_local_staging", None)
+                if self.wait_local_staging is not None:
+                    self.wait_local_staging.argtypes = [C.c_void_p, C.c_uint64, C.POINTER(BenchmarkLocalStaging)]
+                    self.wait_local_staging.restype = C.c_int
 
     @property
     def supports_metadata_before_staging(self):
@@ -515,14 +533,20 @@ class BenchmarkMetadataBackend:
             self.session.submit(iteration + 1, self.plan, self.stream)
             if on_exchange_submitted is not None:
                 on_exchange_submitted()
-            if split:
+            early_forwarding = split and self.wait_local_staging is not None
+            if early_forwarding:
+                self.session.check(self.wait_local_staging(self.session.handle, iteration + 1, C.byref(self.local_staging)))
+            elif split:
                 self.session.check(self.wait_metadata(self.session.handle, iteration + 1))
             else:
                 counters = self.session.wait()
             exchanged = time.perf_counter_ns()
+            if split and trace_route_views:
+                self.torch.cuda.nvtx.mark("meon/metadata/ready")
+            if early_forwarding:
+                self._check(self.start_local_forwarding(self.handle, iteration, C.byref(self.local_staging)),
+                            "starting benchmark local NVLink forwarding")
             if trace_route_views:
-                if split:
-                    self.torch.cuda.nvtx.mark("meon/metadata/ready")
                 with self.torch.cuda.nvtx.range("meon/metadata/collect_route_views"):
                     record, host = self._collect_route_views(iteration)
             else:

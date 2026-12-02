@@ -25,6 +25,12 @@ int main() {
     OFFSET(RdmaProxyBenchmarkSource, offsets);
     OFFSET(RdmaProxyBenchmarkSource, indices);
     OFFSET(RdmaProxyBenchmarkSource, count);
+    SIZE(RdmaProxyBenchmarkLocalStaging);
+    OFFSET(RdmaProxyBenchmarkLocalStaging, struct_size);
+    OFFSET(RdmaProxyBenchmarkLocalStaging, epoch);
+    OFFSET(RdmaProxyBenchmarkLocalStaging, rows);
+    OFFSET(RdmaProxyBenchmarkLocalStaging, x4);
+    OFFSET(RdmaProxyBenchmarkLocalStaging, staging_event);
     SIZE(RdmaProxyBenchmarkRouting);
     OFFSET(RdmaProxyBenchmarkRouting, struct_size);
     OFFSET(RdmaProxyBenchmarkRouting, num_sources);

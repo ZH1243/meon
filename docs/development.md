@@ -1367,6 +1367,30 @@ ctest --test-dir build/mock --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
+### Comparing the first staged NVLink batch with H800 report 62
+
+On node 0 in report 62, the last local-input request followed the latest prerequisite across eight GPUs by 167–229 µs in iterations 1–4. The prerequisite for each GPU is the later of its `meon/metadata/ready` mark and the end of its staging graph. The first outbound staged GPU copy followed the last request by another 25–44 µs.
+
+With the local staging handoff, `--trace-up-launch` marks `router/staging_release/local_forwarding_requested` before full route-view collection. The existing `router/staging_release/input_requested` still measures the request for this GPU's own gather rows. Rebuild the payload target on both Hopper hosts to build both shared libraries, deploy the matching Python worker, and use the same arguments and Nsight capture as in the preceding section.
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+```
+
+Compare the first physical NVLink copy against the latest prerequisite for each iteration. Report 62 measured 236, 238, 261 and 192 µs, respectively. For the up-GEMM, compare each GPU against its own prerequisite. The baseline medians over the 32 GPU-iterations were 197 µs to the first positive local prefix, 351 µs to GPU kernel start, and 1,185 µs to the first peer-dependent prefix. Compare the GPU 0 Tensor Active gap and full iteration time with the same 64-chunk batches and batch-start handshake. These timings come from the original capture. Post-change timings and a two-node weighted projection and return check require the H800 hosts.
+
+The Debug mock test on arm64 macOS 15.6.1 holds one of eight staging events pending and delays that rank's compute-route installation. It checks the first batch handshake, peer copies while installation is blocked, publication ordering, and shutdown with an unarmed receiver. Local checks used the following commands.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake --build build/return-maps-tsan --target test_benchmark_routing -j4
+ctest --test-dir build/return-maps-tsan -R '^test_benchmark_routing$' --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
 ## Pooled up GEMM on H200
 
 Use eight H200s per host. Start in the Meon checkout with the GPU/NIC maps and CUDA 12.9 environment from the [Hopper quick start](#hopper-h100-quick-start). The paired runs use one build and QuACK checkout. The pooled reference was inspected at QuACK revision `05e4efc4bb70fed084b3e2f8488f3ed316b1838b`. Run this setup on each host.

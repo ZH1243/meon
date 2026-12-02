@@ -607,6 +607,18 @@ extern "C" int rdma_proxy_install_benchmark_before_staging(
                                             rdma_proxy::BenchmarkInstall::BeforeStaging);
 }
 
+extern "C" int rdma_proxy_start_benchmark_local_forwarding(
+    RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkLocalStaging* staging) {
+    clear_error();
+    try {
+        if (!handle || !handle->initialized || handle->shut_down || handle->finished ||
+            iteration != handle->next_iteration || !staging)
+            throw std::runtime_error("local forwarding requires the next unfinished benchmark iteration");
+        handle->proxy.start_benchmark_local_forwarding(iteration, *staging);
+        return 0;
+    } catch (...) { return record_current_exception(); }
+}
+
 extern "C" int rdma_proxy_complete_benchmark_staging(RdmaProxyHandle* handle, uint64_t iteration) {
     clear_error();
     try {

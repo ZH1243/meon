@@ -516,6 +516,7 @@ void destroy_cuda_stream(void* stream, bool mock_mode);
 void synchronize_cuda_stream(void* stream, bool mock_mode);
 // False only for cudaErrorNotReady; all other CUDA failures throw.
 bool query_cuda_stream(void* stream, bool mock_mode);
+bool query_recorded_cuda_event(void* event, bool mock_mode);
 // A recorded stream prefix. Share ownership between CPU consumers, but never
 // re-record an event while a consumer still owns the previous recording.
 class CudaForwardEvent {

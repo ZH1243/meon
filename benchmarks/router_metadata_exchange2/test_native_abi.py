@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 from native import Proxy, Stats
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
-from benchmark_metadata_backend import (BenchmarkDeviceIndices, BenchmarkDeviceWeights, BenchmarkHostRoute,
+from benchmark_metadata_backend import (BenchmarkDeviceIndices, BenchmarkDeviceWeights, BenchmarkHostRoute, BenchmarkLocalStaging,
                                         BenchmarkRouting, BenchmarkSource, BenchmarkWeightedRouting)
 
 class NativeAbiTests(unittest.TestCase):
@@ -43,7 +43,7 @@ class NativeAbiTests(unittest.TestCase):
         result = subprocess.run([os.environ['RME2_ABI_BIN']], check=True, text=True, capture_output=True)
         layout = dict(line.split() for line in result.stdout.splitlines())
         for cls in (BenchmarkSource, BenchmarkRouting, BenchmarkWeightedRouting, BenchmarkHostRoute,
-                    BenchmarkDeviceIndices, BenchmarkDeviceWeights):
+                    BenchmarkDeviceIndices, BenchmarkDeviceWeights, BenchmarkLocalStaging):
             prefix = f'RdmaProxy{cls.__name__}.'
             self.assertEqual(int(layout.pop(prefix + 'size')), ctypes.sizeof(cls))
             for field, _ in cls._fields_:

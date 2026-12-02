@@ -284,6 +284,7 @@ int main(int argc, char** argv) {
         rdma_proxy_install_borrowed_benchmark_device_indices(handle, 0, nullptr, nullptr, nullptr) == 0 ||
         rdma_proxy_install_benchmark_device_indices_for_compute(handle, 0, nullptr, nullptr, nullptr) == 0 ||
         rdma_proxy_install_benchmark_before_staging(handle, 0, nullptr, nullptr, nullptr) == 0 ||
+        rdma_proxy_start_benchmark_local_forwarding(handle, 0, nullptr) == 0 ||
         rdma_proxy_complete_benchmark_staging(nullptr, 1) == 0 ||
         rdma_proxy_complete_benchmark_staging(handle, 1) == 0 ||
         rdma_proxy_retire_borrowed_benchmark_routing(nullptr, 0) == 0 ||

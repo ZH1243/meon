@@ -44,6 +44,18 @@ void test_benchmark_route_views(bool weighted) {
     const auto local = receiver::source_snapshot(storage.data(), tokens, weighted);
     local.node_offsets[1] = 3;
     local.node_offsets[2] = 7;
+    int event;
+    for (int node = 0; node < 2; ++node) {
+        const auto staged = local_staging_view(epoch, node, tokens, local, &event);
+        check(staged.struct_size == sizeof(staged) && staged.epoch == epoch && staged.staging_event == &event);
+        check(staged.rows == (node ? 4u : 3u) && staged.x4 == local.x4 + local.node_offsets[node]);
+    }
+    local.node_offsets[1] = 0;
+    check(local_staging_view(epoch, 0, tokens, local, &event).rows == 0);
+    local.node_offsets[1] = -1;
+    rejects([&] { local_staging_view(epoch, 1, tokens, local, &event); });
+    local.node_offsets[1] = 3;
+    rejects([&] { local_staging_view(epoch, 0, tokens, local, nullptr); });
     std::array<RdmaProxyBenchmarkSource, two::sources> sources{};
     RdmaProxyBenchmarkWeightedRouting extended{};
     auto& route = extended.routing;

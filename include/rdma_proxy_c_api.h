@@ -301,6 +301,12 @@ typedef struct RdmaProxyBenchmarkHostRoute {
     const int32_t* r;
 } RdmaProxyBenchmarkHostRoute;
 
+typedef struct RdmaProxyBenchmarkLocalStaging {
+    uint64_t struct_size, epoch, rows;
+    const uint8_t* x4;   /* Local-node slice in packed staging-row order. */
+    void* staging_event; /* Source GPU event recorded after this epoch's gather. */
+} RdmaProxyBenchmarkLocalStaging;
+
 /* One destination GPU's writable exchange slots, in global source-rank order.
  * indices points to num_sources device addresses (each starts at the first
  * int32 index, after any record header). Capacity is in int32 elements. */
@@ -403,6 +409,17 @@ RDMA_PROXY_C_API int rdma_proxy_install_benchmark_device_indices_for_compute(
 RDMA_PROXY_C_API int rdma_proxy_install_benchmark_before_staging(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices);
+/* Optional handoff before collecting the full route on a refreshed, bound
+ * direct compute path. Retire the prior readers on all ranks first. For
+ * prepared local forwarding with complete-round scheduling, this releases
+ * the copy producer. The submitter observes staging_event and participates in
+ * the configured batch-start handshake. Other scheduling modes use their usual
+ * release. Supply epoch = iteration + 1 and the same immutable local x4 slice
+ * later passed to install_benchmark_before_staging. Keep x4 and the current
+ * event recording alive through retirement or confirmed shutdown. Serialize
+ * the calls and tear down a partially submitted generation on failure. */
+RDMA_PROXY_C_API int rdma_proxy_start_benchmark_local_forwarding(
+    RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkLocalStaging* staging);
 RDMA_PROXY_C_API int rdma_proxy_complete_benchmark_staging(RdmaProxyHandle* handle, uint64_t iteration);
 /* Call after run_iteration and any external consumers of this iteration have
  * completed. Drains the remaining native readers. Retire on every rank before

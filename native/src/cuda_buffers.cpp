@@ -3138,6 +3138,19 @@ bool query_cuda_stream(void* stream, bool mock_mode) {
 #endif
 }
 
+bool query_recorded_cuda_event(void* event, bool mock_mode) {
+    if (mock_mode) return true;
+#if RDMA_PROXY_HAVE_CUDA
+    const auto status = cudaEventQuery(reinterpret_cast<cudaEvent_t>(event));
+    if (status == cudaErrorNotReady) return false;
+    check_cuda(status, "cudaEventQuery benchmark staging");
+    return true;
+#else
+    (void)event;
+    throw std::runtime_error("CUDA event query requested but CUDA support was not built");
+#endif
+}
+
 void synchronize_cuda_stream(void* stream, bool mock_mode) {
     if (mock_mode) return;
 #if RDMA_PROXY_HAVE_CUDA

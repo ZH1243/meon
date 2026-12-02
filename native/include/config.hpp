@@ -104,6 +104,7 @@ struct ProxyConfig {
     std::size_t nvlink_forward_prepared_batch_chunks{0};
     std::size_t nvlink_forward_prepared_first_two_batch_chunks{0}; // Zero inherits the regular size.
     bool nvlink_forward_prepared_first_two_batch_padding_enabled{false};
+    bool nvlink_forward_prepared_remaining_batch_padding_enabled{false};
     std::size_t nvlink_forward_prepared_queue_depth{2};
     std::size_t nvlink_forward_threshold_tokens{0};
     std::size_t nvlink_forward_threshold_chunks{0};
@@ -184,6 +185,7 @@ NvlinkForwardNotificationFlagUpdateMode
 nvlink_forward_notification_flag_update_mode_from_string(
     const std::string& value);
 bool nvlink_forward_dynamic_threshold_enabled(const ProxyConfig& config);
+bool nvlink_forward_padding_enabled(const ProxyConfig& config);
 std::size_t effective_nvlink_forward_threshold_tokens(const ProxyConfig& config);
 bool effective_rdma_chunk_per_token_sge_enabled(const ProxyConfig& config);
 bool effective_rdma_discontinuous_token_payload_enabled(const ProxyConfig& config);

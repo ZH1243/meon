@@ -2728,6 +2728,7 @@ The list below covers common transport settings. The complete native field and o
 - `nvlink_forward_prepared_batch_chunks`
 - `nvlink_forward_prepared_first_two_batch_chunks`
 - `nvlink_forward_prepared_first_two_batch_padding_enabled` (default `false`)
+- `nvlink_forward_prepared_remaining_batch_padding_enabled` (default `false`)
 - `nvlink_forward_prepared_queue_depth`
 - `nvlink_forward_prepared_nvtx_enabled`
 - `nvlink_forward_out_of_order_chunks_enabled`
@@ -2795,6 +2796,7 @@ and JSON configuration support these settings:
 | `nvlink_forward_prepared_batch_chunks` | `0` | Regular chunk limit per batch. Set a positive value when enabling preparation. |
 | `nvlink_forward_prepared_first_two_batch_chunks` | `0` | Optional chunk limit for batches 0 and 1 of each sender's iteration. Zero uses the regular limit throughout. |
 | `nvlink_forward_prepared_first_two_batch_padding_enabled` | `false` | Equalize transfer sizes for the cyclic destinations before the last in each sender's first two batches. Requires local forward batch synchronization. |
+| `nvlink_forward_prepared_remaining_batch_padding_enabled` | `false` | Equalize the same cyclic destinations in every subsequent batch. Requires local forward batch synchronization. |
 | `nvlink_forward_prepared_queue_depth` | `2` | Reusable slots per proxy, including the slot being submitted; minimum 2. |
 | `nvlink_forward_prepared_nvtx_enabled` | `false` | Enable detailed prepared forwarding/preparation NVTX ranges in CUDA builds. |
 
@@ -2871,20 +2873,31 @@ submission gaps, and stream wait time.
 
 ### Prepared forwarding padding
 
-Set `--nvlink_forward_prepared_first_two_batch_padding_enabled=true` on every
-rank to enable padding at the local batch-start barrier. On eight GPUs, slot
+Both padding settings default to `false`. Set the same values on all local
+ranks. For padding in every batch, use these options on both nodes.
+
+```bash
+--nvlink_forward_prepared_first_two_batch_padding_enabled=true \
+--nvlink_forward_prepared_remaining_batch_padding_enabled=true
+```
+
+The first option selects batches 1 and 2 of each sender's iteration. The
+second independently selects batch 3 through the last batch. Local staging
+and all RDMA-fed batches share this count. The chunk limits for the opening
+and regular batches are independent of padding.
+
+At the local batch-start barrier on eight GPUs, slot
 `k` sends from GPU `g` to `(g + k) % 8`. In slots 1–6, each sender adds the
 difference between its useful byte count and the largest useful count for that
 slot in the same phase and round. A sender with zero useful bytes can issue a
 padding-only copy at its current compacted cursor. An empty source retires
-from that phase. The final slot and batches after the first two carry their
-useful payload only. With two GPUs the sole peer occupies the final slot.
+from that phase. The final cyclic slot always carries useful payload only.
+With two GPUs the sole peer occupies the final slot.
 
-Local staging and RDMA share the two-batch allowance. If one sender runs out
-of local rows early, it can pad an opening RDMA-fed batch. All active senders
-contribute their actual useful sizes for that round, including senders that
-have already used their allowance. The option works with either configured
-opening chunk size or the inherited regular size.
+For example, the first RDMA round can be batch 2 for one sender and batch 3
+for another. Both contribute their useful sizes to the maximum for that
+round. Each sender applies its own batch selection. A sender that finishes
+the phase contributes through its last round.
 
 Each forwarder owns one read-only padding source on its GPU. In the same
 `cudaMemcpyBatchAsync`, useful descriptors write `[a, a+x)` and the padding

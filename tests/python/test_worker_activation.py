@@ -100,7 +100,7 @@ class CommunicationOnlyCliTests(unittest.TestCase):
                 recorder.chmod(0o700)
                 launched = subprocess.run(
                     ["bash", str(script), "--nvlink_forward_prepared_first_two_batch_chunks=16",
-                     f"--{padding_key}=true"],
+                     f"--{padding_key}=true", "--nvlink_forward_prepared_remaining_batch_padding_enabled=true"],
                     capture_output=True, text=True,
                     env={**os.environ, "TORCHRUN_BIN": str(recorder),
                          "RDMA_PROXY_GEMM_ARCH": "blackwell", "MASTER_ADDR": "127.0.0.1",
@@ -132,6 +132,7 @@ class CommunicationOnlyCliTests(unittest.TestCase):
                     self.assertEqual(values["nvlink_forward_prepared_batch_chunks"], "64")
                     self.assertEqual(values["nvlink_forward_prepared_first_two_batch_chunks"], "16")
                     self.assertEqual(values[padding_key], "true")
+                    self.assertEqual(values["nvlink_forward_prepared_remaining_batch_padding_enabled"], "true")
                     for key in ("router_routing_enabled", "router_local_input_staging_enabled",
                                 "nvlink_forwarding_enabled", "nvlink_forward_preparation_enabled",
                                 "nvlink_forward_submit_epilogue_enabled"):

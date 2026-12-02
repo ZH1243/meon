@@ -1077,6 +1077,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
     config.nvlink_forward_prepared_batch_chunks = event_forwarding ? 2 : 1;
     config.nvlink_forward_prepared_first_two_batch_chunks = event_forwarding ? 1 : 0;
     config.nvlink_forward_prepared_first_two_batch_padding_enabled = event_forwarding;
+    config.nvlink_forward_prepared_remaining_batch_padding_enabled = event_forwarding;
     config.nvlink_forward_threshold_tokens = config.nvlink_forward_chunk_tokens = 1;
     config.local_iteration_sync_enabled = true;
     config.completion_timeout_ms = 10000;

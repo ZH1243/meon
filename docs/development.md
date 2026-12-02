@@ -1572,6 +1572,13 @@ flag to both launchers for the padded run.
 --nvlink_forward_prepared_first_two_batch_padding_enabled=true
 ```
 
+To compare opening-only padding with padding in every batch, keep the first
+flag enabled and add this option to both launchers for the second run.
+
+```bash
+--nvlink_forward_prepared_remaining_batch_padding_enabled=true
+```
+
 On a Hopper host, the focused CUDA check submits disjoint useful source
 ranges and a separate padding source to contiguous addresses on a peer GPU.
 It checks the useful bytes, the padding bytes and the guards on both sides.
@@ -1590,21 +1597,28 @@ opening batches. Count source-side `Memcpy PtoP` activities per forwarding
 `cudaMemcpyBatchAsync` correlation ID in each process to verify how the
 driver grouped the descriptors.
 
+For the all-batch run, inspect local and RDMA-fed batches from batch 3 onward.
+Compare the padding byte count and slowest-rank iteration time with the
+opening-only run. Slot 7 carries useful bytes only in both captures.
+
 Host verification used Debug C++ on arm64 macOS 15.6.1 and CPU PyTorch 1.13.1
 with Python 3.9.12. The mock padding test checks receive-slice tails, useful
 payloads and ready frontiers over repeated iterations. It also checks an
 exact fit and overflow at the boundary between two manual source slices. The
+remaining-batch test checks byte counts across unequal local and RDMA phases,
+including the last partial batches and senders that retire early. The
 weighted benchmark-routing regression also exercises padding with changing
-routes, pooled inputs and the early staging event. The host runs passed 48
+routes, pooled inputs and the early staging event. The host runs passed 49
 native tests, 160 Python tests and all 11 exchange tests, with eight skips
 each in the native and Python suites. The CUDA peer-copy check, two-node
-numerical checks and Nsight Systems activity counts await verification on H800.
+numerical checks and Nsight Systems activity counts for later batches await
+verification on H800.
 
 ```bash
 cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
-ctest --test-dir build/mock -R '^test_forward_padding$' --repeat until-fail:5 --output-on-failure
+ctest --test-dir build/mock -R '^test_forward_(remaining_)?padding$' --repeat until-fail:5 --output-on-failure
 ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```

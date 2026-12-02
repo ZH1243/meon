@@ -398,6 +398,11 @@ void apply_arg(ProxyConfig& config, const std::string& key, const std::string& v
         config.nvlink_forward_prepared_first_two_batch_padding_enabled =
             (value == "1" || value == "true" || value == "yes");
     }
+    else if (key == "nvlink_forward_prepared_remaining_batch_padding_enabled" ||
+             key == "nvlink_forward_prepared_remaining_batch_padding_enable") {
+        config.nvlink_forward_prepared_remaining_batch_padding_enabled =
+            (value == "1" || value == "true" || value == "yes");
+    }
     else if (key == "nvlink_forward_prepared_queue_depth") {
         config.nvlink_forward_prepared_queue_depth = static_cast<std::size_t>(std::stoull(value));
     }
@@ -640,6 +645,11 @@ bool nvlink_forward_dynamic_threshold_enabled(const ProxyConfig& config) {
            config.nvlink_forward_max_threshold_chunks != 0;
 }
 
+bool nvlink_forward_padding_enabled(const ProxyConfig& config) {
+    return config.nvlink_forward_prepared_first_two_batch_padding_enabled ||
+           config.nvlink_forward_prepared_remaining_batch_padding_enabled;
+}
+
 std::size_t effective_nvlink_forward_threshold_tokens(const ProxyConfig& config) {
     if (config.nvlink_forward_preparation_enabled) {
         if (config.tokens_per_chunk != 0 && config.nvlink_forward_prepared_batch_chunks >
@@ -774,6 +784,9 @@ static ProxyConfig parse_config_file(const std::string& path) {
     config.nvlink_forward_prepared_first_two_batch_padding_enabled = get_bool(
         object, "nvlink_forward_prepared_first_two_batch_padding_enabled",
         config.nvlink_forward_prepared_first_two_batch_padding_enabled);
+    config.nvlink_forward_prepared_remaining_batch_padding_enabled = get_bool(
+        object, "nvlink_forward_prepared_remaining_batch_padding_enabled",
+        config.nvlink_forward_prepared_remaining_batch_padding_enabled);
     config.nvlink_forward_prepared_queue_depth = number_as<std::size_t>(
         object, "nvlink_forward_prepared_queue_depth", config.nvlink_forward_prepared_queue_depth);
     config.nvlink_forward_threshold_tokens = number_as<std::size_t>(
@@ -1125,10 +1138,13 @@ void validate_config(const ProxyConfig& config) {
          config.nvlink_forward_ping_pong2_enabled || config.nvlink_forward_ping_pong_enabled)) {
         throw std::runtime_error("nvlink_forward_submit_epilogue_enabled requires preparation=true and both ping-pong modes=false");
     }
-    if (config.nvlink_forward_prepared_first_two_batch_padding_enabled &&
+    if (nvlink_forward_padding_enabled(config) &&
         (!config.nvlink_forward_preparation_enabled || !config.nvlink_forward_local_batch_sync_enabled)) {
-        throw std::runtime_error("nvlink_forward_prepared_first_two_batch_padding_enabled requires "
-                                 "nvlink_forward_preparation_enabled and nvlink_forward_local_batch_sync_enabled");
+        const std::string option = config.nvlink_forward_prepared_first_two_batch_padding_enabled ?
+            "nvlink_forward_prepared_first_two_batch_padding_enabled" :
+            "nvlink_forward_prepared_remaining_batch_padding_enabled";
+        throw std::runtime_error(option + " requires nvlink_forward_preparation_enabled"
+                                          " and nvlink_forward_local_batch_sync_enabled");
     }
     if (config.nvlink_forward_preparation_enabled) {
         std::string conflicts;
@@ -1515,6 +1531,8 @@ std::string config_summary(const ProxyConfig& config) {
         << " nvlink_forward_prepared_first_two_batch_chunks=" << config.nvlink_forward_prepared_first_two_batch_chunks
         << " nvlink_forward_prepared_first_two_batch_padding_enabled="
         << (config.nvlink_forward_prepared_first_two_batch_padding_enabled ? "true" : "false")
+        << " nvlink_forward_prepared_remaining_batch_padding_enabled="
+        << (config.nvlink_forward_prepared_remaining_batch_padding_enabled ? "true" : "false")
         << " nvlink_forward_prepared_queue_depth=" << config.nvlink_forward_prepared_queue_depth
         << " nvlink_forward_threshold_tokens=" << config.nvlink_forward_threshold_tokens
         << " nvlink_forward_threshold_chunks=" << config.nvlink_forward_threshold_chunks

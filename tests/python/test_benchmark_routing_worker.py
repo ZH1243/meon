@@ -456,7 +456,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     call("prepare_backward", epoch)
                     coordinator.submit(call, "run_backward_payload", epoch).result()
                     call("complete_iteration", epoch)
-                    return 1.
+                    return 1., 2., 3.
                 controller = Mock()
                 controller.run.side_effect = run
                 stack.enter_context(patch("backward_activation.BackwardActivation", return_value=controller))
@@ -850,6 +850,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             if epoch < 2:
                 self.assertGreaterEqual(events.index(("install", epoch + 1)), begin)
         self.assertEqual(output.count("Backward dispatch + Down-proj act grad"), 3)
+        self.assertEqual(output.count("down_weight_ms=2.000 up_weight_ms=3.000"), 3)
 
     def test_failed_iteration_done_prevents_reset_and_next_iteration(self):
         with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):

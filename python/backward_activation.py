@@ -1,9 +1,11 @@
-"""Hopper backward dispatch and fused down-projection / SwiGLU activation gradient."""
+"""Hopper backward dispatch, fused SwiGLU activation gradient and expert weight gradients."""
 
 import ctypes
 from functools import partial
 import math
 import time
+
+from backward_weights import WeightGradients, check_packed_x, check_weight_gradients, reference_batches
 
 
 def source_token_order(torch, experts, source_gpu, node, gpu, per_gpu):
@@ -32,24 +34,18 @@ def check_gradient_payload(torch, metadata, up, send):
         torch.testing.assert_close(buf[:len(order), cols].float().cpu(), values[order], rtol=0, atol=0)
 
 
-def check_activation_gradient(torch, up, down, dh, weighted_a):
-    from projection_validation import _assert_values, route_metadata, route_weight_reference
+def check_activation_gradient(torch, up, down, dh, weighted_a, *, batches=None):
+    from projection_validation import _assert_values, route_weight_reference
 
-    routes = down.routes
-    weights = route_weight_reference(up, down, routes)
-    groups = {}
-    for row, (expert, source, token) in enumerate(route_metadata(up, routes)):
-        groups.setdefault((expert, source), []).append((row, token))
-    device = dh.device
+    weights = torch.tensor(route_weight_reference(up, down, down.routes), dtype=torch.float32, device=dh.device)
+    if batches is None:
+        batches = reference_batches(torch, up, down)
     old_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
-        for (expert, source), positions in groups.items():
-            for start in range(0, len(positions), 256):
-                pairs = positions[start:start + 256]
-                rows = torch.tensor([row for row, _ in pairs], device=device)
-                tokens = torch.tensor([token for _, token in pairs], device=device)
-                p = torch.tensor([weights[row] for row, _ in pairs], device=device)[:, None]
+        for expert, expert_batches in enumerate(batches):
+            for source, rows, tokens in expert_batches:
+                p = weights[rows, None]
                 grad = up.x_buffers[source][tokens].float()
                 for col in range(0, down.weights.shape[1], 256):
                     end = min(col + 256, down.weights.shape[1])
@@ -68,6 +64,25 @@ def check_activation_gradient(torch, up, down, dh, weighted_a):
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
 
 
+def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call):
+    native_rows = ctypes.c_uint64()
+    native_call("prepare_backward", iteration, ctypes.byref(native_rows))
+    if rows != native_rows.value:
+        raise RuntimeError(f"backward descriptor count mismatch: QuACK={rows}, proxy={native_rows.value}")
+    start = time.perf_counter_ns()
+    transport = coordinator.submit(native_call, "run_backward_payload", iteration)
+    try:
+        if launch is not None:
+            launch()
+    finally:
+        # A transport error publishes empty suffix descriptors to retire polling CTAs.
+        try:
+            transport.result()
+        finally:
+            stream.synchronize()
+    return (time.perf_counter_ns() - start) / 1e6
+
+
 class BackwardActivation:
     def __init__(self, torch, metadata, up):
         from quack.epilogue.library import dgated_mod
@@ -80,6 +95,7 @@ class BackwardActivation:
         self.original = self.send.clone()
         self.generator = torch.Generator(device=self.send.device)
         self.dh_storage = None
+        self.weight_grads = None
 
     def bind(self, down):
         """Compile before the barrier so every rank can immediately dispatch and compute."""
@@ -122,33 +138,32 @@ class BackwardActivation:
         stream.wait_stream(torch.cuda.current_stream(self.send.device))
         with torch.inference_mode(), torch.cuda.stream(stream):
             rows, launch = self.bind(down)
+            if self.weight_grads is None:
+                self.weight_grads = WeightGradients(torch, self.up.weights, down.weights)
+            # Local staging overwrites part of the forward pool even before backward_start.
+            packed_x = self.up.x_pool.index_select(0, self.up.pooled_a_idx[:down.routes])
+            batches = None
+            if validate:
+                batches = reference_batches(torch, self.up, down)
+                check_packed_x(torch, self.up, packed_x, batches)
             seed = _generation_seed(self.metadata.config.router_seed, self.metadata.rank, iteration)
             self.generator.manual_seed(seed)
             self.send.normal_(generator=self.generator)
             self.metadata.staging.launch(stream)
             stream.synchronize()
-            native_rows = ctypes.c_uint64()
-            native_call("prepare_backward", iteration, ctypes.byref(native_rows))
-            if rows != native_rows.value:
-                raise RuntimeError(f"backward descriptor count mismatch: QuACK={rows}, proxy={native_rows.value}")
-            start = time.perf_counter_ns()
-            transport = coordinator.submit(native_call, "run_backward_payload", iteration)
+            # Only a completed dispatch releases the registered send buffer for restoration.
+            elapsed_ms = _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call)
             try:
-                if launch is not None:
-                    launch()
+                self.weight_grads.launch(self.up, down, packed_x, self.dh, self.weighted_a)
+                if validate:
+                    check_gradient_payload(torch, self.metadata, self.up, self.send)
+                    if down.routes:
+                        check_activation_gradient(torch, self.up, down, self.dh, self.weighted_a,
+                                                  batches=batches)
+                    check_weight_gradients(torch, self.up, packed_x, self.dh, self.weighted_a,
+                                           self.weight_grads, batches)
             finally:
-                # A transport error publishes empty suffix descriptors to retire
-                # polling CTAs. Keep all borrowed views live through both joins.
-                try:
-                    transport.result()
-                finally:
-                    stream.synchronize()
-            elapsed_ms = (time.perf_counter_ns() - start) / 1e6
-            if validate:
-                check_gradient_payload(torch, self.metadata, self.up, self.send)
-                if down.routes:
-                    check_activation_gradient(torch, self.up, down, self.dh, self.weighted_a)
-            self.send.copy_(self.original)
-            stream.synchronize()
+                self.send.copy_(self.original)
+                stream.synchronize()
             native_call("complete_iteration", iteration)
-            return elapsed_ms
+            return (elapsed_ms, *self.weight_grads.elapsed_ms())

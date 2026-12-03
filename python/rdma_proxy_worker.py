@@ -3012,10 +3012,14 @@ def run_proxy_with_concurrent_kernel(
                                      elapsed_ms.value + tail_ms))
 
             if backward is not None:
-                backward_ms = backward.run(iteration, kernel_stream, down, coordinator, backward_call,
-                                           validate=down_options.check_projections)
+                backward_ms, dw2_ms, dw1_ms = backward.run(
+                    iteration, kernel_stream, down, coordinator, backward_call,
+                    validate=down_options.check_projections)
                 print(f"Backward dispatch + Down-proj act grad: node={node_rank} gpu={local_gpu_index} "
                       f"iteration={iteration} routes={down.routes} elapsed_ms={backward_ms:.3f}", flush=True)
+                print(f"Backward weight gradients: node={node_rank} gpu={local_gpu_index} "
+                      f"iteration={iteration} routes={down.routes} "
+                      f"down_weight_ms={dw2_ms:.3f} up_weight_ms={dw1_ms:.3f}", flush=True)
 
         coordinator.shutdown(wait=True)
         coordinator = None
@@ -3135,7 +3139,8 @@ def main() -> int:
                              "to the Hopper up GEMM (default: multi-buffer gather)")
     parser.add_argument("--benchmark-backward", action="store_true",
                         help="after forward combine and output reset, dispatch synthetic dO on the same "
-                             "route and run the fused Hopper down-projection activation gradient")
+                             "route and run the Hopper down-projection activation gradient followed "
+                             "by the down- and up-projection weight gradients")
     parser.add_argument("--benchmark-ready-up-gemm", action="store_true",
                         help="replay the final pooled iteration's ready work through both "
                              "up kernels and compare their outputs and timings")

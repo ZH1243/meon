@@ -66,6 +66,9 @@ public:
     void run_iteration_step(uint64_t iteration);
     void run_iteration_payload(uint64_t iteration);
     void complete_iteration_step(uint64_t iteration);
+    void complete_forward_step(uint64_t iteration);
+    uint64_t prepare_backward_step(uint64_t iteration);
+    void run_backward_payload(uint64_t iteration);
     bool local_iteration_done_enabled() const;
     void record_router_computation_end(uint64_t iteration, uintptr_t cuda_stream);
     float router_computation_elapsed_ms(uint64_t iteration);
@@ -187,6 +190,7 @@ private:
         std::size_t total_bytes{};
         std::chrono::steady_clock::time_point start;
     };
+    std::optional<ForwardTransfer> backward_transfer_;
     ForwardTransfer prepare_forward_transfer(uint64_t iteration, bool early);
     void queue_early_forward(uint64_t iteration);
     void early_forward_loop();
@@ -367,6 +371,19 @@ private:
     void mark_local_nvlink_batch_phase_complete(
         LocalNvlinkBatchSyncPhase phase,
         uint64_t iteration) const;
+    // The route lives for one logical iteration. Each dispatch needs its own
+    // monotonically increasing transport epoch on every existing worker and QP.
+    uint64_t forward_epoch(uint64_t iteration) const {
+        return config_.router_backward_dispatch_enabled ? 2 * iteration : iteration;
+    }
+    uint64_t route_iteration(uint64_t epoch) const {
+        return config_.router_backward_dispatch_enabled ? epoch / 2 : epoch;
+    }
+    bool is_backward_epoch(uint64_t epoch) const {
+        return config_.router_backward_dispatch_enabled && (epoch % 2);
+    }
+    void dispatch_completion(int node, int gpu, uint64_t epoch, std::size_t start, std::size_t count,
+                             bool schedule);
     void run_iteration(uint64_t iteration);
     void synchronize_iteration_start(uint64_t iteration, bool transport_only = false) const;
     void synchronize_iteration(uint64_t iteration) const;
@@ -618,7 +635,7 @@ private:
     std::vector<double> rdma_iteration_bandwidth_gbps_;
     std::vector<std::string> metadata_exchange_reports_;
     std::vector<std::string> rdma_bandwidth_reports_;
-    enum class PayloadState { Pending, ReadyForDone, Failed };
+    enum class PayloadState { Pending, ReadyForDone, ForwardDone, BackwardPrepared, BackwardDone, Failed };
     PayloadState payload_state_{PayloadState::Pending};
     bool iteration_prepared_{false};
     uint64_t prepared_iteration_{0};

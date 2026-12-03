@@ -24,6 +24,7 @@ static void check_stream(int nodes, bool per_entry) {
     config.nvlink_forward_completion_notifications_enabled = true;
     config.nvlink_forward_notification_flush_per_entry_enabled = per_entry;
     config.router_pooled_up_gemm_enabled = true;
+    config.router_backward_dispatch_enabled = true;
     config.router_num_experts = 2 * sources;
     config.router_top_k = 2;
     config.num_tokens = 11;
@@ -123,6 +124,32 @@ static void check_stream(int nodes, bool per_entry) {
         assert(pub.pooled_table_uploads - table_uploads == (per_entry ? 3u : 2u));
         assert(pub.gather_metadata_submissions - submissions == (per_entry ? 6u : 2u));
         assert(pub.ready_rows_publication_count - ready_writes == (per_entry ? 6u : 2u));
+        assert(buffers.prepare_backward_gather(iteration) == 3 && *ready == 0);
+        const auto complete = [&](int source, int start, int count) {
+            buffers.ingest_backward_completion(source / 8, source % 8, iteration, start, count);
+            buffers.publish_backward_gather(iteration);
+        };
+        // Same route, different arrival order, and two forward N groups per backward group.
+        complete(c, 0, 11);
+        assert(*ready == 0);
+        complete(b, 0, 1);
+        assert(*ready == 0);
+        if (iteration == 0) {
+            complete(a, 0, 11);
+            assert(*ready == 1 && table[0] == 0 && table[1] == 0 && table[2] == 3 && table[3] == 0);
+            complete(b, 1, 10);
+            assert(*ready == 3 && std::equal(expected.begin(), expected.end(), flat));
+            assert(table[4] == 0 && table[5] == 3 && table[6] == 5 && table[7] == 0);
+            assert(table[8] == 1 && table[9] == 5 && table[10] == 8 && table[11] == 0);
+            buffers.finish_backward_gather(iteration, false);
+        } else {
+            complete(b, 1, 10);
+            assert(*ready == 1);
+            buffers.finish_backward_gather(iteration, true);
+            assert(*ready == 3 && table[2] == 3);
+            assert(std::all_of(table + 4, table + 12, [](int32_t d) { return d == 0; }));
+            complete(a, 0, 11); // A late completion cannot resurrect cancelled descriptors.
+        }
     }
 }
 

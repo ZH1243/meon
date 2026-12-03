@@ -713,9 +713,10 @@ extern "C" int rdma_proxy_get_num_iterations(
     return 0;
 }
 
-enum class IterationAction { Run, RunPayload, Complete };
+enum class IterationAction { Run, RunPayload, ForwardDone, PrepareBackward, RunBackward, Complete };
 
-static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, IterationAction action) {
+static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, IterationAction action,
+                             uint64_t* backward_rows = nullptr) {
     clear_error();
     if (handle == nullptr) {
         last_error = "rdma_proxy_run_iteration received a null handle";
@@ -746,6 +747,19 @@ static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, Iterat
             handle->proxy.run_iteration_payload(iteration);
             return 0;
         }
+        if (action == IterationAction::ForwardDone) {
+            handle->proxy.complete_forward_step(iteration);
+            return 0;
+        }
+        if (action == IterationAction::PrepareBackward) {
+            if (!backward_rows) throw std::runtime_error("missing backward table extent");
+            *backward_rows = handle->proxy.prepare_backward_step(iteration);
+            return 0;
+        }
+        if (action == IterationAction::RunBackward) {
+            handle->proxy.run_backward_payload(iteration);
+            return 0;
+        }
         if (action == IterationAction::Complete)
             handle->proxy.complete_iteration_step(iteration);
         else
@@ -763,6 +777,16 @@ extern "C" int rdma_proxy_run_iteration(RdmaProxyHandle* handle, uint64_t iterat
 
 extern "C" int rdma_proxy_run_iteration_payload(RdmaProxyHandle* handle, uint64_t iteration) {
     return execute_iteration(handle, iteration, IterationAction::RunPayload);
+}
+
+extern "C" int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64_t iteration) {
+    return execute_iteration(handle, iteration, IterationAction::ForwardDone);
+}
+extern "C" int rdma_proxy_prepare_backward(RdmaProxyHandle* handle, uint64_t iteration, uint64_t* table_rows) {
+    return execute_iteration(handle, iteration, IterationAction::PrepareBackward, table_rows);
+}
+extern "C" int rdma_proxy_run_backward_payload(RdmaProxyHandle* handle, uint64_t iteration) {
+    return execute_iteration(handle, iteration, IterationAction::RunBackward);
 }
 
 extern "C" int rdma_proxy_complete_iteration(RdmaProxyHandle* handle, uint64_t iteration) {

@@ -314,6 +314,9 @@ void apply_arg(ProxyConfig& config, const std::string& key, const std::string& v
     else if (key == "router_dynamic_routing_enabled") {
         config.router_dynamic_routing_enabled = (value == "1" || value == "true" || value == "yes");
     }
+    else if (key == "router_backward_dispatch_enabled") {
+        config.router_backward_dispatch_enabled = (value == "1" || value == "true" || value == "yes");
+    }
     else if (key == "router_benchmark_metadata_enabled") {
         config.router_benchmark_metadata_enabled = (value == "1" || value == "true" || value == "yes");
     }
@@ -724,6 +727,8 @@ static ProxyConfig parse_config_file(const std::string& path) {
         object, "router_routing_enabled", config.router_routing_enabled);
     config.router_dynamic_routing_enabled = get_bool(
         object, "router_dynamic_routing_enabled", config.router_dynamic_routing_enabled);
+    config.router_backward_dispatch_enabled = get_bool(
+        object, "router_backward_dispatch_enabled", config.router_backward_dispatch_enabled);
     config.router_benchmark_metadata_enabled = get_bool(
         object, "router_benchmark_metadata_enabled", config.router_benchmark_metadata_enabled);
     config.router_benchmark_metadata_validation_enabled = get_bool(
@@ -1041,6 +1046,13 @@ void validate_config(const ProxyConfig& config) {
         throw std::runtime_error("benchmark metadata exchange requires dynamic routing on two nodes of "
                                  "eight GPUs, 128 experts, top-8 and at most 10000000 tokens");
     }
+    if (config.router_backward_dispatch_enabled &&
+        (!config.router_benchmark_metadata_enabled || !config.router_pooled_up_gemm_enabled ||
+         !config.nvlink_forward_preparation_enabled || !config.nvlink_forward_completion_notifications_enabled ||
+         config.expert_gemm_device_capacity != 9 || config.fill_test_data || config.validate_data ||
+         config.num_iterations >= (uint64_t{1} << 62) || config.expert_gemm_dimension % 2))
+        throw std::runtime_error("backward dispatch requires the pooled SM90 benchmark, prepared NVLink "
+                                 "forwarding with completion notifications, and caller-owned payload data");
     if (config.router_weighted_contributions_enabled && !config.router_routing_enabled)
         throw std::runtime_error("router_weighted_contributions_enabled requires router_routing_enabled");
     if (config.router_routing_enabled) {
@@ -1504,6 +1516,7 @@ std::string config_summary(const ProxyConfig& config) {
         << (config.rdma_discontinuous_token_payload_enabled ? "true" : "false")
         << " router_routing_enabled=" << (config.router_routing_enabled ? "true" : "false")
         << " router_dynamic_routing_enabled=" << (config.router_dynamic_routing_enabled ? "true" : "false")
+        << " router_backward_dispatch_enabled=" << (config.router_backward_dispatch_enabled ? "true" : "false")
         << " router_benchmark_metadata_enabled=" << (config.router_benchmark_metadata_enabled ? "true" : "false")
         << " router_benchmark_metadata_validation_enabled="
         << (config.router_benchmark_metadata_validation_enabled ? "true" : "false")

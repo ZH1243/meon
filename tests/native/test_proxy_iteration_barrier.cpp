@@ -90,6 +90,29 @@ void check_repeated_barriers(uint16_t port) {
     }
 }
 
+void check_backward_barrier(uint16_t port) {
+    auto a = endpoint(0, port), b = endpoint(1, port);
+    a.router_backward_dispatch_enabled = b.router_backward_dispatch_enabled = true;
+    {
+        Proxy client(a), server(b);
+        negotiate(client, server);
+        auto peer = std::async(std::launch::async, [&] {
+            return Access::channel(server)->exchange("backward_start rank=1 gpu=0 iteration=3", timeout_ms);
+        });
+        Access::phase(client, true, 3);
+        require(peer.get() == "backward_start rank=0 gpu=0 iteration=3", "incorrect backward start marker");
+    }
+    b.router_backward_dispatch_enabled = false;
+    Proxy client(a), server(b);
+    const auto rejected = [](Proxy& endpoint) {
+        try { Access::ready(endpoint); }
+        catch (const std::runtime_error& e) { return std::string(e.what()).find("differs across") != std::string::npos; }
+        return false;
+    };
+    auto peer = std::async(std::launch::async, [&] { return rejected(server); });
+    require(rejected(client) && peer.get(), "different backward policies negotiated successfully");
+}
+
 void check_legacy_peer(int updated_rank, uint16_t port) {
     const int old_rank = 1 - updated_rank;
     Proxy updated(endpoint(updated_rank, port));
@@ -188,6 +211,7 @@ void check_invalid_marker(uint16_t port, const std::string& wrong) {
 
 void test_proxy_iteration_barrier(uint16_t port) {
     check_repeated_barriers(port);
+    check_backward_barrier(port);
     check_metadata_launch_with_late_peer(port);
     check_legacy_peer(0, port);
     check_legacy_peer(1, port);

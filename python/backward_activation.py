@@ -1,0 +1,154 @@
+"""Hopper backward dispatch and fused down-projection / SwiGLU activation gradient."""
+
+import ctypes
+from functools import partial
+import math
+import time
+
+
+def source_token_order(torch, experts, source_gpu, node, gpu, per_gpu):
+    """Reconstruct this receiver's x3/x4 row order from the original top-k."""
+    owners = experts // per_gpu
+    masks = torch.zeros(len(experts), dtype=torch.int32)
+    for dest in range(8):
+        selected = (owners == node * 8 + dest).any(dim=1)
+        masks |= selected.int() << ((source_gpu - dest) % 8)
+    rows = torch.argsort(masks, descending=True, stable=True)
+    bit = 1 << ((source_gpu - gpu) % 8)
+    keep = masks[rows] != 0 if source_gpu == gpu else (masks[rows] & bit) != 0
+    return rows[keep]
+
+
+def check_gradient_payload(torch, metadata, up, send):
+    # Transport a few original columns through the independent Gloo control
+    # group. Check every routed token on both nodes, including remote x4 slices.
+    cols = tuple(sorted({0, send.shape[1] // 3, send.shape[1] // 2, send.shape[1] - 1}))
+    # Gloo deserializes these CPU tensors outside the compute thread.
+    with torch.inference_mode(False):
+        originals = metadata._all((metadata.r.cpu(), send[:, cols].float().cpu()))
+    for (node, gpu), buf in zip(up.source_pairs, up.x_buffers):
+        experts, values = originals[node * 8 + gpu]
+        order = source_token_order(torch, experts, gpu, metadata.node, metadata.local, len(up.weights))
+        torch.testing.assert_close(buf[:len(order), cols].float().cpu(), values[order], rtol=0, atol=0)
+
+
+def check_activation_gradient(torch, up, down, dh, weighted_a):
+    from projection_validation import _assert_values, route_metadata, route_weight_reference
+
+    routes = down.routes
+    weights = route_weight_reference(up, down, routes)
+    groups = {}
+    for row, (expert, source, token) in enumerate(route_metadata(up, routes)):
+        groups.setdefault((expert, source), []).append((row, token))
+    device = dh.device
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for (expert, source), positions in groups.items():
+            for start in range(0, len(positions), 256):
+                pairs = positions[start:start + 256]
+                rows = torch.tensor([row for row, _ in pairs], device=device)
+                tokens = torch.tensor([token for _, token in pairs], device=device)
+                p = torch.tensor([weights[row] for row, _ in pairs], device=device)[:, None]
+                grad = up.x_buffers[source][tokens].float()
+                for col in range(0, down.weights.shape[1], 256):
+                    end = min(col + 256, down.weights.shape[1])
+                    da = (grad @ down.weights[expert, col:end].float().T) * p
+                    gates = slice(2 * col, 2 * end, 2)
+                    ups = slice(2 * col + 1, 2 * end, 2)
+                    gate = up.saved_h[rows, gates].float()
+                    other = up.saved_h[rows, ups].float()
+                    sig = gate.sigmoid()
+                    silu = gate * sig
+                    dgate = da * other * sig * (1 + gate * (1 - sig))
+                    _assert_values(torch, dh[rows, gates], dgate, "dH gate")
+                    _assert_values(torch, dh[rows, ups], da * silu, "dH up")
+                    _assert_values(torch, weighted_a[rows, col:end], p * silu * other, "weighted A")
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+
+
+class BackwardActivation:
+    def __init__(self, torch, metadata, up):
+        from quack.epilogue.library import dgated_mod
+
+        self.torch = torch
+        self.metadata = metadata
+        self.up = up
+        self.mod = dgated_mod("swiglu", has_scale=up.weight_storage is not None, has_reduce=False)
+        self.send = metadata.staging.source
+        self.original = self.send.clone()
+        self.generator = torch.Generator(device=self.send.device)
+        self.dh_storage = None
+
+    def bind(self, down):
+        """Compile before the barrier so every rank can immediately dispatch and compute."""
+        from quack.gemm_runtime.host import run_gemm_epi_plan
+
+        up = self.up
+        h = up.saved_h[:down.routes]
+        if self.dh_storage is None or len(self.dh_storage) < down.routes:
+            self.dh_storage = h.new_empty(h.shape)
+        self.dh = self.dh_storage[:down.routes]
+        # Forward consumers have joined. pA can overwrite A's packed rows.
+        self.weighted_a = up.output[:down.routes]
+        if not down.routes:
+            return 0, None
+        args = {"mAuxOut": self.weighted_a}
+        if down.route_weights is not None:
+            args["mColVecBroadcast"] = down.route_weights[:down.routes]
+
+        def n_groups(width):
+            tiles = math.ceil(width / up.tile_n)
+            swizzle = min(tiles, up.max_swizzle_size)
+            if tiles % swizzle:
+                raise ValueError("backward N tiles must be divisible by the effective swizzle")
+            return tiles // swizzle
+
+        rows = len(up.work_table) // n_groups(up.gemm_dimension) * n_groups(down.weights.shape[1])
+        table = up.pooled_table_storage[:rows]
+        idx = up.pooled_a_idx[:down.routes]
+        plan = self.mod.gemm(
+            up.x_pool, down.weights, self.dh, h, epi_args=args, A_idx=idx, gather_work_table=table,
+            gather_work_table_ready=up.ready_rows, tile_M=up.tile_m, tile_N=up.tile_n, tile_K=up.tile_k,
+            cluster_M=up.cluster_m, max_swizzle_size=up.max_swizzle_size, sm_count=up.sm_count, _launch=False)
+        return rows, partial(run_gemm_epi_plan, plan, up.x_pool, down.weights, self.dh, h, args,
+                             A_idx=idx, gather_table=table, gather_table_ready=up.ready_rows)
+
+    def run(self, iteration, stream, down, coordinator, native_call, *, validate):
+        from benchmark_metadata_backend import _generation_seed
+
+        torch = self.torch
+        stream.wait_stream(torch.cuda.current_stream(self.send.device))
+        with torch.inference_mode(), torch.cuda.stream(stream):
+            rows, launch = self.bind(down)
+            seed = _generation_seed(self.metadata.config.router_seed, self.metadata.rank, iteration)
+            self.generator.manual_seed(seed)
+            self.send.normal_(generator=self.generator)
+            self.metadata.staging.launch(stream)
+            stream.synchronize()
+            native_rows = ctypes.c_uint64()
+            native_call("prepare_backward", iteration, ctypes.byref(native_rows))
+            if rows != native_rows.value:
+                raise RuntimeError(f"backward descriptor count mismatch: QuACK={rows}, proxy={native_rows.value}")
+            start = time.perf_counter_ns()
+            transport = coordinator.submit(native_call, "run_backward_payload", iteration)
+            try:
+                if launch is not None:
+                    launch()
+            finally:
+                # A transport error publishes empty suffix descriptors to retire
+                # polling CTAs. Keep all borrowed views live through both joins.
+                try:
+                    transport.result()
+                finally:
+                    stream.synchronize()
+            elapsed_ms = (time.perf_counter_ns() - start) / 1e6
+            if validate:
+                check_gradient_payload(torch, self.metadata, self.up, self.send)
+                if down.routes:
+                    check_activation_gradient(torch, self.up, down, self.dh, self.weighted_a)
+            self.send.copy_(self.original)
+            stream.synchronize()
+            native_call("complete_iteration", iteration)
+            return elapsed_ms

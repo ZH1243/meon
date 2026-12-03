@@ -325,6 +325,9 @@ class GroupedGemmRunner:
     """Launch QuACK's readiness-gated up GEMM on the proxy's receive storage."""
 
     empty_epoch = False
+    save_preact = False
+    preact_storage = None
+    saved_h = None
     _prepared_plan_factory = None
     _prepared_plan = None
     _prepared_launch = None
@@ -349,11 +352,13 @@ class GroupedGemmRunner:
         sm_count: int | None = None,
         routing_extents: tuple[int, int] | None = None,
         prepared_up_gemm: bool | None = None,
+        save_preact: bool = False,
     ) -> None:
         validate_up_sm_count(sm_count, cluster_m)
         self.torch = torch_module
         self.cuda_device_id = cuda_device_id
         self.sm_count = sm_count
+        self.save_preact = save_preact
         if not device_buffers.tensors_of_kind(DEVICE_BUFFER_GATHER_READY_ROWS):
             raise RuntimeError(
                 "--concurrent-kernel requires the notification-driven router scheduler; "
@@ -602,6 +607,10 @@ class GroupedGemmRunner:
                     raise
                 storage = storage.new_empty((output_rows, storage.shape[1]))
 
+        if self.save_preact:
+            if self.preact_storage is None or storage is not self.output_storage:
+                self.preact_storage = storage.new_empty((storage.shape[0], self.gemm_dimension))
+            self.saved_h = self.preact_storage[:output_rows]
         pooled = self.x_pool is not None
         if self._prepared_plan_factory is not None:
             plan = self._prepared_plan
@@ -611,7 +620,8 @@ class GroupedGemmRunner:
                     A_idx=self.pooled_index_storage if pooled else self.index_storage,
                     gather_work_table=self.pooled_table_storage if pooled else self.table_storage,
                     gather_work_table_ready=self.ready_rows,
-                    postact_out=storage, config=self.activation_config, sm_count=self.sm_count)
+                    postact_out=storage, config=self.activation_config, sm_count=self.sm_count,
+                    **({"preact_out": self.preact_storage} if self.save_preact else {}))
             bind_launch = getattr(plan, "bind_launch", None)
             if bind_launch is not None:
                 if timed is not None:
@@ -669,7 +679,8 @@ class GroupedGemmRunner:
                 gather_work_table=table,
                 gather_work_table_ready=self.ready_rows,
                 multi_buffer_gather=not pooled,
-                store_preact=False,
+                store_preact=self.save_preact,
+                **({"preact_out": self.saved_h} if self.save_preact else {}),
                 dynamic_scheduler=False,
                 tuned=False,
                 config=self.activation_config,
@@ -1778,6 +1789,7 @@ def build_proxy_argv(
         generated_args.append(f"--num_experts={args.num_experts}")
     if getattr(args, "pooled_up_gemm", None) is not None:
         generated_args.append(f"--router_pooled_up_gemm_enabled={str(args.pooled_up_gemm).lower()}")
+    generated_args.append("--router_backward_dispatch_enabled=" + str(getattr(args, "benchmark_backward", False)).lower())
     if getattr(args, "trace_up_launch", False):
         generated_args.append("--router_benchmark_staging_release_nvtx_enabled=true")
     dynamic = getattr(args, "dynamic_routing", None)
@@ -1926,7 +1938,12 @@ def load_proxy_library(path: Path, *, torch_cuda_version=None) -> ctypes.CDLL:
     library.rdma_proxy_get_computation_num_tokens.restype = ctypes.c_int
     library.rdma_proxy_run_iteration.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
     library.rdma_proxy_run_iteration.restype = ctypes.c_int
-    for name in ("rdma_proxy_run_iteration_payload", "rdma_proxy_complete_iteration"):
+    prepare_backward = getattr(library, "rdma_proxy_prepare_backward", None)
+    if prepare_backward is not None:
+        prepare_backward.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+        prepare_backward.restype = ctypes.c_int
+    for name in ("rdma_proxy_run_iteration_payload", "rdma_proxy_complete_iteration",
+                 "rdma_proxy_complete_forward", "rdma_proxy_run_backward_payload"):
         fn = getattr(library, name, None)
         if fn is not None:
             fn.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
@@ -2309,6 +2326,10 @@ def run_proxy_with_concurrent_kernel(
     # Like down GEMM, oversized budgets are accepted and capped by QuACK's
     # hardware-aware cluster capacity; this is not physical SM reservation.
     validate_up_sm_count(up_sm_count, expert_gemm_cluster_m)
+    backward_enabled = getattr(down_options, "benchmark_backward", False)
+    if backward_enabled and not all(hasattr(library, "rdma_proxy_" + name) for name in
+                                    ("prepare_backward", "run_backward_payload", "complete_forward")):
+        raise RuntimeError("--benchmark-backward requires the rebuilt native proxy on every rank")
     run_payload = library.rdma_proxy_run_iteration
     complete_iteration = None
     if down_options.inter_node_combine:
@@ -2426,7 +2447,17 @@ def run_proxy_with_concurrent_kernel(
             sm_count=up_sm_count,
             routing_extents=extents,
             prepared_up_gemm=prepared_up_gemm,
+            **({"save_preact": True} if backward_enabled else {}),
         )
+        backward = None
+        if backward_enabled:
+            from backward_activation import BackwardActivation
+            backward = BackwardActivation(torch, benchmark_metadata, grouped_gemm)
+
+        def backward_call(name, iteration, *args):
+            fn = getattr(library, "rdma_proxy_" + name)
+            require_proxy_success(library, fn(handle, iteration, *args), f"{name} for iteration {iteration}")
+
         computation_tokens = ctypes.c_uint64()
         require_proxy_success(
             library,
@@ -2895,8 +2926,11 @@ def run_proxy_with_concurrent_kernel(
             log_startup("GPU iteration complete")
             if complete_iteration is not None:
                 # InterNodeCombine.run joins its CUDA stream before returning.
-                require_proxy_success(library, complete_iteration(handle, iteration),
-                                      f"post-combine iteration_done for iteration {iteration}")
+                if backward is not None:
+                    backward_call("complete_forward", iteration)
+                else:
+                    require_proxy_success(library, complete_iteration(handle, iteration),
+                                          f"post-combine iteration_done for iteration {iteration}")
             if trace is not None:
                 down_traces.append((iteration, trace.read(iteration)))
             if return_exchange is not None and return_exchange.needs_return_counts:
@@ -2976,6 +3010,12 @@ def run_proxy_with_concurrent_kernel(
                 tail_ms = reset_ms + mapping_ms + down_ms
                 down_timings.append((iteration, down.flops, reset_ms, mapping_ms, down_ms,
                                      elapsed_ms.value + tail_ms))
+
+            if backward is not None:
+                backward_ms = backward.run(iteration, kernel_stream, down, coordinator, backward_call,
+                                           validate=down_options.check_projections)
+                print(f"Backward dispatch + Down-proj act grad: node={node_rank} gpu={local_gpu_index} "
+                      f"iteration={iteration} routes={down.routes} elapsed_ms={backward_ms:.3f}", flush=True)
 
         coordinator.shutdown(wait=True)
         coordinator = None
@@ -3093,6 +3133,9 @@ def main() -> int:
     parser.add_argument("--pooled-up-gemm", action=argparse.BooleanOptionalAction, default=None,
                         help="receive into one activation pool and stream a flat gather index "
                              "to the Hopper up GEMM (default: multi-buffer gather)")
+    parser.add_argument("--benchmark-backward", action="store_true",
+                        help="after forward combine and output reset, dispatch synthetic dO on the same "
+                             "route and run the fused Hopper down-projection activation gradient")
     parser.add_argument("--benchmark-ready-up-gemm", action="store_true",
                         help="replay the final pooled iteration's ready work through both "
                              "up kernels and compare their outputs and timings")
@@ -3184,6 +3227,7 @@ def main() -> int:
         vars(args).update(vars(down_parser.parse_args([])))
         args.concurrent_kernel = False
         args.pooled_up_gemm = False
+        args.benchmark_backward = False
         args.benchmark_ready_up_gemm = False
         args.trace_up_launch = False
         args.prepared_up_gemm = False
@@ -3195,6 +3239,15 @@ def main() -> int:
             if name.startswith("expert_gemm_"):
                 setattr(args, name, parser.get_default(name))
     try:
+        if args.benchmark_backward:
+            if not (args.benchmark_metadata_exchange and args.pooled_up_gemm and args.inter_node_combine
+                    and args.concurrent_kernel and args.grouped_gemm_activation == "swiglu"
+                    and args.down_output_reset == "end-of-iteration"):
+                raise ValueError("--benchmark-backward requires the pooled SwiGLU forward with "
+                                 "--benchmark-metadata-exchange, --inter-node-combine and "
+                                 "--down-output-reset=end-of-iteration")
+            if args.benchmark_ready_up_gemm:
+                raise ValueError("--benchmark-ready-up-gemm requires retaining the final forward input pool")
         if args.pooled_up_gemm and not args.concurrent_kernel:
             raise ValueError("--pooled-up-gemm requires --concurrent-kernel")
         if args.pooled_up_gemm and args.gemm_arch == "blackwell":

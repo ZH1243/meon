@@ -53,6 +53,8 @@ static ProxyConfig gather_config() {
 static void check_mock_gather(ProxyConfig c) {
     // The benchmark opt-out must not relax ordinary dynamic routing.
     c.router_benchmark_metadata_validation_enabled = false;
+    c.router_backward_dispatch_enabled = true;
+    c.expert_gemm_dimension = 2;
     CudaBuffers buffers(c);
     buffers.initialize();
     bool rejected = false;
@@ -97,6 +99,12 @@ static void check_mock_gather(ProxyConfig c) {
         buffers.process_router_notification_completion(0, 0, i, 0, c.num_tokens);
         assert(*ready == static_cast<int32_t>(pub.table_rows));
         assert(std::equal(rows.begin(), rows.end(), static_cast<const int32_t*>(pooled_indices)));
+        const auto replay_rows = buffers.prepare_backward_gather(i);
+        assert(replay_rows == pub.table_rows && *ready == 0);
+        buffers.ingest_backward_completion(0, 0, i, 0, c.num_tokens);
+        buffers.publish_backward_gather(i);
+        buffers.finish_backward_gather(i, false);
+        assert(*ready == static_cast<int32_t>(replay_rows));
     }
 }
 

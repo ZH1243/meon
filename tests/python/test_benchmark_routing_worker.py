@@ -137,7 +137,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False,
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
                    fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
-                   benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None):
+                   benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -168,6 +168,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         if split_api:
             library.rdma_proxy_run_iteration_payload = status("payload-ready")
             library.rdma_proxy_complete_iteration = status("iteration-done")
+        if backward:
+            library.rdma_proxy_complete_forward = status("forward-done")
+            library.rdma_proxy_prepare_backward = status("backward-start")
+            library.rdma_proxy_run_backward_payload = status("gradient-dispatch")
         if fail_done_epoch is not None:
             library.rdma_proxy_last_error = lambda: b"injected iteration_done failure"
         if early:
@@ -429,7 +433,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             Event=lambda **_: SimpleNamespace(record=lambda _: None, synchronize=lambda: None),
             device=lambda _: contextlib.nullcontext(), stream=use_stream, current_stream=current_stream,
             synchronize=lambda _: events.append(("device-sync",)), nvtx=SimpleNamespace(range=nvtx_range)))
-        options = SimpleNamespace(pooled_up_gemm=False, weighted_contributions=weighted_routes,
+        options = SimpleNamespace(pooled_up_gemm=False, weighted_contributions=weighted_routes, benchmark_backward=backward,
                                   benchmark_native_forwarding=benchmark_native_forwarding,
                                   benchmark_peer_reuse=benchmark_peer_reuse,
                                   down_projection2=scatter_publication is not None,
@@ -446,6 +450,16 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.dict(sys.modules, benchmark_metadata_backend=SimpleNamespace(
                 BenchmarkMetadataBackend=Provider)))
+            if backward:
+                def run(epoch, stream, down, coordinator, call, *, validate):
+                    events.append(("gradient-ready", epoch))
+                    call("prepare_backward", epoch)
+                    coordinator.submit(call, "run_backward_payload", epoch).result()
+                    call("complete_iteration", epoch)
+                    return 1.
+                controller = Mock()
+                controller.run.side_effect = run
+                stack.enter_context(patch("backward_activation.BackwardActivation", return_value=controller))
             stack.enter_context(patch.object(worker, "install_python_device_buffers", return_value=buffers))
             stack.enter_context(patch.object(worker, "import_torch_for_proxy", return_value=torch))
             stack.enter_context(patch.object(worker, "GroupedGemmRunner", Up))
@@ -657,7 +671,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             clock.elapsed_time.return_value = 1.0
             reset_event = "tail-reset" if options.down_output_reset == "end-of-iteration" else "snapshot-down-rows"
             down = SimpleNamespace(
-                cpu_scatter=bool(rows), cpu_scatter_publication="threaded", combine=True, combine_rows=4,
+                routes=rows, cpu_scatter=bool(rows), cpu_scatter_publication="threaded", combine=True, combine_rows=4,
                 route_weights=None, kernel_options=prepared_options,
                 output_reset_policy=options.down_output_reset, intra_node_combine=None, flops=2 * rows,
                 reset_start=clock, reset_end=clock, mapping_start=clock, gemm_start=clock, end=clock,
@@ -820,6 +834,22 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     else:
                         self.assertNotIn(("return-counts", epoch), events)
                         self.assertNotIn(("intra-node-done", epoch), events)
+
+    def test_backward_runs_after_reset_before_route_retirement_including_empty_epochs(self):
+        with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):
+            events, output = self.run_worker(compute=True, scatter_publication="threaded", native_returns=True,
+                                             inter_combine=True, rows_per_epoch=(2, 0, 1), down_factory=self.down_factory,
+                                             down_output_reset="end-of-iteration", backward=True)
+        for epoch, rows in enumerate((2, 0, 1)):
+            begin = events.index(("install", epoch))
+            ordered = [("payload-ready", epoch), ("inter-gpu-finished",), ("forward-done", epoch),
+                       ("tail-reset", rows), ("gradient-ready", epoch), ("backward-start", epoch),
+                       ("gradient-dispatch", epoch), ("iteration-done", epoch)]
+            for event in ordered:
+                begin = events.index(event, begin) + 1
+            if epoch < 2:
+                self.assertGreaterEqual(events.index(("install", epoch + 1)), begin)
+        self.assertEqual(output.count("Backward dispatch + Down-proj act grad"), 3)
 
     def test_failed_iteration_done_prevents_reset_and_next_iteration(self):
         with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):

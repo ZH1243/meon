@@ -2017,3 +2017,31 @@ PY
 ```
 
 For an all-ready combine measurement independent of NIC traffic, use `python python/benchmark_intra_node_combine.py --quack-root "$QUACK_ROOT"`. To measure exchange separately, follow its own build and test procedure. The GPU exchange benchmark has dedicated single-node and paired two-node correctness launchers. [CPU exchange](../benchmarks/router_metadata_exchange/README.md) · [GPU exchange](../benchmarks/router_metadata_exchange2/README.md) · [Raw/CuTe metadata benchmarks](../metadata/README.md)
+
+### Checking backward dispatch on Hopper
+
+Use the updated meon and QuACK checkouts on both nodes. Build the shared proxy in the existing Hopper build directory on each node. The worker loads the Python kernels from `QUACK_ROOT`.
+
+```bash
+export QUACK_ROOT="${QUACK_ROOT:-$PWD/../quack_for_communication_overlap}"
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+PYTHONPATH=tests/python python -m unittest -v test_backward_activation
+(cd "$QUACK_ROOT" && python -m pytest -q tests/test_hopper_backward_gather.py)
+```
+
+Append `--benchmark-backward` to both copies of the existing pooled, weighted, end-of-iteration-reset command. For a numerical run, append the following arguments last to each node's command. This exercises route replacement and checks all routed `dH` and `pA` values against FP32 references. It also compares four original `dO` columns across every dispatched row using independently reconstructed source-token order on both nodes.
+
+```bash
+--benchmark-backward --num_iterations=3 --num_tokens=1024 --check-projections --benchmark-metadata-validation
+```
+
+For timing, keep the original 8,192 tokens, five iterations and disabled checks. Each rank prints `Backward dispatch + Down-proj act grad` once per iteration. A two-node Nsight Systems trace can show the persistent gradient GEMM running during RDMA and NVLink forwarding. Timing and effective overlap require the target hardware.
+
+Host verification used arm64 macOS 15.6.1, a Debug native build, Python 3.9.12 and CPU PyTorch 1.13.1. The native suite passed 49 tests with eight hardware skips. The worker suite passed 175 tests with nine skips. The eight-rank proxy mock checked three changing routes, the second set of QP writes and markers, and distinct gradient payload bytes at each destination. Both two-node launchers passed worker dry runs and native configuration creation for all 16 rank identities, using the 8,192-token timing configuration and the 1,024-token numerical configuration. Native configuration creation on macOS used `--cpu_affinity=none`. The separate QuACK regression collected both cases and skipped GPU execution.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+/Users/zhuhao/opt/anaconda3/bin/python3 -B -m pytest --noconftest -o addopts= -p no:cacheprovider -q ../quack_for_communication_overlap/tests/test_hopper_backward_gather.py
+```

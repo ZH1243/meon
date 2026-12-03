@@ -248,9 +248,12 @@ def check_projections(torch, up, down, routes, *, column_chunk=256, row_chunk=51
                         positions = torch.tensor([row for row, _ in chunk], device=device)
                         tokens = torch.tensor([token for _, token in chunk], device=device)
                         x = up.x_buffers[source][tokens].float()
-                        reference[positions] = _activation(
-                            torch, x @ weight, up.activation,
-                            x @ other_weight if other_weight is not None else None)
+                        gate = x @ weight
+                        other = x @ other_weight if other_weight is not None else None
+                        reference[positions] = _activation(torch, gate, up.activation, other)
+                        if getattr(up, "saved_h", None) is not None:
+                            _assert_values(torch, up.saved_h[positions, 2*col:2*end:2], gate, "saved H gate")
+                            _assert_values(torch, up.saved_h[positions, 2*col+1:2*end:2], other, "saved H up")
                 _assert_values(torch, up.output[:routes, col:end],
                                reference.to(up.output.dtype), f"up columns {col}:{end}")
             if down is None:

@@ -507,6 +507,14 @@ RDMA_PROXY_C_API int rdma_proxy_run_iteration(
  * Serialize the two calls. A failed consumer requires teardown without sending
  * iteration_done. Do not mix the one- and two-phase calls for an iteration. */
 RDMA_PROXY_C_API int rdma_proxy_run_iteration_payload(RdmaProxyHandle* handle, uint64_t iteration);
+/* With router_backward_dispatch_enabled, join forward GPU consumers and call
+ * complete_forward. Keep the route installed. After staging the local output
+ * gradients, prepare_backward resets readiness and joins all proxies at
+ * backward_start. Run the backward payload concurrently with the pooled
+ * gradient GEMM. Join both before complete_iteration or buffer reuse. */
+RDMA_PROXY_C_API int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64_t iteration);
+RDMA_PROXY_C_API int rdma_proxy_prepare_backward(RdmaProxyHandle* handle, uint64_t iteration, uint64_t* table_rows);
+RDMA_PROXY_C_API int rdma_proxy_run_backward_payload(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_complete_iteration(RdmaProxyHandle* handle, uint64_t iteration);
 /* Report whether iteration_done includes a barrier across this node's local ranks. */
 RDMA_PROXY_C_API int rdma_proxy_local_iteration_done_enabled(RdmaProxyHandle* handle, int32_t* enabled);

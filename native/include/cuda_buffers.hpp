@@ -328,6 +328,10 @@ public:
     // The caller controls completion boundaries and must not expose pending
     // collections to an immediate/early-local scheduling pass.
     void schedule_router_notification_completions(uint64_t iteration);
+    std::size_t prepare_backward_gather(uint64_t iteration);
+    void ingest_backward_completion(int node, int gpu, uint64_t iteration, std::size_t start, std::size_t count);
+    void publish_backward_gather(uint64_t iteration);
+    void finish_backward_gather(uint64_t iteration, bool cancel);
     void flush_router_notification_publication();
     const RouterNotificationPublicationBuffers& router_notification_publication_buffers() const {
         return router_notification_publication_buffers_;
@@ -388,6 +392,14 @@ private:
     void flush_router_notification_publication_range(
         std::size_t first_row, std::size_t logical_rows, std::size_t pooled_rows = 0);
 
+    struct BackwardGather {
+        std::optional<uint64_t> iteration, cancelled_iteration;
+        std::size_t groups{}, published_tiles{};
+        // One frontier per physical pooled source slice. Each M tile retains
+        // the source frontiers needed by the forward packed row interval.
+        std::vector<std::size_t> frontiers;
+        std::vector<std::size_t> required;
+    } backward_gather_;
     ProxyConfig config_;
     friend struct CpuScatterTestAccess;
     void down_wave_worker_loop() noexcept;

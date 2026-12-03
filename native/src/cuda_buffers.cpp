@@ -2815,6 +2815,117 @@ void CudaBuffers::flush_router_notification_publication_range(
     publish_deferred_cpu_scatter_locked();
 }
 
+std::size_t CudaBuffers::prepare_backward_gather(uint64_t iteration) {
+    std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
+    auto& p = router_notification_publication_buffers_;
+    auto& replay = backward_gather_;
+    const auto& forward = router_computation_scheduler_state_;
+    if (!config_.router_backward_dispatch_enabled || replay.iteration || !forward.iteration_initialized ||
+        forward.iteration != iteration || forward.published_rows != p.table_rows)
+        throw std::runtime_error("backward gather requires a completed forward gather for this route");
+    synchronize_cuda_stream(router_notification_publication_stream_, config_.mock_mode);
+    const auto width = config_.expert_gemm_dimension / 2;
+    const auto n_tiles = (width + config_.expert_gemm_n_tile - 1) / config_.expert_gemm_n_tile;
+    const auto swizzle = std::min(n_tiles, config_.expert_gemm_max_swizzle_size);
+    if (!swizzle || n_tiles % swizzle || !p.n_groups_per_m_cluster ||
+        p.table_rows % p.n_groups_per_m_cluster)
+        throw std::runtime_error("incompatible backward gather N geometry");
+    replay.groups = n_tiles / swizzle;
+    if (replay.groups > p.n_groups_per_m_cluster)
+        throw std::runtime_error("backward gather exceeds forward descriptor capacity");
+    const auto tiles = p.table_rows / p.n_groups_per_m_cluster;
+    const auto sources = static_cast<std::size_t>(config_.num_nodes * config_.num_gpus_per_node);
+    replay.frontiers.assign(sources, 0);
+    replay.required.assign(tiles * sources, 0);
+    replay.published_tiles = 0;
+    auto* table = static_cast<int32_t*>(p.host_pooled_table.ptr);
+    const auto* indices = static_cast<const int32_t*>(p.host_pooled_a_idx.ptr);
+    for (std::size_t tile = 0; tile < tiles; ++tile) {
+        const auto* row = table + 4 * tile * p.n_groups_per_m_cluster;
+        const auto expert = row[0], begin = row[1], end = row[2];
+        if (begin < 0 || end < begin || static_cast<std::size_t>(end) > p.host_pooled_a_idx.bytes / sizeof(int32_t))
+            throw std::runtime_error("invalid forward packed range for backward");
+        for (auto r = begin; r < end; ++r) {
+            const auto idx = static_cast<std::size_t>(indices[r]);
+            const auto source = idx / config_.num_tokens;
+            if (source >= sources) throw std::runtime_error("invalid forward pooled index for backward");
+            auto& limit = replay.required[tile * sources + source];
+            limit = std::max(limit, idx % config_.num_tokens + 1);
+        }
+        // Compression is safe in place because backward has at most as many N groups.
+        for (std::size_t g = 0; g < replay.groups; ++g) {
+            auto* dest = table + 4 * (tile * replay.groups + g);
+            dest[0] = expert;
+            dest[1] = begin;
+            dest[2] = end;
+            dest[3] = static_cast<int32_t>(g * swizzle);
+        }
+    }
+    const auto rows = tiles * replay.groups;
+    write_gather_ready_rows(0);
+    if (rows) upload_publication_range(p.host_pooled_table, p.device_pooled_table, 0, rows * 4 * sizeof(int32_t));
+    synchronize_cuda_stream(router_notification_publication_stream_, config_.mock_mode);
+    replay.iteration = iteration;
+    replay.cancelled_iteration.reset();
+    return rows;
+}
+
+void CudaBuffers::ingest_backward_completion(int node, int gpu, uint64_t iteration,
+                                             std::size_t start, std::size_t count) {
+    std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
+    auto& replay = backward_gather_;
+    if (replay.cancelled_iteration == iteration) return;
+    if (replay.iteration != iteration || node < 0 || node >= config_.num_nodes ||
+        gpu < 0 || gpu >= config_.num_gpus_per_node || start > config_.num_tokens ||
+        count > config_.num_tokens - start)
+        throw std::runtime_error("invalid backward dispatch completion");
+    auto& frontier = replay.frontiers[node * config_.num_gpus_per_node + gpu];
+    if (frontier != start) throw std::runtime_error("non-contiguous backward dispatch completion");
+    frontier += count;
+}
+
+void CudaBuffers::publish_backward_gather(uint64_t iteration) {
+    std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
+    auto& replay = backward_gather_;
+    if (replay.cancelled_iteration == iteration) return;
+    if (replay.iteration != iteration) throw std::runtime_error("stale backward gather publication");
+    const auto sources = replay.frontiers.size();
+    auto ready = replay.published_tiles;
+    while (ready < replay.required.size() / sources) {
+        const auto* limits = replay.required.data() + ready * sources;
+        if (!std::equal(limits, limits + sources, replay.frontiers.begin(), std::less_equal<std::size_t>{})) break;
+        ++ready;
+    }
+    if (ready != replay.published_tiles) {
+        write_gather_ready_rows(static_cast<int32_t>(ready * replay.groups));
+        replay.published_tiles = ready;
+    }
+}
+
+void CudaBuffers::finish_backward_gather(uint64_t iteration, bool cancel) {
+    std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
+    auto& replay = backward_gather_;
+    if (replay.iteration != iteration) throw std::runtime_error("no matching backward gather to finish");
+    const auto tiles = replay.required.size() / replay.frontiers.size();
+    if (cancel) {
+        // Polling CTAs must be able to retire without reading unfinished payloads.
+        replay.cancelled_iteration = iteration;
+        if (tiles > replay.published_tiles) {
+            auto& p = router_notification_publication_buffers_;
+            const auto scale = replay.groups * 4 * sizeof(int32_t);
+            const auto offset = replay.published_tiles * scale;
+            const auto bytes = (tiles - replay.published_tiles) * scale;
+            std::memset(static_cast<uint8_t*>(p.host_pooled_table.ptr) + offset, 0, bytes);
+            upload_publication_range(p.host_pooled_table, p.device_pooled_table, offset, bytes);
+            write_gather_ready_rows(static_cast<int32_t>(tiles * replay.groups));
+        }
+    } else if (tiles != replay.published_tiles) {
+        throw std::runtime_error("backward dispatch ended with unpublished gradient rows");
+    }
+    synchronize_cuda_stream(router_notification_publication_stream_, config_.mock_mode);
+    replay.iteration.reset();
+}
+
 void CudaBuffers::write_gather_ready_rows(int32_t ready_rows) {
     auto& publication = router_notification_publication_buffers_;
     const void* ready_rows_memcpy_source = &ready_rows;  // Host-backed mock; CUDA copies use pinned slots below.

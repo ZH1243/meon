@@ -424,9 +424,17 @@ RDMA_PROXY_C_API int rdma_proxy_start_benchmark_local_forwarding(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkLocalStaging* staging);
 RDMA_PROXY_C_API int rdma_proxy_complete_benchmark_staging(RdmaProxyHandle* handle, uint64_t iteration);
 /* Call after run_iteration and any external consumers of this iteration have
- * completed. Drains the remaining native readers. Retire on every rank before
- * any rank starts the next exchange or otherwise reuses the records. */
+ * completed. Drains the remaining native readers. Every rank must retire
+ * before the next exchange can overwrite the records. */
 RDMA_PROXY_C_API int rdma_proxy_retire_borrowed_benchmark_routing(RdmaProxyHandle* handle, uint64_t iteration);
+/* Query after initialization. To use the peer exchange, agree on support across
+ * all 16 ranks and capture the metadata graph with its local launch barrier.
+ * After retiring iteration i-1, exchange the marker for i (i > 0) exactly once
+ * before submitting the graph. The call confirms the same-index peer's arrival.
+ * The launch barrier must precede any writes to the reused records. Serialize
+ * with payload iteration control and shutdown. A wire error requires teardown. */
+RDMA_PROXY_C_API int rdma_proxy_benchmark_metadata_reuse_available(RdmaProxyHandle* handle, int32_t* available);
+RDMA_PROXY_C_API int rdma_proxy_exchange_benchmark_metadata_reuse(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_get_routing_extents(
     RdmaProxyHandle* handle, uint64_t* indices_per_source, uint64_t* table_rows);
 

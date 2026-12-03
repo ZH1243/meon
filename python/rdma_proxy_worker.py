@@ -2026,6 +2026,7 @@ def run_proxy(
     *,
     node_rank: int,
     local_gpu_index: int,
+    benchmark_peer_reuse: bool = True,
 ) -> int:
     c_argv = encode_proxy_argv(proxy_argv)
     torch = import_torch_for_proxy(cuda_device_id)
@@ -2055,7 +2056,8 @@ def run_proxy(
         require_proxy_success(library, initialize_status, "proxy initialization")
         initialized = True
         device_buffers.finish_initialization()
-        benchmark_metadata = open_benchmark_metadata(library, handle, proxy_argv, torch, device_buffers)
+        benchmark_metadata = open_benchmark_metadata(library, handle, proxy_argv, torch, device_buffers,
+                                                     peer_reuse=benchmark_peer_reuse)
         if benchmark_metadata is None:
             dynamic_routing_enabled(library, handle, proxy_argv)
             require_proxy_success(library, library.rdma_proxy_run(handle), "proxy run")
@@ -2152,12 +2154,13 @@ def dynamic_routing_enabled(library, handle, proxy_argv):
                                 "router_dynamic_routing_enabled", "dynamic routing")
 
 
-def open_benchmark_metadata(library, handle, argv, torch, buffers, *, concurrent_compute=False, weighted=False):
+def open_benchmark_metadata(library, handle, argv, torch, buffers, *, concurrent_compute=False, weighted=False,
+                            peer_reuse=True):
     if optional_router_mode(library, handle, argv, "rdma_proxy_benchmark_metadata_enabled",
                             "router_benchmark_metadata_enabled", "benchmark metadata exchange"):
         from benchmark_metadata_backend import BenchmarkMetadataBackend
         return BenchmarkMetadataBackend(library, handle, torch, buffers, concurrent_compute=concurrent_compute,
-                                        weighted=weighted)
+                                        weighted=weighted, peer_reuse=peer_reuse)
     return None
 
 
@@ -2171,6 +2174,9 @@ def print_benchmark_routing(node, gpu, iteration, elapsed_ns, stats, up_submitte
                      if stats.get("metadata_before_staging") else "")
     if "up_gemm_bind_thread" in stats:
         metadata_wait += f" up_gemm_bind_thread={stats['up_gemm_bind_thread']}"
+    native_stats = stats.get("rme2_stats", {})
+    if "metadata_launch_barrier_ms" in native_stats:
+        metadata_wait += f" metadata_launch_barrier_us={native_stats['metadata_launch_barrier_ms'] * 1000:.3f}"
     print(f"  benchmark_metadata node={node} gpu={gpu} iteration={iteration} "
           f"phase={'first' if iteration == 0 else 'steady'} "
           f"generation_us={stats['generation_elapsed_ns'] / 1000:.3f} "
@@ -2179,6 +2185,7 @@ def print_benchmark_routing(node, gpu, iteration, elapsed_ns, stats, up_submitte
           f"r_ready_to_install_us={stats['r_ready_to_install_elapsed_ns'] / 1000:.3f} "
           f"retire_us={stats['retire_elapsed_ns'] / 1000:.3f} "
           f"reuse_barrier_us={stats['reuse_barrier_ns'] / 1000:.3f} "
+          f"reuse_barrier={stats.get('reuse_barrier', 'gloo')} "
           f"release_barrier_us={stats['release_barrier_ns'] / 1000:.3f}{submit} "
           f"source_route={stats['source_route']} source_route_storage={stats['source_route_storage']} "
           f"a_idx_storage={stats['a_idx_storage']} route_weight_storage={stats.get('route_weight_storage', 'unweighted')} "
@@ -2344,7 +2351,8 @@ def run_proxy_with_concurrent_kernel(
 
         benchmark_metadata = open_benchmark_metadata(
             library, handle, proxy_argv, torch, device_buffers, concurrent_compute=True,
-            weighted=getattr(down_options, "weighted_contributions", False))
+            weighted=getattr(down_options, "weighted_contributions", False),
+            peer_reuse=getattr(down_options, "benchmark_peer_reuse", True))
         dynamic = benchmark_metadata is not None or dynamic_routing_enabled(library, handle, proxy_argv)
         prepare_epoch = (benchmark_metadata.prepare if benchmark_metadata is not None
                          else partial(prepare_routing, library, handle))
@@ -2959,11 +2967,11 @@ def run_proxy_with_concurrent_kernel(
         if up_trace is not None:
             up_trace.report(node_rank, local_gpu_index)
         if benchmark_metadata is not None:
-            print("Benchmark routing elapsed_us covers route generation through local installation, "
-                  "including the pre-exchange rank barrier. exchange_staging_us runs from aligned submit "
-                  "through benchmark wait. r_ready_to_up_submit_us starts before "
-                  "alignment and ends at host return from up-GEMM submission. Iteration zero also includes "
-                  "compute setup in this last interval.", flush=True)
+            print("Benchmark routing elapsed_us covers generation through installation or staging release. "
+                  "reuse_barrier_us measures the peer or Gloo wait before submission. exchange_staging_us "
+                  "includes the native graph launch barrier. r_ready_to_up_submit_us covers route readiness "
+                  "through host return from up-GEMM submission, including compute setup in iteration zero.",
+                  flush=True)
             for iteration, (stats, submitted) in enumerate(benchmark_timings):
                 print_benchmark_routing(node_rank, local_gpu_index, iteration, routing_times_ns[iteration],
                                         stats, submitted)
@@ -3066,6 +3074,9 @@ def main() -> int:
                         help="regenerate, exchange and stage routing before each iteration")
     parser.add_argument("--benchmark-metadata-exchange", action=argparse.BooleanOptionalAction, default=None,
                         help="use the CuTe benchmark metadata exchange and staging backend for dynamic routing")
+    parser.add_argument("--benchmark-peer-reuse", action=argparse.BooleanOptionalAction, default=True,
+                        help="use the persistent same-index TCP marker before steady metadata graph launches "
+                             "when available on every rank (disable to use Gloo)")
     parser.add_argument("--benchmark-native-forwarding", action=argparse.BooleanOptionalAction, default=True,
                         help="request local NVLink forwarding from the benchmark metadata exchange worker when supported")
     parser.add_argument("--benchmark-metadata-validation", action=argparse.BooleanOptionalAction, default=None,
@@ -3241,6 +3252,7 @@ def main() -> int:
         int(metadata["cuda_device_id"]),
         node_rank=int(metadata["node_rank"]),
         local_gpu_index=int(metadata["local_rank"]),
+        benchmark_peer_reuse=args.benchmark_peer_reuse,
     )
 
 

@@ -1,8 +1,13 @@
 #include "proxy.hpp"
+#include "../../benchmarks/router_metadata_exchange2/epoch_barrier.hpp"
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <future>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace rdma_proxy {
 
@@ -21,6 +26,11 @@ struct IterationBarrierTestAccess {
     static void phase(Proxy& proxy, bool start, uint64_t iteration) {
         if (start) proxy.synchronize_iteration_start(iteration);
         else proxy.synchronize_iteration(iteration);
+    }
+    static void retired_previous_route(Proxy& proxy, uint64_t iteration) {
+        proxy.initialized_ = true;
+        proxy.routing_iteration_ = iteration - 1;
+        proxy.completed_routing_iterations_ = iteration;
     }
 };
 
@@ -104,6 +114,53 @@ void check_legacy_peer(int updated_rank, uint16_t port) {
     legacy_peer.get();
 }
 
+void check_metadata_launch_with_late_peer(uint16_t port) {
+    constexpr int gpus = 8, world = 2 * gpus;
+    std::array<std::unique_ptr<Proxy>, world> ranks;
+    std::array<std::atomic<uint64_t>, world> launch_arrivals;
+    for (int rank = 0; rank < world; ++rank) {
+        auto config = endpoint(rank / gpus, port);
+        config.num_gpus_per_node = gpus;
+        config.local_gpu_index = rank % gpus;
+        config.router_dynamic_routing_enabled = config.router_benchmark_metadata_enabled = true;
+        config.num_iterations = 3;
+        ranks[rank] = std::make_unique<Proxy>(config);
+        launch_arrivals[rank].store(1);  // Iteration zero used Gloo. The graph sequence starts at one.
+    }
+    for (int gpu = 0; gpu < gpus; ++gpu) negotiate(*ranks[gpu], *ranks[gpus + gpu]);
+
+    for (uint64_t iteration : {1u, 2u}) {
+        const int late = iteration == 1 ? world - 1 : 0;
+        const auto sequence = iteration + 1;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        auto pause = [&] {
+            require(std::chrono::steady_clock::now() < deadline, "metadata launch barrier timed out");
+            std::this_thread::yield();
+        };
+        auto submit = [&](int rank) {
+            Access::retired_previous_route(*ranks[rank], iteration);
+            ranks[rank]->exchange_benchmark_metadata_reuse(iteration);
+            // The metadata worker publishes this sequence before its graph can write.
+            launch_arrivals[rank].store(sequence);
+            const int base = rank / gpus * gpus;
+            rme2::wait_epoch_all(gpus, sequence, [&](int gpu) { return launch_arrivals[base + gpu].load(); }, pause);
+        };
+        std::array<std::future<void>, world> launches;
+        for (int rank = 0; rank < world; ++rank)
+            if (rank != late) launches[rank] = std::async(std::launch::async, submit, rank);
+        // Allow the seven independent pairs to reach their local graph gates.
+        for (int rank = 0; rank < world; ++rank)
+            if (rank % gpus != late % gpus)
+                while (launch_arrivals[rank].load() < sequence) pause();
+        for (auto& launch : launches)
+            if (launch.valid())
+                require(launch.wait_for(std::chrono::seconds(0)) == std::future_status::timeout,
+                        "a node launched metadata while the opposite node still held a route");
+        submit(late);
+        for (auto& launch : launches) if (launch.valid()) launch.get();
+    }
+}
+
 void check_invalid_marker(uint16_t port, const std::string& wrong) {
     Proxy client(endpoint(0, port)), server(endpoint(1, port));
     negotiate(client, server);
@@ -131,6 +188,7 @@ void check_invalid_marker(uint16_t port, const std::string& wrong) {
 
 void test_proxy_iteration_barrier(uint16_t port) {
     check_repeated_barriers(port);
+    check_metadata_launch_with_late_peer(port);
     check_legacy_peer(0, port);
     check_legacy_peer(1, port);
     check_invalid_marker(port, "iteration_done rank=1 gpu=0 iteration=1");

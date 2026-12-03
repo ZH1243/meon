@@ -270,7 +270,7 @@ cmake -S . -B build-hopper -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES
 cmake --build build-hopper --target rdma_cpu_proxy_shared -j4
 ```
 
-Use `--benchmark-metadata-exchange` on all ranks. The receiver requires two nodes with eight visible, peer-accessible GPUs and native P2P atomics per host, with CUDA ordinal equal to local rank. The meon launchers supply 128 experts, top-8 and a NIC for each GPU. Unit weights are the default. Add `--weighted-contributions` on both nodes to exchange the source's normalized FP32 weight for each expert assignment. Each same-index pair across hosts opens one metadata RC QP on its primary NIC during setup. A persistent C++ worker per GPU drives the benchmark exchange. Gloo coordinates setup, arrival and buffer reuse. The expert records and remote x3/x4 travel over the benchmark's GPU IPC and RDMA paths.
+Use `--benchmark-metadata-exchange` on all ranks. The receiver requires two nodes with eight visible, peer-accessible GPUs and native P2P atomics per host, with CUDA ordinal equal to local rank. The meon launchers supply 128 experts, top-8 and a NIC for each GPU. Unit weights are the default. Add `--weighted-contributions` on both nodes to exchange the source's normalized FP32 weight for each expert assignment. Each same-index pair across hosts opens one metadata RC QP on its primary NIC during setup. A persistent C++ worker per GPU drives the benchmark exchange. Gloo coordinates setup, the first exchange and clean teardown. Steady iterations use the payload proxies’ persistent TCP connections for cross-node buffer-reuse coordination when all 16 ranks support it. The expert records and remote x3/x4 travel over the benchmark's GPU IPC and RDMA paths.
 
 First run a small numerical check, starting the two commands concurrently in the corresponding host shells.
 
@@ -329,7 +329,7 @@ bash scripts/run_node1_torchrun.sh "${args[@]}"
 
 Each iteration generates fresh affine R using meon's per-rank seed sequence. The backend runs the benchmark's captured metadata graph with its native launch barrier, direct x3/x4 output, overlapping receiver and local staging after the receiver. The gather writes directly into meon's own input slice. With matching exchange and payload libraries, each local `A_idx` points into its source's record in the destination GPU's exchange buffer. The NIC writes the eight remote index prefixes to registered GPU slots in addition to delivering their host records. Each slot keeps the original global source identity. The CPU borrows the 16 pinned lists for validation, scheduling and scatter preparation. After exchange completion, meon clears any padding through the common logical length in one GPU kernel and rebuilds the forwarding plan. Python binds the current compute views before up-GEMM submission. Older library combinations use the per-source H2D upload path.
 
-Before the next exchange, each rank retires the previous route after its payload and assignment-query readers finish, then enters the Gloo reuse barrier. Once all ranks leave that barrier, the receiver may reuse its outgoing buffer and peers may write the next incoming lists. At the end of the run the worker shuts down the payload proxy before freeing the benchmark's storage.
+After its route generator completes and the previous payload and assignment-query readers finish, each rank retires the previous borrowed route. In steady iterations it exchanges a `metadata_reuse` marker with its same-index peer, then submits the exchange to its local metadata worker. That worker publishes the new sequence in shared memory and waits for all eight local arrivals before launching the graph. At that point every local rank and every corresponding remote rank has released the previous buffers. At the end of the run the worker shuts down the payload proxy before freeing the benchmark's storage.
 
 For an A/B timing run with the benchmark's generated routes, build the updated `rdma_cpu_proxy_shared` on both hosts. Run the same seed and launch arguments twice, adding `--no-benchmark-metadata-validation` to both node commands for the second run. The default checks every outgoing expert ID, checks each x3/x4 slice for duplicates, valid masks and row ordering, and checks every incoming `A_idx` for bounds and ordering within its expert. For weighted routes, it also checks original and incoming weights for finite, nonnegative values. The switch skips those installation scans. The benchmark producer must supply valid values and sorted per-expert lists because QuACK reads the indices and the CPU uses their order to decide which rows are ready.
 
@@ -340,13 +340,15 @@ Look for `a_idx_storage=exchange_device` on the per-rank timing line to confirm 
 | Per-rank field | Host wall interval |
 | --- | --- |
 | `routing … elapsed_us` | Entry to benchmark preparation through local installation, or through the staging release call when `metadata_before_staging=1`. Includes generation, retirement, alignment and exchange. |
-| `exchange_staging_us` | Aligned submission through return from the full wait, including the seven kernels, GPU exchange, RDMA and local gather. With a split wait, this can also include intervening host installation. With direct GPU indices, the exchange includes the remote index mirrors and their GPU visibility. Pass `--device-indices` to the standalone two-node benchmark to include those writes there. |
-| `exchange_metadata_us` | Aligned submission through return from the metadata wait. Present on iterations using the split wait. |
+| `exchange_staging_us` | Submission through return from the full wait, including the local graph launch barrier, the seven kernels, GPU exchange, RDMA and local gather. With a split wait, this can also include intervening host installation. With direct GPU indices, the exchange includes the remote index mirrors and their GPU visibility. Pass `--device-indices` to the standalone two-node benchmark to include those writes there. |
+| `exchange_metadata_us` | Submission through return from the metadata wait, including the local graph launch barrier. Present on iterations using the split wait. |
 | `install_us` | Return from the metadata or full wait through completion of route installation. On the split path the prefix reset, scatter registration and local-ready request follow the full staging wait. Older native publication paths perform them inside the installer when the slab fits. With early forward RDMA enabled, installation queues transport preparation on its own worker. |
 | `view_collection_us` | Portion of `install_us` until the descriptors are ready to pass to the payload installer. `route_view_mode=batched` uses one exchange call for all views. `per_source` uses the individual getters. With `--trace-up-launch`, the host NVTX range is `meon/metadata/collect_route_views`. |
 | `retire_us` | Local time to release the previous iteration's borrowed route data before entering the reuse barrier. Zero for the first iteration and for snapshot installs. |
 | `r_ready_to_up_submit_us` | Fresh R completed through host return from up-GEMM submission, including rank alignment before exchange, installation and compute setup. Available for compute iterations that submit work. Use a GPU trace to measure the actual kernel start. |
-| `generation_us`, `reuse_barrier_us` | Route generation and the Gloo barrier before exchange submission, respectively. |
+| `generation_us` | Route generation through stream synchronization. |
+| `reuse_barrier_us` | Time before submission spent in the same-index TCP exchange (`reuse_barrier=peer_tcp`) or the world Gloo barrier (`reuse_barrier=gloo`). Includes waiting for peers to arrive. |
+| `metadata_launch_barrier_us` | Time the native exchange worker spends publishing its sequence and waiting for the other seven ranks on its node before graph launch. Included in `exchange_metadata_us` and `exchange_staging_us`. |
 | `release_barrier_us` | Reports zero for compatibility with existing log readers. Older workers measured the post-install Gloo barrier here. |
 
 To compare with the standalone timing table, discard meon iterations 0–19. For each of the remaining 200 iterations take the largest `exchange_staging_us` across all 16 ranks, then compute median and p95 over those 200 samples. Shape, token width, GPU/NIC placement, and rank skew affect the measured values. Inspect `install_us` and `r_ready_to_up_submit_us` when investigating the generator-to-GEMM gap. The first iteration also includes compute setup.
@@ -1621,6 +1623,25 @@ ctest --test-dir build/mock --output-on-failure
 ctest --test-dir build/mock -R '^test_forward_(remaining_)?padding$' --repeat until-fail:5 --output-on-failure
 ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
+### Metadata reuse after H800 report 75
+
+On node 0, GPU 0 took 2.614, 1.952, 1.596 and 1.551 ms from the end of route generation to the start of the metadata graph in iterations 1–4. Its logged Gloo waits were 2.495, 1.854, 1.522 and 1.472 ms. GPU 7 finished generation 0.654–1.608 ms after GPU 0 in those iterations. These per-rank waits include arrival skew.
+
+To compare on the two H800 hosts, deploy the updated Python worker and backend and rebuild the shared library on both with `cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4`. Run the small weighted projection and combine check first. Then run the report 75 command twice on both nodes with the same router seed, arguments and profiler settings. Use the default for one run and append `--no-benchmark-peer-reuse` on both nodes for the Gloo baseline. The default should log `reuse_barrier=gloo` for iteration 0 and `reuse_barrier=peer_tcp` for iterations 1–4 on all 16 ranks. [Benchmark metadata backend](#benchmark-metadata-backend)
+
+Compare generator end to metadata graph start on GPU 0, and compare the **last generator end across the node to the first metadata graph start on that node** to separate local generation skew. With aligned traces from both hosts, also measure the last generator across all 16 ranks to the first graph. Inspect `reuse_barrier_us`, `metadata_launch_barrier_us` and the full steady iteration time. An early rank can now spend part of its wait inside the native graph launch barrier.
+
+Host verification used arm64 macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and Debug builds without CUDA or verbs. The 16-rank loopback regression delays a different same-index pair in each of two iterations and checks that both nodes stay behind their local graph gates. The routing regression runs the reuse, start and done markers on one channel and exercises unretired routes and stale replies. The two-host numerical and timing comparisons require Hopper and GPUDirect RDMA.
+
+```bash
+cmake --build build/mock -j6
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/mock -R '^test_iteration_control$' --repeat until-fail:10 --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
 ## Pooled up GEMM on H200

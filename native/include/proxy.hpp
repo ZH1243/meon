@@ -53,6 +53,8 @@ public:
     void start_benchmark_local_forwarding(uint64_t iteration, const RdmaProxyBenchmarkLocalStaging& staging);
     void complete_benchmark_staging(uint64_t iteration);
     void retire_borrowed_benchmark_routing(uint64_t iteration);
+    bool benchmark_metadata_reuse_available() const;
+    void exchange_benchmark_metadata_reuse(uint64_t iteration);
     void run();
     void run_once();
     bool prepare_early_up(uint64_t iteration, uintptr_t stream);
@@ -368,6 +370,7 @@ private:
     void synchronize_iteration_start(uint64_t iteration, bool transport_only = false) const;
     void synchronize_iteration(uint64_t iteration) const;
     void synchronize_iteration_phase(const std::string& phase, uint64_t iteration, bool transport_only = false) const;
+    void exchange_peer_phase(const std::string& phase, uint64_t iteration, const std::atomic<bool>* cancelled) const;
     bool needs_local_payload_start_barrier() const;
     void synchronize_local_iteration_phase(const std::string& phase, uint64_t iteration, bool transport_only = false) const;
     void fill_iteration_send_buffers(uint64_t iteration);
@@ -510,6 +513,7 @@ private:
     } local_publication_binding_;
     std::atomic<uint64_t> completed_routing_iterations_{0};
     bool benchmark_expert_lists_borrowed_{false};
+    uint64_t metadata_reuse_iteration_{0};
     bool routing_failed_{false};
     // A dynamic route cannot be replaced while a forwarding poller still
     // scans the previous generation's vectors, even after its last copy.

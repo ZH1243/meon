@@ -646,6 +646,27 @@ extern "C" int rdma_proxy_retire_borrowed_benchmark_routing(RdmaProxyHandle* han
     }
 }
 
+extern "C" int rdma_proxy_benchmark_metadata_reuse_available(RdmaProxyHandle* handle, int32_t* available) {
+    clear_error();
+    if (!handle || !handle->initialized || handle->shut_down || !available) {
+        last_error = "metadata reuse capability requires an initialized proxy and an output";
+        return -1;
+    }
+    *available = handle->proxy.benchmark_metadata_reuse_available();
+    return 0;
+}
+
+extern "C" int rdma_proxy_exchange_benchmark_metadata_reuse(RdmaProxyHandle* handle, uint64_t iteration) {
+    clear_error();
+    try {
+        if (!handle || !handle->initialized || handle->shut_down || handle->finished ||
+            iteration != handle->next_iteration)
+            throw std::runtime_error("metadata reuse requires the next unfinished proxy iteration");
+        handle->proxy.exchange_benchmark_metadata_reuse(iteration);
+        return 0;
+    } catch (...) { return record_current_exception(); }
+}
+
 extern "C" int rdma_proxy_prepare_routing(RdmaProxyHandle* handle, uint64_t iteration) {
     clear_error();
     if (!handle || !handle->initialized || handle->shut_down || handle->finished ||

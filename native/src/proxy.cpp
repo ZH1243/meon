@@ -826,6 +826,31 @@ void Proxy::retire_borrowed_benchmark_routing(uint64_t iteration) {
     benchmark_expert_lists_borrowed_ = false;
 }
 
+bool Proxy::benchmark_metadata_reuse_available() const {
+    return initialized_ && config_.router_benchmark_metadata_enabled && peers_.size() == 1 &&
+           peers_.front().iteration_control != nullptr;
+}
+
+void Proxy::exchange_benchmark_metadata_reuse(uint64_t iteration) {
+    if (!benchmark_metadata_reuse_available())
+        throw std::runtime_error("benchmark metadata reuse requires a persistent peer channel");
+    if (!iteration || !routing_install_required(iteration) || routing_iteration_ != iteration - 1 ||
+        benchmark_expert_lists_borrowed_)
+        throw std::runtime_error("metadata reuse requires a completed previous iteration with its borrowed route retired");
+    if (metadata_reuse_iteration_ == iteration)
+        throw std::runtime_error("metadata reuse already exchanged for iteration " + std::to_string(iteration));
+    try {
+        // The exchange worker supplies the eight-rank local gate before the
+        // first graph write. Only the same-index TCP exchange belongs here.
+        exchange_peer_phase("metadata_reuse", iteration, &early_forward_stop_);
+        metadata_reuse_iteration_ = iteration;
+    } catch (...) {
+        // Part of the frame may already have reached the peer.
+        routing_failed_ = true;
+        throw;
+    }
+}
+
 void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData route,
                                       const RdmaProxyBenchmarkDeviceIndices* device_indices,
                                       BenchmarkInstall mode, bool trace_install) {
@@ -1725,6 +1750,7 @@ void Proxy::shutdown() {
     }
     local_publication_binding_ = {};
     completed_routing_iterations_ = 0;
+    metadata_reuse_iteration_ = 0;
     dynamic_payload_active_.store(false);
     routing_failed_ = false;
     release_local_iteration_sync();
@@ -3961,17 +3987,27 @@ void Proxy::synchronize_iteration_phase(const std::string& phase, uint64_t itera
         synchronize_local_iteration_phase(phase, iteration, transport_only);
         return;
     }
+    const auto started = std::chrono::steady_clock::now();
+    exchange_peer_phase(phase, iteration, transport_only ? &early_forward_stop_ : nullptr);
+    const auto peer_ready = std::chrono::steady_clock::now();
+    synchronize_local_iteration_phase(phase, iteration, transport_only);
+    const auto local_ready = std::chrono::steady_clock::now();
+    RDMA_PROXY_LOG_INFO("iteration=", iteration, " phase=", phase,
+                        " peer_wait_us=", std::chrono::duration_cast<std::chrono::microseconds>(peer_ready - started).count(),
+                        " local_wait_us=", std::chrono::duration_cast<std::chrono::microseconds>(local_ready - peer_ready).count());
+}
+
+void Proxy::exchange_peer_phase(const std::string& phase, uint64_t iteration,
+                                const std::atomic<bool>* cancelled) const {
     const auto marker = [&](int rank, int gpu) {
         return phase + " rank=" + std::to_string(rank) + " gpu=" + std::to_string(gpu) +
                " iteration=" + std::to_string(iteration);
     };
     const auto local = marker(config_.node_rank, config_.local_gpu_index);
-    const auto started = std::chrono::steady_clock::now();
     for (const auto& peer : peers_) {
         std::string remote;
         if (peer.iteration_control) {
-            remote = peer.iteration_control->exchange(local, config_.completion_timeout_ms,
-                                                       transport_only ? &early_forward_stop_ : nullptr);
+            remote = peer.iteration_control->exchange(local, config_.completion_timeout_ms, cancelled);
         } else {
             const auto address = std::find_if(config_.peers.begin(), config_.peers.end(), [&](const PeerAddress& p) {
                 return p.node_rank == peer.peer_rank;
@@ -3986,12 +4022,6 @@ void Proxy::synchronize_iteration_phase(const std::string& phase, uint64_t itera
             throw std::runtime_error("expected peer marker '" + expected + "', received '" + remote + "'");
         }
     }
-    const auto peer_ready = std::chrono::steady_clock::now();
-    synchronize_local_iteration_phase(phase, iteration, transport_only);
-    const auto local_ready = std::chrono::steady_clock::now();
-    RDMA_PROXY_LOG_INFO("iteration=", iteration, " phase=", phase,
-                        " peer_wait_us=", std::chrono::duration_cast<std::chrono::microseconds>(peer_ready - started).count(),
-                        " local_wait_us=", std::chrono::duration_cast<std::chrono::microseconds>(local_ready - peer_ready).count());
 }
 
 bool Proxy::needs_local_payload_start_barrier() const {

@@ -276,6 +276,10 @@ int main(int argc, char** argv) {
     benchmark_config.struct_size = sizeof(benchmark_config);
     if (rdma_proxy_benchmark_metadata_enabled(handle, &benchmark_enabled) || benchmark_enabled ||
         rdma_proxy_benchmark_metadata_enabled(nullptr, &benchmark_enabled) == 0 ||
+        rdma_proxy_benchmark_metadata_reuse_available(handle, &benchmark_enabled) == 0 ||
+        rdma_proxy_benchmark_metadata_reuse_available(nullptr, &benchmark_enabled) == 0 ||
+        rdma_proxy_exchange_benchmark_metadata_reuse(handle, 1) == 0 ||
+        rdma_proxy_exchange_benchmark_metadata_reuse(nullptr, 1) == 0 ||
         rdma_proxy_get_benchmark_routing_config(handle, &benchmark_config) == 0 ||
         rdma_proxy_install_benchmark_routing(handle, 0, nullptr) == 0 ||
         rdma_proxy_install_borrowed_benchmark_routing(handle, 0, nullptr) == 0 ||
@@ -332,6 +336,13 @@ int main(int argc, char** argv) {
     }
     if (rdma_proxy_initialize(handle) != 0) {
         std::cerr << "per-iteration proxy initialization failed: " << rdma_proxy_last_error() << '\n';
+        rdma_proxy_destroy(handle);
+        return 1;
+    }
+    if (rdma_proxy_benchmark_metadata_reuse_available(handle, &benchmark_enabled) != 0 || benchmark_enabled ||
+        rdma_proxy_benchmark_metadata_reuse_available(handle, nullptr) == 0 ||
+        rdma_proxy_exchange_benchmark_metadata_reuse(handle, 0) == 0) {
+        std::cerr << "invalid metadata reuse capability on a static proxy\n";
         rdma_proxy_destroy(handle);
         return 1;
     }

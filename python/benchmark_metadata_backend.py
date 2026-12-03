@@ -114,6 +114,7 @@ class _PreparationStats:
     device_indices: bool
     weight_storage: str
     forwarding_handoff: str
+    reuse_barrier: str
 
     @cached_property
     def report(self):
@@ -127,6 +128,7 @@ class _PreparationStats:
             "r_ready_to_install_elapsed_ns": self.installed - self.r_ready,
             "retire_elapsed_ns": self.reuse_start - self.r_ready,
             "reuse_barrier_ns": self.exchange_start - self.reuse_start,
+            "reuse_barrier": self.reuse_barrier,
             "release_barrier_ns": 0,  # Retain the timing field for older log readers.
             "source_route": "receiver" if self.source_snapshot else "device_readback",
             "source_route_storage": "borrowed" if self.borrowed_source else "copied",
@@ -142,7 +144,8 @@ class _PreparationStats:
 class BenchmarkMetadataBackend:
     """One benchmark metadata worker, IPC arena and same-index QP per meon rank."""
 
-    def __init__(self, library, handle, torch, device_buffers, *, concurrent_compute=False, weighted=False):
+    def __init__(self, library, handle, torch, device_buffers, *, concurrent_compute=False, weighted=False,
+                 peer_reuse=True):
         self.library = library
         self.handle = handle
         self.torch = torch
@@ -163,6 +166,7 @@ class BenchmarkMetadataBackend:
         self.wait_metadata = None
         self.wait_local_staging = None
         self.native_forwarding_submit = None
+        self.exchange_metadata_reuse = None
         self.local_staging = BenchmarkLocalStaging(C.sizeof(BenchmarkLocalStaging))
         self.device_indices = None
         self.direct_weights = False
@@ -172,7 +176,7 @@ class BenchmarkMetadataBackend:
         self._check(library.rdma_proxy_get_benchmark_routing_config(handle, C.byref(self.config)),
                     "querying benchmark metadata configuration")
         try:
-            self._setup()
+            self._setup(peer_reuse)
         except BaseException:
             try:
                 self.close(clean=False)
@@ -246,16 +250,18 @@ class BenchmarkMetadataBackend:
         self.dist.all_gather_object(out, value, group=self.group)
         return out
 
-    def _setup_step(self, operation, work):
+    def _setup_step(self, operation, work, *, gather_status=False):
         """Allow all participants to unwind when one rank rejects setup."""
         try:
-            result, error = work(), None
+            result = work()
+            status = result if gather_status else None
         except Exception as exc:
-            result, error = None, f"rank {self.rank}: {type(exc).__name__}: {exc}"
-        failures = [error for error in self._all(error) if error]
+            result, status = None, f"rank {self.rank}: {type(exc).__name__}: {exc}"
+        statuses = self._all(status)
+        failures = [error for error in statuses if error]
         if failures:
             raise RuntimeError(f"{operation} failed: " + " | ".join(failures))
-        return result
+        return statuses if gather_status else result
 
     def _barrier(self):
         self.dist.barrier(group=self.group)
@@ -276,7 +282,7 @@ class BenchmarkMetadataBackend:
         if dist.get_world_size(group=self.group) != 16:
             raise ValueError("benchmark metadata requires two torchrun nodes with eight ranks each")
 
-    def _setup(self):
+    def _setup(self, peer_reuse):
         import torch.distributed as dist
 
         self._open_group(dist)
@@ -340,7 +346,30 @@ class BenchmarkMetadataBackend:
         self._setup_step("retiring metadata control name", lambda: self.session.unlink() if self.local == 0 else None)
         if direct_indices:
             self._setup_step("binding exchange device indices", self._bind_device_indices)
-        self._setup_step("capturing CuTe metadata and meon local staging graphs", self._capture)
+        self._capture_and_negotiate_reuse(peer_reuse)
+
+    def _capture_and_negotiate_reuse(self, peer_reuse):
+        exchange = getattr(self.library, "rdma_proxy_exchange_benchmark_metadata_reuse", None)
+        query = getattr(self.library, "rdma_proxy_benchmark_metadata_reuse_available", None)
+
+        def capture():
+            self._capture()  # Includes the eight-rank graph launch barrier.
+            if peer_reuse and query is not None and exchange is not None:
+                query.argtypes, query.restype = [C.c_void_p, C.POINTER(C.c_int32)], C.c_int
+                available = C.c_int32()
+                self._check(query(self.handle, C.byref(available)), "querying metadata reuse channel")
+                if available.value:
+                    return 0
+            return None
+
+        # Use the existing graph-capture status collective. Legacy workers send
+        # None and accept either None or 0 as success. No extra collective may
+        # be inserted here when some ranks are running the older worker.
+        statuses = self._setup_step("capturing CuTe metadata and meon local staging graphs", capture,
+                                    gather_status=True)
+        if all(status == 0 for status in statuses):
+            exchange.argtypes, exchange.restype = [C.c_void_p, C.c_uint64], C.c_int
+            self.exchange_metadata_reuse = exchange
 
     def _enable_device_indices(self):
         # Peers must agree on their RDMA destinations before registering the arenas.
@@ -554,7 +583,11 @@ class BenchmarkMetadataBackend:
                 self._check(self.retire_routing(self.handle, iteration - 1),
                             "retiring the previous benchmark routing")
                 reuse_start = time.perf_counter_ns()
-            self._barrier()
+            use_peer_reuse = iteration > 0 and self.exchange_metadata_reuse is not None
+            if use_peer_reuse:
+                self._check(self.exchange_metadata_reuse(self.handle, iteration), "exchanging metadata reuse marker")
+            else:
+                self._barrier()
             exchange_start = time.perf_counter_ns()
             (native_submit or self.session.submit)(iteration + 1, self.plan, self.stream)
             if on_exchange_submitted is not None:
@@ -621,7 +654,7 @@ class BenchmarkMetadataBackend:
                 split, counters, batched_views=self.batched_route_view is not None,
                 source_snapshot=has_source_snapshot, borrowed_source=has_source_snapshot and self.borrow_source_route,
                 device_indices=self.device_indices is not None, weight_storage=weight_storage,
-                forwarding_handoff=forwarding_handoff)
+                forwarding_handoff=forwarding_handoff, reuse_barrier="peer_tcp" if use_peer_reuse else "gloo")
             self._last_stats = snapshot if split else snapshot.report
             self.next_iteration += 1
             return extents, released - started

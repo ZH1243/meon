@@ -23,6 +23,7 @@ class ProviderTests(unittest.TestCase):
         p.direct_weights = False
         p.generator_weights = ()
         p.retire_routing = None
+        p.exchange_metadata_reuse = None
         p.install_host_routing = p.source_snapshot_view = None
         p.batched_route_view = None
         p.wait_metadata = p.install_before_staging = p.complete_staging = None
@@ -94,6 +95,46 @@ class ProviderTests(unittest.TestCase):
             with self.subTest(missing=missing), patch.object(p, missing, None):
                 p.enable_handoff_trace()
         enable.assert_called_once()
+
+    def test_metadata_reuse_requires_a_channel_and_opt_in_on_every_rank(self):
+        for enabled, channel, missing, remote_vote in (
+                (True, 1, None, 0), (True, 1, None, None), (False, 1, None, 0),
+                (True, 0, None, 0), (True, 1, "query", 0), (True, 1, "exchange", 0)):
+            with self.subTest(enabled=enabled, channel=channel, missing=missing, remote_vote=remote_vote):
+                p = self.provider()
+                p._capture = MagicMock()
+                def query_channel(handle, out):
+                    p._capture.assert_called_once_with()
+                    self.assertEqual(handle, p.handle)
+                    out._obj.value = channel
+                    return 0
+                query, exchange = MagicMock(side_effect=query_channel), MagicMock()
+                p.library = SimpleNamespace()
+                if missing != "query":
+                    p.library.rdma_proxy_benchmark_metadata_reuse_available = query
+                if missing != "exchange":
+                    p.library.rdma_proxy_exchange_benchmark_metadata_reuse = exchange
+                p._all = MagicMock(side_effect=lambda local: [local] + [0] * 14 + [remote_vote])
+                p._capture_and_negotiate_reuse(enabled)
+                supported = enabled and channel and missing is None
+                p._all.assert_called_once_with(0 if supported else None)
+                p._capture.assert_called_once_with()
+                self.assertIs(p.exchange_metadata_reuse, exchange if supported and remote_vote == 0 else None)
+                self.assertEqual(query.call_count, int(enabled and missing is None))
+                exchange.assert_not_called()
+
+    def test_capture_error_still_reaches_every_rank_in_the_reuse_vote(self):
+        for local_failure in (False, True):
+            with self.subTest(local_failure=local_failure):
+                p = self.provider()
+                p.rank, p.library = 2, SimpleNamespace()
+                p._capture = MagicMock(side_effect=RuntimeError("capture failed") if local_failure else None)
+                p._all = MagicMock(side_effect=lambda status: [status] + [0] * 14 +
+                                   [None if local_failure else "rank 15: capture failed"])
+                with self.assertRaisesRegex(RuntimeError, "capture failed"):
+                    p._capture_and_negotiate_reuse(True)
+                p._all.assert_called_once_with("rank 2: RuntimeError: capture failed" if local_failure else None)
+                self.assertIsNone(p.exchange_metadata_reuse)
 
     def test_source_snapshot_requires_support_in_both_libraries(self):
         enable, view = MagicMock(return_value=0), MagicMock()
@@ -413,6 +454,7 @@ class ProviderTests(unittest.TestCase):
             events.append(("retire", handle, iteration))
             return 0
         p.retire_routing = retire
+        p.exchange_metadata_reuse = lambda h, i: events.append(("peer", h, i)) or 0
         with patch.object(backend.time, "perf_counter_ns", side_effect=[100, 130, 145, 190, 197, 215]):
             self.assertEqual(p.prepare(0), ((18, 4), 115))
         self.assertEqual(events, [("R", 0), "R complete", "world", ("rme2", 1),
@@ -425,6 +467,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.last_stats["route_view_mode"], "per_source")
         self.assertEqual(p.last_stats["r_ready_to_install_elapsed_ns"], 85)
         self.assertEqual(p.last_stats["reuse_barrier_ns"], 15)
+        self.assertEqual(p.last_stats["reuse_barrier"], "gloo")
         self.assertEqual(p.last_stats["retire_elapsed_ns"], 0)
         self.assertEqual(p.last_stats["release_barrier_ns"], 0)
         self.assertEqual(p.last_stats["rme2_stats"]["metadata_gpu_ms"], 0.125)
@@ -444,13 +487,14 @@ class ProviderTests(unittest.TestCase):
         with patch.object(backend.time, "perf_counter_ns", side_effect=[220, 235, 240, 250, 272, 275, 292]):
             self.assertEqual(p.prepare(1, trace_route_views=True, on_exchange_submitted=lambda: events.append("queue")),
                              ((18, 4), 72))
-        self.assertEqual(events, [("R", 1), "R complete", ("retire", 3, 0), "world", ("rme2", 2),
+        self.assertEqual(events, [("R", 1), "R complete", ("retire", 3, 0), ("peer", 3, 1), ("rme2", 2),
                                   "queue", "rme2 complete", "range begin", ("views", 1), "range end",
                                   ("install", 1, "routing", "host"), "query extents"])
         p.torch.cuda.nvtx.range.assert_called_once_with("meon/metadata/collect_route_views")
         self.assertEqual(p.last_stats["view_collection_elapsed_ns"], 3)
         self.assertEqual(p.last_stats["retire_elapsed_ns"], 5)
         self.assertEqual(p.last_stats["reuse_barrier_ns"], 10)
+        self.assertEqual(p.last_stats["reuse_barrier"], "peer_tcp")
         self.assertEqual(p.last_stats["release_barrier_ns"], 0)
         self.assertEqual(p.last_stats["source_route_storage"], "borrowed")
         self.assertEqual(p.last_stats["a_idx_storage"], "exchange_device")
@@ -630,13 +674,32 @@ class ProviderTests(unittest.TestCase):
         p.next_iteration = 1
         p._generate, p.stream, p._barrier, p.session = MagicMock(), MagicMock(), MagicMock(), MagicMock()
         p.retire_routing = MagicMock(return_value=-1)
+        p.exchange_metadata_reuse = MagicMock()
         p.library = SimpleNamespace(rdma_proxy_last_error=lambda: b"payload still active")
         with self.assertRaisesRegex(RuntimeError, "payload still active"):
             p.prepare(1)
         p.retire_routing.assert_called_once_with(p.handle, 0)
+        p.exchange_metadata_reuse.assert_not_called()
         p._barrier.assert_not_called()
         p.session.submit.assert_not_called()
         self.assertTrue(p.failed)
+
+    def test_failed_metadata_reuse_stops_before_graph_submission(self):
+        p = self.provider()
+        p.next_iteration = 1
+        p._generate, p.stream, p._barrier, p.session = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+        p.retire_routing = MagicMock(return_value=0)
+        p.exchange_metadata_reuse = MagicMock(return_value=-1)
+        p.library = SimpleNamespace(rdma_proxy_last_error=lambda: b"unexpected peer marker")
+        with self.assertRaisesRegex(RuntimeError, "unexpected peer marker"):
+            p.prepare(1)
+        p.retire_routing.assert_called_once_with(p.handle, 0)
+        p.exchange_metadata_reuse.assert_called_once_with(p.handle, 1)
+        p._barrier.assert_not_called()
+        p.session.submit.assert_not_called()
+        self.assertEqual(p.next_iteration, 1)
+        with self.assertRaisesRegex(RuntimeError, "active session"):
+            p.prepare(1)
 
     def test_failed_install_does_not_query_extents_or_advance_epoch(self):
         p = self.provider()

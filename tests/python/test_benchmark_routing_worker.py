@@ -60,6 +60,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         for flags, expected in (
             (["--benchmark-metadata-exchange"], ["--router_dynamic_routing_enabled=true",
                                                  "--router_benchmark_metadata_enabled=true"]),
+            (["--benchmark-metadata-exchange", "--no-benchmark-peer-reuse"],
+             ["--router_dynamic_routing_enabled=true", "--router_benchmark_metadata_enabled=true"]),
             (["--no-benchmark-metadata-exchange", "--dynamic-routing"],
              ["--router_dynamic_routing_enabled=true", "--router_benchmark_metadata_enabled=false"]),
             (["--communication-only", "--router_benchmark_metadata_enabled=true", "--dynamic-routing"],
@@ -81,6 +83,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 with contextlib.redirect_stdout(output):
                     self.assertEqual(worker.main(), 0)
                 derived = output.getvalue().splitlines()[-1].split()
+                self.assertNotIn("--no-benchmark-peer-reuse", derived)
                 observed = [arg for arg in derived if arg.startswith(("--router_dynamic_routing_enabled=",
                                                                        "--router_benchmark_metadata_enabled=",
                                                                        "--router_benchmark_metadata_validation_enabled="))]
@@ -113,7 +116,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    fail_prepare=False, fail_up=False, fail_local=False, fail_bind=False, inactive_epoch=None,
                    inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False,
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
-                   fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True):
+                   fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
+                   benchmark_peer_reuse=True):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -222,11 +226,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         class Provider:
             supports_metadata_before_staging = metadata_before_staging
 
-            def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute, weighted):
+            def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute, weighted, peer_reuse):
                 self.device_indices = object() if native_publication else None
                 test.assertIs(device_buffers, buffers)
                 test.assertEqual(concurrent_compute, compute)
                 test.assertEqual(weighted, weighted_routes)
+                test.assertEqual(peer_reuse, benchmark_peer_reuse)
                 events.append(("provider",))
 
             def enable_handoff_trace(self):
@@ -280,7 +285,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   exchange_staging_elapsed_ns=2000, install_elapsed_ns=3000,
                                   view_collection_elapsed_ns=375, route_view_mode="batched",
                                   r_ready_to_install_elapsed_ns=5000, retire_elapsed_ns=100,
-                                  reuse_barrier_ns=0, release_barrier_ns=0, source_route="receiver",
+                                  reuse_barrier_ns=0, reuse_barrier="peer_tcp" if benchmark_peer_reuse and epoch else "gloo",
+                                  rme2_stats={"metadata_launch_barrier_ms": 0.025},
+                                  release_barrier_ns=0, source_route="receiver",
                                   source_route_storage="borrowed", a_idx_storage="exchange_device")
                 if metadata_before_staging and epoch:
                     self.stats.update(metadata_before_staging=True, exchange_metadata_elapsed_ns=1000)
@@ -400,6 +407,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             synchronize=lambda _: events.append(("device-sync",)), nvtx=SimpleNamespace(range=nvtx_range)))
         options = SimpleNamespace(pooled_up_gemm=False, weighted_contributions=weighted_routes,
                                   benchmark_native_forwarding=benchmark_native_forwarding,
+                                  benchmark_peer_reuse=benchmark_peer_reuse,
                                   down_projection2=scatter_publication is not None,
                                   cpu_scatter_preparation=scatter_publication is not None,
                                   cpu_scatter_publication=scatter_publication, down_n_tile_major_output=tile_major,
@@ -500,7 +508,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     quack_root=Path("."), down_options=options, trace_up_launch=trace_up_launch,
                     up_gemm_bind_thread=up_gemm_bind_thread)
             else:
-                worker.run_proxy(library, ["worker"], 0, node_rank=0, local_gpu_index=0)
+                worker.run_proxy(library, ["worker"], 0, node_rank=0, local_gpu_index=0,
+                                 benchmark_peer_reuse=benchmark_peer_reuse)
         return events, output.getvalue()
 
     def test_communication_only_prepares_every_epoch(self):
@@ -511,11 +520,20 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   ("shutdown",), ("close", True), ("destroy",)])
         self.assertIn("phase=steady generation_us=1.000 exchange_staging_us=2.000 install_us=3.000", result)
         self.assertIn("retire_us=0.100", result)
+        self.assertEqual(result.count("reuse_barrier=gloo"), 1)
+        self.assertEqual(result.count("reuse_barrier=peer_tcp"), 1)
+        self.assertEqual(result.count("metadata_launch_barrier_us=25.000"), 2)
         self.assertEqual(result.count("release_barrier_us=0.000"), 2)
         self.assertIn("source_route=receiver source_route_storage=borrowed", result)
         self.assertIn("a_idx_storage=exchange_device", result)
         self.assertEqual(result.count("view_collection_us=0.375 route_view_mode=batched"), 2)
         self.assertNotIn("r_ready_to_up_submit_us", result)
+
+    def test_peer_reuse_opt_out_reaches_both_worker_modes(self):
+        for compute in (False, True):
+            with self.subTest(compute=compute):
+                _, result = self.run_worker(compute=compute, benchmark_peer_reuse=False)
+                self.assertEqual(result.count("reuse_barrier=gloo"), 2)
 
     def test_up_uses_current_route_and_timing_is_only_for_actual_launches(self):
         events, result = self.run_worker(compute=True)

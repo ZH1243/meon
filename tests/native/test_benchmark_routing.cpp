@@ -1140,6 +1140,20 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             if (peer->exchange(phase + " rank=1" + suffix, 10000) != phase + " rank=0" + suffix)
                 throw std::runtime_error("wrong same-index iteration marker");
         };
+        if (hold_remote) {
+            auto& proxy = *ranks[0].proxy;
+            if (!proxy.benchmark_metadata_reuse_available()) throw std::runtime_error("missing reuse capability");
+            expect_error([&] { proxy.exchange_benchmark_metadata_reuse(0); });
+            expect_error([&] { proxy.exchange_benchmark_metadata_reuse(epoch + 1); });
+            auto reuse = std::async(std::launch::async, [&] { proxy.exchange_benchmark_metadata_reuse(epoch); });
+            pollfd request{peer_fd, POLLIN, 0};
+            if (::poll(&request, 1, 5000) != 1 || !(request.revents & POLLIN) ||
+                reuse.wait_for(std::chrono::seconds(0)) != std::future_status::timeout)
+                throw std::runtime_error("metadata reuse did not wait for its peer");
+            exchange("metadata_reuse");
+            reuse.get();
+            expect_error([&] { proxy.exchange_benchmark_metadata_reuse(epoch); });
+        }
         const auto release_peer = [&] {
             exchange("iteration_start");
             done_reply = std::async(std::launch::async, [&] { exchange("iteration_done"); });
@@ -1284,7 +1298,10 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             for (int gpu = 0; gpu < gpus; ++gpu) {
                 auto& rank = ranks[gpu];
                 // The worker may shut down directly after the last iteration.
-                if (epoch == 2 && gpu == 0) continue;
+                if (epoch == 2 && gpu == 0) {
+                    if (hold_remote) expect_error([&] { rank.proxy->exchange_benchmark_metadata_reuse(epoch + 1); });
+                    continue;
+                }
                 expect_error([&] { rank.proxy->retire_borrowed_benchmark_routing(epoch - 1); });
                 rank.proxy->retire_borrowed_benchmark_routing(epoch);
                 expect_error([&] { rank.proxy->cancel_early_up(epoch); });
@@ -1346,6 +1363,20 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             }
         }
     } else {
+        if (prepared && split_transport) {
+            // Even after retiring route two, a stale reply cannot authorize overwriting its buffers.
+            auto& proxy = *ranks[7].proxy;
+            int fd;
+            auto peer = BenchmarkRoutingTestAccess::attach_peer(proxy, fd);
+            auto reply = std::async(std::launch::async, [&] {
+                return peer->exchange("metadata_reuse rank=1 gpu=7 iteration=2", 5000);
+            });
+            expect_error([&] { proxy.exchange_benchmark_metadata_reuse(3); });
+            if (reply.get() != "metadata_reuse rank=0 gpu=7 iteration=3")
+                throw std::runtime_error("metadata reuse sent the wrong epoch");
+            expect_error([&] { proxy.exchange_benchmark_metadata_reuse(3); });
+            expect_error([&] { proxy.prepare_routing(3); });
+        }
         check_final_borrowed_install(ranks[1], 3, {tokens}, false, validate ? "invalid token index" : nullptr);
         check_final_borrowed_install(ranks[2], 3, {0}, true,
                                      ranks[2].weighted ? "device weight slot disagrees" : "device index slot disagrees");

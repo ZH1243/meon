@@ -108,21 +108,30 @@ class TokenOrderCombine:
         # Setup uploads must precede the first launch on the private stream.
         torch.cuda.synchronize(first.device)
 
-    def run(self, *, local_finished=None):
+    def run(self, *, local_finished=None, output=None):
         """Native returns must be visible. Order local output reads after its producer."""
         if local_finished is not None:
             self.stream.wait_event(local_finished)
         self.start.record(self.stream)
         try:
             if self.compiled is not None:
-                self.compiled(*self.arguments, self.cuda.CUstream(self.stream.cuda_stream))
+                arguments = self.arguments
+                if output is not None:
+                    from cutlass.cute.runtime import from_dlpack
+                    if (output.shape != self.output.shape or output.dtype != self.output.dtype
+                            or output.device != self.output.device or not output.is_contiguous()
+                            or output.data_ptr() % 16):
+                        raise ValueError("token-order combine output must match its compiled row-major layout")
+                    buffers, rows, _, addresses = arguments
+                    arguments = buffers, rows, from_dlpack(output, assumed_align=16), addresses
+                self.compiled(*arguments, self.cuda.CUstream(self.stream.cuda_stream))
             self.end.record(self.stream)
         finally:
             # Also join a partially successful launch before exceptional teardown.
             self.stream.synchronize()
         self.elapsed_ms = self.start.elapsed_time(self.end)
         if self.check_enabled:
-            self.check()
+            self.check(output=output)
 
     def bind_routes(self, inputs, token_lists):
         """Replace live domains while retaining the registered storage and compiled launch."""
@@ -131,9 +140,10 @@ class TokenOrderCombine:
         self.rows.copy_(self.torch.tensor([row + [len(tokens), 0] for row, tokens in zip(inverse, token_lists)],
                                           dtype=self.rows.dtype, device=self.rows.device))
 
-    def check(self):
+    def check(self, *, output=None):
         """Independent scatter/add reference, bounded to 4096 output rows."""
         torch = self.torch
+        output = self.output if output is None else output
         for start in range(0, self.num_tokens, 4096):
             end = min(start + 4096, self.num_tokens)
             expected = torch.zeros((end - start, self.width), dtype=torch.float32,
@@ -147,7 +157,7 @@ class TokenOrderCombine:
                     destinations = torch.tensor(destinations, dtype=torch.int64, device=tensor.device)
                     values = tensor[:, rows, :].permute(1, 0, 2).reshape(len(selected), self.width)
                     expected.index_add_(0, destinations, values.float())
-            torch.testing.assert_close(self.output[start:end], expected.to(self.output.dtype),
+            torch.testing.assert_close(output[start:end], expected.to(output.dtype),
                                        rtol=0, atol=0)
         print("Inter-node combine reference check: PASSED", flush=True)
 
@@ -247,7 +257,7 @@ class InterNodeCombine(TokenOrderCombine):
             raise ValueError("outgoing x3 lengths disagree with inter-node input views")
         self.inputs, self.token_lists = inputs, None
 
-    def check(self):
+    def check(self, *, output=None):
         # Fetch original x3 independently for the numerical reference after the kernel finishes.
         if self.token_lists is None:
             token_lists, num_tokens = self._read_token_lists()
@@ -256,4 +266,4 @@ class InterNodeCombine(TokenOrderCombine):
             if [len(tokens) for tokens in token_lists] != [tensor.shape[1] for tensor in self.inputs]:
                 raise ValueError("outgoing x3 lengths disagree with inter-node input views")
             self.token_lists = token_lists
-        super().check()
+        super().check(output=output)

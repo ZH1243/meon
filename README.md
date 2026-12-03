@@ -40,6 +40,8 @@ For a larger single-node run, the [annotated parameter example](docs/features.md
 
 On Hopper, add `--pooled-up-gemm` to stream up GEMM from a contiguous receive pool. The default gathers from multiple buffers. The [H200 validation and timing commands](docs/development.md#pooled-up-gemm-on-h200) cover one and two nodes, including a same-pool kernel comparison.
 
+The two-node Hopper benchmark also supports `--benchmark-backward`. It dispatches output gradients, computes both expert weight gradients and overlaps the final input-gradient GEMM with returns to the source GPUs. [Backward phase order](docs/architecture.md#backward-dispatch-and-down-projection-activation-gradient) · [Numerical checks and profiling](docs/development.md#checking-backward-dispatch-on-hopper)
+
 Add `--router_dynamic_routing_enabled=true` to the matching launchers to regenerate routing, exchange metadata and stage inputs before each payload iteration. The [per-iteration routing guide](docs/development.md#per-iteration-routing) covers the extra metadata QP, compute views and numerical checks.
 
 For the two-node, eight-GPU-per-node, 128-expert top-8 workload, add `--benchmark-metadata-exchange` to both meon launchers to use the GPU exchange benchmark's seven CuTe kernels, receiver and local gather on every iteration. Add `--weighted-contributions` on both nodes to generate normalized FP32 weights for each token's eight expert assignments and use them in the down projection. The worker reports exchange/staging and time to up-GEMM submission separately. [Run and check the benchmark backend](docs/development.md#benchmark-metadata-backend)

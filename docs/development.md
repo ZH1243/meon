@@ -2026,6 +2026,7 @@ Use the updated meon and QuACK checkouts on both nodes. Build the shared proxy i
 export QUACK_ROOT="${QUACK_ROOT:-$PWD/../quack_for_communication_overlap}"
 cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
 PYTHONPATH=tests/python python -m unittest -v test_backward_activation
+RDMA_PROXY_TEST_CUDA=1 PYTHONPATH=tests/python python -m unittest -v test_inter_node_combine.KernelTests
 (cd "$QUACK_ROOT" && python -m pytest -q tests/test_hopper_backward_gather.py tests/test_linear_varlen_k.py::test_gemm_varlen_k_concat_out_m)
 ```
 
@@ -2035,20 +2036,24 @@ If the first down-projection weight gradient reports an unbound `len_m` in `quac
 (cd "$QUACK_ROOT" && python -m pytest -q tests/test_hopper_backward_gather.py::test_down_weight_grad_gather_k_partial_m_tile)
 ```
 
-Append `--benchmark-backward` to both copies of the existing pooled, weighted, end-of-iteration-reset command. For a numerical run, append the following arguments last to each node's command. This exercises route replacement, verifies the saved forward `X` against logical source rows before pool reuse and checks every `dH`, `pA`, `dW2` and `dW1` entry against FP32 references. It also compares four original `dO` columns across every dispatched row using independently reconstructed source-token order on both nodes.
+Append `--benchmark-backward` to both copies of the pooled, weighted, end-of-iteration-reset command. For a numerical run, append the following arguments last on both nodes. This checks the saved forward `X` before pool reuse, every `dH`, `pA`, `dW2` and `dW1` entry against FP32 references, and four original `dO` columns for every dispatched row. The `dX` check covers every source token and feature in blocks of 128 columns. It computes contributions with the original gate and up halves of `W1`, reconstructs token order from the original router assignments and sums across ranks using Gloo. The single-GPU input-gradient test above also checks scatter-add over repeated tokens and an empty expert.
 
 ```bash
 --benchmark-backward --num_iterations=3 --num_tokens=1024 --check-projections --benchmark-metadata-validation
 ```
 
-For timing, keep the original 8,192 tokens, five iterations and disabled checks. Each rank prints `Backward dispatch + Down-proj act grad` and a separate `Backward weight gradients` line with `down_weight_ms` and `up_weight_ms`. In Nsight Systems, the launches following the overlapped activation gradient have the NVTX ranges `meon/backward/down_weight_grad` and `meon/backward/up_weight_grad`. Use steady iterations when comparing durations.
+For timing, keep the original 8,192 tokens, five iterations and disabled checks. Look for `Backward up-proj act grad + combine` after the weight-gradient timings. `gemm_ms` covers the producer. `gemm_through_combine_ms` also includes return progress and the final token-order reduction. In Nsight Systems, select a steady iteration under `meon/backward/up_act_grad_combine`. Follow the GPU launch in `meon/backward/up_act_grad` and compare its interval with the NVLink copies and the intra-node combine kernel on their own streams. The first completed groups can move before the producer ends. The dense write under `meon/backward/inter_node_combine` follows reverse-RDMA completion. For width 7,168 with 128-column tiles and swizzle 4, there are 14 return groups of 512 columns.
 
-Host verification used arm64 macOS 15.6.1, a Debug native build, Python 3.9.12 and CPU PyTorch 1.13.1. The native suite passed 49 tests with eight hardware skips. The worker suite passed 176 tests with nine skips. The weight-gradient regression compared the operands and output layout of both grouped GEMM calls against PyTorch autograd, including weighted and unweighted routes, repeated tokens, changing expert boundaries and empty experts. The eight-rank proxy mock exercised three changing routes and both payload dispatches. Both two-node launchers passed worker dry runs for all 16 rank identities with the 8,192-token timing configuration and the 1,024-token numerical configuration. The earlier backward-dispatch checks also covered native configuration creation with `--cpu_affinity=none`. The two-node weight-gradient numerical run, Hopper kernel execution and GPU timings remain outstanding.
+Host verification used arm64 macOS 15.6.1, a Debug native build, Python 3.9.12 and CPU PyTorch 1.13.1. The native suite passed 49 tests with eight hardware skips. The Python suite passed 179 tests with eleven skips. The native return mock checked that the first backward group arrived before later groups were published, forward and backward readiness reset independently, empty producers participated, and reverse QP markers stayed ordered over two iterations. The CPU projection regression compared `dW1`, `dW2` and `dX` with PyTorch autograd. A separate two-rank Gloo test checked original-token gradients with contributions from both ranks and then with one empty rank.
+
+Both two-node launchers passed worker dry runs for all 16 rank identities at 8,192 tokens and with the 1,024-token numerical overrides above. Each launcher's `TORCHRUN_BIN=echo` output supplied the worker arguments for `--dry-run` at the corresponding `RANK`, `LOCAL_RANK`, `GROUP_RANK`, `WORLD_SIZE=16` and `LOCAL_WORLD_SIZE=8`. The resulting native arguments created handles with the Debug mock library and `--cpu_affinity=none` on macOS. Hopper kernel execution, end-to-end two-node numerical validation and the Nsight overlap measurement remain hardware checks.
 
 ```bash
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
-OMP_NUM_THREADS=1 PYTHONPATH=tests/python /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest -v test_backward_activation
+OMP_NUM_THREADS=1 PYTHONPATH=tests/python /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest -q test_backward_activation test_inter_node_combine
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
-/Users/zhuhao/opt/anaconda3/bin/python3 -B -m pytest --noconftest -o addopts= -p no:cacheprovider -q ../quack_for_communication_overlap/tests/test_hopper_backward_gather.py
+(cd tests/python && GLOO_SOCKET_IFNAME=lo0 torchrun --nnodes=1 --nproc_per_node=2 \
+    --master_addr=127.0.0.1 --master_port=29945 --module unittest -v \
+    test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks)
 ```

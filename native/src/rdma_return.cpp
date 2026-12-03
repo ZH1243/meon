@@ -82,7 +82,7 @@ uintptr_t Proxy::configure_rdma_returns(
         !config_.router_routing_enabled || !config_.router_local_input_staging_enabled)
         throw std::runtime_error("invalid RDMA return configuration");
     const auto groups = (width / tile + group_tiles - 1) / group_tiles;
-    const auto total_groups = product(groups, config_.num_iterations);
+    const auto total_groups = product(groups, forward_return_epoch(config_.num_iterations));
     if (total_groups >= kReturnSequenceLimit) throw std::runtime_error("too many RDMA return groups");
     if (config_.rdma_qp_calibration_enabled && !rdma_qp_calibration_complete_)
         calibrate_rdma_qps();
@@ -197,9 +197,12 @@ void Proxy::prepare_rdma_returns(uint64_t iteration) {
     state.iteration = iteration;
     state.active = true;
     state.complete = false;
+    // A backward return reuses the forward route, including its per-group byte ranges.
+    const bool refresh_chunks = config_.router_dynamic_routing_enabled &&
+        !(config_.router_backward_combine_enabled && is_backward_epoch(iteration));
     for (auto& p : state.peers) {
         p.next_group = 0;
-        if (config_.router_dynamic_routing_enabled) {
+        if (refresh_chunks) {
             const auto& peer = peers_.at(p.peer_index);
             const auto rows = peer.router_x4.size();
             if (product(product(rows, state.width), state.element_bytes) > p.remote.length)

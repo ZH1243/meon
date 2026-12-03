@@ -55,7 +55,7 @@ struct RdmaReturnsTestAccess {
         proxy.service_rdma_returns();
         expect_map_error([&] { proxy.finish_rdma_returns(); });
     }
-    static void exercise(bool empty, bool dual = false, bool dynamic = false) {
+    static void exercise(bool empty, bool dual = false, bool dynamic = false, bool backward_combine = false) {
         ProxyConfig config;
         config.mock_mode = true;
         config.num_nodes = 2;
@@ -63,6 +63,7 @@ struct RdmaReturnsTestAccess {
         config.num_iterations = 2;
         config.router_routing_enabled = true;
         config.router_dynamic_routing_enabled = dynamic;
+        config.router_backward_combine_enabled = config.router_backward_dispatch_enabled = backward_combine;
         config.router_local_input_staging_enabled = true;
         config.router_num_experts = 128;
         config.router_top_k = empty ? 1 : 8;
@@ -105,9 +106,10 @@ struct RdmaReturnsTestAccess {
         const auto address = proxy.configure_rdma_returns(&buffer, 1, 40, 8, 2, 2, 37, 3000);
         auto* prefix = reinterpret_cast<int32_t*>(address);
         std::vector<unsigned char> forward_source(80, 19), forward_dest(80);
-        for (uint64_t iteration = 0; iteration < 2; ++iteration) {
+        const auto phases = backward_combine ? 4U : 2U;
+        for (uint64_t iteration = 0; iteration < phases; ++iteration) {
             // The same MR and QPs span an empty generation and a full one.
-            const auto rows = dynamic && iteration == 0 ? std::size_t{0} : capacity;
+            const auto rows = dynamic && iteration < (backward_combine ? 2U : 1U) ? std::size_t{0} : capacity;
             if (dynamic) proxy.peers_[0].router_x4.resize(rows);
             const auto bytes = rows * 40 * 2;
             std::fill(dest.begin(), dest.end(), 0);
@@ -179,5 +181,6 @@ int main() {
     rdma_proxy::RdmaReturnsTestAccess::exercise(false, true);
     rdma_proxy::RdmaReturnsTestAccess::exercise(true, true);
     rdma_proxy::RdmaReturnsTestAccess::exercise(false, false, true);
+    rdma_proxy::RdmaReturnsTestAccess::exercise(false, true, true, true);
     std::cout << "test_rdma_returns passed\n";
 }

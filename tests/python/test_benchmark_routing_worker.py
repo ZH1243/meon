@@ -172,6 +172,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             library.rdma_proxy_complete_forward = status("forward-done")
             library.rdma_proxy_prepare_backward = status("backward-start")
             library.rdma_proxy_run_backward_payload = status("gradient-dispatch")
+            library.rdma_proxy_start_backward_returns = status("gradient-returns-start")
+            library.rdma_proxy_finish_backward_returns = status("gradient-returns-done")
         if fail_done_epoch is not None:
             library.rdma_proxy_last_error = lambda: b"injected iteration_done failure"
         if early:
@@ -455,8 +457,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     events.append(("gradient-ready", epoch))
                     call("prepare_backward", epoch)
                     coordinator.submit(call, "run_backward_payload", epoch).result()
+                    call("start_backward_returns", epoch)
+                    call("finish_backward_returns", epoch)
                     call("complete_iteration", epoch)
-                    return 1., 2., 3.
+                    down.finish_iteration()
+                    return 1., 2., 3., 4., 5.
                 controller = Mock()
                 controller.run.side_effect = run
                 stack.enter_context(patch("backward_activation.BackwardActivation", return_value=controller))
@@ -844,13 +849,15 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             begin = events.index(("install", epoch))
             ordered = [("payload-ready", epoch), ("inter-gpu-finished",), ("forward-done", epoch),
                        ("tail-reset", rows), ("gradient-ready", epoch), ("backward-start", epoch),
-                       ("gradient-dispatch", epoch), ("iteration-done", epoch)]
+                       ("gradient-dispatch", epoch), ("gradient-returns-start", epoch),
+                       ("gradient-returns-done", epoch), ("iteration-done", epoch), ("tail-reset", rows)]
             for event in ordered:
                 begin = events.index(event, begin) + 1
             if epoch < 2:
                 self.assertGreaterEqual(events.index(("install", epoch + 1)), begin)
         self.assertEqual(output.count("Backward dispatch + Down-proj act grad"), 3)
         self.assertEqual(output.count("down_weight_ms=2.000 up_weight_ms=3.000"), 3)
+        self.assertEqual(output.count("gemm_ms=4.000 gemm_through_combine_ms=5.000"), 3)
 
     def test_failed_iteration_done_prevents_reset_and_next_iteration(self):
         with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):

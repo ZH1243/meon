@@ -29,6 +29,27 @@ class LaunchTests(unittest.TestCase):
                               "stream.synchronize", "start.elapsed_time"])
             combine.stream.wait_event.assert_called_once_with(event)
 
+    def test_backward_combine_writes_and_checks_separate_output(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires PyTorch")
+        combine = TokenOrderCombine.__new__(TokenOrderCombine)
+        combine.stream, combine.start, combine.end = Mock(), Mock(), Mock()
+        combine.stream.cuda_stream = 17
+        combine.cuda = SimpleNamespace(CUstream=int)
+        combine.check_enabled, combine.check = True, Mock()
+        combine.output = torch.full((3, 8), 5.)
+        combine.arguments = ((), object(), combine.output, None)
+        combine.compiled = lambda buffers, rows, dest, addresses, stream: dest.fill_(7.)
+        dx = torch.empty_like(combine.output)
+        dlpack = SimpleNamespace(from_dlpack=lambda tensor, **kwargs: tensor)
+        with patch.dict(sys.modules, {"cutlass.cute.runtime": dlpack}):
+            combine.run(local_finished=object(), output=dx)
+        combine.check.assert_called_once_with(output=dx)
+        self.assertTrue(torch.all(dx == 7.).item())
+        self.assertTrue(torch.all(combine.output == 5.).item())
+
 
 class MappingTests(unittest.TestCase):
     def test_independent_unsorted_domains(self):
@@ -223,6 +244,7 @@ class KernelTests(unittest.TestCase):
                         combine = TokenOrderCombine(inputs, domains, tokens, check=True,
                                                     ctas=1 if tile == 8 else 4)
                         local_finished = torch.cuda.Event()
+                        dx = torch.empty_like(combine.output)
                         for iteration in range(2):
                             expected = torch.zeros((tokens, width), dtype=torch.float32, device='cuda')
                             for tensor, ids in zip(inputs, domains):
@@ -230,10 +252,14 @@ class KernelTests(unittest.TestCase):
                                 tensor.copy_(values.view(len(ids), 3, tile).permute(1, 0, 2))
                                 for row, token in enumerate(ids):
                                     expected[token] += values[row].float()
-                            combine.output.fill_(float('nan'))
+                            out = dx if iteration else combine.output
+                            out.fill_(float('nan'))
                             local_finished.record()
-                            combine.run(local_finished=local_finished)
-                            torch.testing.assert_close(combine.output, expected.to(dtype), rtol=0, atol=0)
+                            combine.run(local_finished=local_finished, output=dx if iteration else None)
+                            torch.testing.assert_close(out, expected.to(dtype), rtol=0, atol=0)
+                            if not iteration:
+                                forward = combine.output.clone()
+                        torch.testing.assert_close(combine.output, forward, rtol=0, atol=0)
 
 
 if __name__ == '__main__':

@@ -1223,15 +1223,7 @@ void Proxy::prepare_iteration_step(uint64_t iteration) {
     const bool local_requested = has_split_benchmark_route(iteration) &&
         local_router_input_early_ready_requested_.load(std::memory_order_acquire) == forward_epoch(iteration) + 1;
     if (!local_requested) prepare_gather_inputs(iteration, false);
-    if (config_.nvlink_return_completion_notifications_enabled) {
-        if (!return_copies_configured_)
-            throw std::runtime_error("return notifications require configured per-group return copies");
-        if (iteration && !return_notifications_complete(iteration - 1))
-            throw std::runtime_error("previous return notifications have not drained");
-        return_group_progress_.reset(iteration);
-    }
-    prepare_rdma_returns(iteration);
-    down_ready_trace_.reset(iteration);
+    prepare_return_epoch(forward_return_epoch(iteration));
     iteration_prepared_ = true;
     if (has_split_benchmark_route(iteration)) {
         try {
@@ -1251,6 +1243,18 @@ void Proxy::run_iteration_step(uint64_t iteration) {
         throw std::runtime_error("backward dispatch requires the split forward/backward embedding API");
     run_iteration_payload(iteration);
     complete_iteration_step(iteration);
+}
+
+void Proxy::prepare_return_epoch(uint64_t epoch) {
+    if (config_.nvlink_return_completion_notifications_enabled) {
+        if (!return_copies_configured_)
+            throw std::runtime_error("return notifications require configured per-group return copies");
+        if (epoch && !return_notifications_complete(epoch - 1))
+            throw std::runtime_error("previous return notifications have not drained");
+        return_group_progress_.reset(epoch);
+    }
+    prepare_rdma_returns(epoch);
+    down_ready_trace_.reset(epoch);
 }
 
 void Proxy::run_iteration_payload(uint64_t iteration) {
@@ -1333,9 +1337,43 @@ void Proxy::run_backward_payload(uint64_t iteration) {
     }
 }
 
+void Proxy::start_backward_returns(uint64_t iteration) {
+    if (!config_.router_backward_combine_enabled || prepared_iteration_ != iteration ||
+        payload_state_ != PayloadState::BackwardDone)
+        throw std::runtime_error("backward returns require the matching completed gradient dispatch");
+    try {
+        const auto forward = forward_return_epoch(iteration);
+        wait_return_epoch(forward);
+        prepare_return_epoch(forward + 1);
+        // The pinned counts and scatter addresses still describe the forward route.
+        // Per-group copies acquire the new producer's prefix before reading payload.
+        down_ready_trace_.arm_returns(forward + 1);
+        payload_state_ = PayloadState::BackwardReturnsActive;
+    } catch (...) {
+        payload_state_ = PayloadState::Failed;
+        throw;
+    }
+}
+
+void Proxy::finish_backward_returns(uint64_t iteration) {
+    if (!config_.router_backward_combine_enabled || prepared_iteration_ != iteration ||
+        payload_state_ != PayloadState::BackwardReturnsActive)
+        throw std::runtime_error("backward return completion requires the matching active returns");
+    try {
+        finish_rdma_returns();
+        wait_return_epoch(forward_return_epoch(iteration) + 1);
+        payload_state_ = PayloadState::BackwardReturnsDone;
+    } catch (...) {
+        payload_state_ = PayloadState::Failed;
+        throw;
+    }
+}
+
 void Proxy::complete_iteration_step(uint64_t iteration) {
+    const auto required = config_.router_backward_combine_enabled ? PayloadState::BackwardReturnsDone :
+                          config_.router_backward_dispatch_enabled ? PayloadState::BackwardDone : PayloadState::ReadyForDone;
     if (!initialized_ || !iteration_prepared_ || prepared_iteration_ != iteration ||
-        payload_state_ != (config_.router_backward_dispatch_enabled ? PayloadState::BackwardDone : PayloadState::ReadyForDone))
+        payload_state_ != required)
         throw std::runtime_error("iteration completion requires the matching finished payload");
     try {
         cuda_buffers_.check_early_up_cancelled();
@@ -1506,15 +1544,19 @@ uintptr_t Proxy::configure_down_ready_trace(int groups) {
 }
 
 std::vector<std::pair<int32_t, double>> Proxy::read_down_ready_trace(uint64_t iteration) {
+    return wait_return_epoch(forward_return_epoch(iteration));
+}
+
+std::vector<std::pair<int32_t, double>> Proxy::wait_return_epoch(uint64_t epoch) {
     const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(config_.completion_timeout_ms);
     std::vector<std::pair<int32_t, double>> result;
     while (true) {
         check_forwarding_error();
         cuda_buffers_.check_down_metadata_error();
-        if (down_ready_trace_.read(iteration, result) &&
+        if (down_ready_trace_.read(epoch, result) &&
             (!config_.nvlink_return_completion_notifications_enabled ||
-             return_notifications_complete(iteration))) return result;
+             return_notifications_complete(epoch))) return result;
         if (std::chrono::steady_clock::now() >= deadline)
             throw std::runtime_error("timed out waiting for down-ready trace");
         std::this_thread::yield();
@@ -1663,7 +1705,7 @@ void Proxy::build_inter_node_combine_rows(
 int Proxy::return_ready_prefix(uint64_t iteration) const {
     if (!config_.nvlink_return_completion_notifications_enabled)
         throw std::runtime_error("return completion notifications are disabled");
-    return return_group_progress_.prefix(iteration);
+    return return_group_progress_.prefix(forward_return_epoch(iteration));
 }
 
 std::pair<uintptr_t, uintptr_t> Proxy::return_ready_publication_addresses() const {
@@ -1671,7 +1713,7 @@ std::pair<uintptr_t, uintptr_t> Proxy::return_ready_publication_addresses() cons
 }
 
 bool Proxy::return_notifications_complete(uint64_t iteration) const {
-    if (return_ready_prefix(iteration) != return_notification_groups_) return false;
+    if (return_group_progress_.prefix(iteration) != return_notification_groups_) return false;
     const auto expected = (iteration + 1) * static_cast<uint64_t>(return_notification_groups_);
     if (return_notifications_sent_.load(std::memory_order_acquire) < expected) return false;
     // The prefix is published during consumption, before the queue tail. Wait
@@ -1735,7 +1777,7 @@ void Proxy::configure_return_copies(
 }
 
 void Proxy::arm_return_copies(uint64_t iteration) {
-    down_ready_trace_.arm_returns(iteration);
+    down_ready_trace_.arm_returns(forward_return_epoch(iteration));
 }
 
 void Proxy::finish_run() {
@@ -2375,7 +2417,9 @@ void Proxy::synchronize_peer_ready(const PeerAddress& peer_addr, PeerState& peer
         local += std::string(" ") + capability;
     }
     constexpr char backward_mode[] = "backward_dispatch_v1";
-    if (config_.router_backward_dispatch_enabled) local += std::string(" ") + backward_mode;
+    constexpr char backward_combine[] = "backward_combine_v1";
+    if (config_.router_backward_dispatch_enabled)
+        local += std::string(" ") + (config_.router_backward_combine_enabled ? backward_combine : backward_mode);
     const auto remote = channel ? channel->exchange(local, config_.completion_timeout_ms) :
         connection_manager_.exchange_control_message(peer_addr, local, config_.completion_timeout_ms);
     const bool mock_echo = config_.mock_mode && remote == local;
@@ -2384,14 +2428,17 @@ void Proxy::synchronize_peer_ready(const PeerAddress& peer_addr, PeerState& peer
         throw std::runtime_error("peer ready synchronization mismatch: " + remote);
     }
     if (!mock_echo) {
-        bool remote_backward = false, persistent = false;
+        bool remote_backward = false, remote_combine = false, persistent = false;
         std::istringstream features(remote.substr(expected.size()));
         for (std::string feature; features >> feature;) {
             if (feature == backward_mode) remote_backward = true;
+            if (feature == backward_combine) remote_combine = remote_backward = true;
             if (feature == capability) persistent = true;
         }
         if (remote_backward != config_.router_backward_dispatch_enabled)
             throw std::runtime_error("backward dispatch mode differs across RDMA peers");
+        if (remote_combine != config_.router_backward_combine_enabled)
+            throw std::runtime_error("backward combine mode differs across RDMA peers");
         if (persistent) peer.iteration_control = std::move(channel);
     }
     RDMA_PROXY_LOG_INFO("local_rank=", config_.node_rank,
@@ -2767,8 +2814,8 @@ void Proxy::initialize_nvlink_forward_notifications() {
     header->notification_bytes = static_cast<uint32_t>(sizeof(NvlinkForwardNotification));
     header->entry_bytes = static_cast<uint32_t>(entry_bytes);
     // Bits: ping-pong watermarks, return queues, complete rounds, local staging,
-    // diagnostics, return batch-start barrier. Legacy diagnostics also require
-    // iteration drain watermarks.
+    // diagnostics, return batch-start barrier, backward dispatch and backward combine.
+    // Legacy diagnostics also require iteration drain watermarks.
     // All local proxies must agree on policy and participating phase contexts.
     header->reserved = (config_.nvlink_forward_ping_pong_enabled ? 1U : 0U) |
         (config_.nvlink_return_completion_notifications_enabled ? 2U : 0U) |
@@ -2776,7 +2823,8 @@ void Proxy::initialize_nvlink_forward_notifications() {
         (config_.router_local_input_staging_enabled ? 8U : 0U) |
         (config_.nvlink_forward_notification_scheduling_diagnostics ? 16U : 0U) |
         (config_.nvlink_return_local_batch_sync_enabled ? 32U : 0U) |
-        (config_.router_backward_dispatch_enabled ? 64U : 0U);
+        (config_.router_backward_dispatch_enabled ? 64U : 0U) |
+        (config_.router_backward_combine_enabled ? 128U : 0U);
 
     auto* queues = reinterpret_cast<NvlinkForwardNotificationQueue*>(
         reinterpret_cast<char*>(mapping) + sizeof(NvlinkForwardNotificationHeader));
@@ -2909,7 +2957,8 @@ void Proxy::prepare_forwarding_notification_destinations() {
         (config_.router_local_input_staging_enabled ? 8U : 0U) |
         (config_.nvlink_forward_notification_scheduling_diagnostics ? 16U : 0U) |
         (config_.nvlink_return_local_batch_sync_enabled ? 32U : 0U) |
-        (config_.router_backward_dispatch_enabled ? 64U : 0U);
+        (config_.router_backward_dispatch_enabled ? 64U : 0U) |
+        (config_.router_backward_combine_enabled ? 128U : 0U);
     const auto queue_count = static_cast<std::size_t>(config_.num_gpus_per_node) *
         (config_.nvlink_return_completion_notifications_enabled ? 2 : 1);
     const auto entry_bytes = sizeof(NvlinkForwardNotification);

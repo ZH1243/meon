@@ -1790,6 +1790,8 @@ def build_proxy_argv(
     if getattr(args, "pooled_up_gemm", None) is not None:
         generated_args.append(f"--router_pooled_up_gemm_enabled={str(args.pooled_up_gemm).lower()}")
     generated_args.append("--router_backward_dispatch_enabled=" + str(getattr(args, "benchmark_backward", False)).lower())
+    if getattr(args, "benchmark_backward", False):
+        generated_args.append("--router_backward_combine_enabled=true")
     if getattr(args, "trace_up_launch", False):
         generated_args.append("--router_benchmark_staging_release_nvtx_enabled=true")
     dynamic = getattr(args, "dynamic_routing", None)
@@ -1943,7 +1945,8 @@ def load_proxy_library(path: Path, *, torch_cuda_version=None) -> ctypes.CDLL:
         prepare_backward.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
         prepare_backward.restype = ctypes.c_int
     for name in ("rdma_proxy_run_iteration_payload", "rdma_proxy_complete_iteration",
-                 "rdma_proxy_complete_forward", "rdma_proxy_run_backward_payload"):
+                 "rdma_proxy_complete_forward", "rdma_proxy_run_backward_payload",
+                 "rdma_proxy_start_backward_returns", "rdma_proxy_finish_backward_returns"):
         fn = getattr(library, name, None)
         if fn is not None:
             fn.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
@@ -2328,7 +2331,8 @@ def run_proxy_with_concurrent_kernel(
     validate_up_sm_count(up_sm_count, expert_gemm_cluster_m)
     backward_enabled = getattr(down_options, "benchmark_backward", False)
     if backward_enabled and not all(hasattr(library, "rdma_proxy_" + name) for name in
-                                    ("prepare_backward", "run_backward_payload", "complete_forward")):
+                                    ("prepare_backward", "run_backward_payload", "complete_forward",
+                                     "start_backward_returns", "finish_backward_returns")):
         raise RuntimeError("--benchmark-backward requires the rebuilt native proxy on every rank")
     run_payload = library.rdma_proxy_run_iteration
     complete_iteration = None
@@ -3012,7 +3016,7 @@ def run_proxy_with_concurrent_kernel(
                                      elapsed_ms.value + tail_ms))
 
             if backward is not None:
-                backward_ms, dw2_ms, dw1_ms = backward.run(
+                backward_ms, dw2_ms, dw1_ms, dx_gemm_ms, dx_combine_ms = backward.run(
                     iteration, kernel_stream, down, coordinator, backward_call,
                     validate=down_options.check_projections)
                 print(f"Backward dispatch + Down-proj act grad: node={node_rank} gpu={local_gpu_index} "
@@ -3020,6 +3024,9 @@ def run_proxy_with_concurrent_kernel(
                 print(f"Backward weight gradients: node={node_rank} gpu={local_gpu_index} "
                       f"iteration={iteration} routes={down.routes} "
                       f"down_weight_ms={dw2_ms:.3f} up_weight_ms={dw1_ms:.3f}", flush=True)
+                print(f"Backward up-proj act grad + combine: node={node_rank} gpu={local_gpu_index} "
+                      f"iteration={iteration} routes={down.routes} gemm_ms={dx_gemm_ms:.3f} "
+                      f"gemm_through_combine_ms={dx_combine_ms:.3f}", flush=True)
 
         coordinator.shutdown(wait=True)
         coordinator = None
@@ -3140,7 +3147,7 @@ def main() -> int:
     parser.add_argument("--benchmark-backward", action="store_true",
                         help="after forward combine and output reset, dispatch synthetic dO on the same "
                              "route and run the Hopper down-projection activation gradient followed "
-                             "by the down- and up-projection weight gradients")
+                             "by both weight gradients and the up-projection input gradient with overlapped combine")
     parser.add_argument("--benchmark-ready-up-gemm", action="store_true",
                         help="replay the final pooled iteration's ready work through both "
                              "up kernels and compare their outputs and timings")

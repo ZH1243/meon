@@ -69,6 +69,8 @@ public:
     void complete_forward_step(uint64_t iteration);
     uint64_t prepare_backward_step(uint64_t iteration);
     void run_backward_payload(uint64_t iteration);
+    void start_backward_returns(uint64_t iteration);
+    void finish_backward_returns(uint64_t iteration);
     bool local_iteration_done_enabled() const;
     void record_router_computation_end(uint64_t iteration, uintptr_t cuda_stream);
     float router_computation_elapsed_ms(uint64_t iteration);
@@ -146,6 +148,11 @@ private:
     };
     std::unique_ptr<RdmaReturnState> rdma_returns_;
     void prepare_rdma_returns(uint64_t iteration);
+    uint64_t forward_return_epoch(uint64_t iteration) const {
+        return config_.router_backward_combine_enabled ? 2 * iteration : iteration;
+    }
+    void prepare_return_epoch(uint64_t epoch);
+    std::vector<std::pair<int32_t, double>> wait_return_epoch(uint64_t epoch);
     void service_rdma_returns() const;
     void finish_rdma_returns() const;
     void release_rdma_returns();
@@ -635,7 +642,8 @@ private:
     std::vector<double> rdma_iteration_bandwidth_gbps_;
     std::vector<std::string> metadata_exchange_reports_;
     std::vector<std::string> rdma_bandwidth_reports_;
-    enum class PayloadState { Pending, ReadyForDone, ForwardDone, BackwardPrepared, BackwardDone, Failed };
+    enum class PayloadState { Pending, ReadyForDone, ForwardDone, BackwardPrepared, BackwardDone,
+                              BackwardReturnsActive, BackwardReturnsDone, Failed };
     PayloadState payload_state_{PayloadState::Pending};
     bool iteration_prepared_{false};
     uint64_t prepared_iteration_{0};

@@ -102,15 +102,18 @@ void check_backward_barrier(uint16_t port) {
         Access::phase(client, true, 3);
         require(peer.get() == "backward_start rank=0 gpu=0 iteration=3", "incorrect backward start marker");
     }
-    b.router_backward_dispatch_enabled = false;
-    Proxy client(a), server(b);
     const auto rejected = [](Proxy& endpoint) {
         try { Access::ready(endpoint); }
         catch (const std::runtime_error& e) { return std::string(e.what()).find("differs across") != std::string::npos; }
         return false;
     };
-    auto peer = std::async(std::launch::async, [&] { return rejected(server); });
-    require(rejected(client) && peer.get(), "different backward policies negotiated successfully");
+    for (bool combine : {false, true}) {
+        b.router_backward_dispatch_enabled = combine;
+        a.router_backward_combine_enabled = combine;
+        Proxy client(a), server(b);
+        auto peer = std::async(std::launch::async, [&] { return rejected(server); });
+        require(rejected(client) && peer.get(), "different backward policies negotiated successfully");
+    }
 }
 
 void check_legacy_peer(int updated_rank, uint16_t port) {

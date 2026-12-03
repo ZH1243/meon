@@ -154,6 +154,57 @@ struct ReturnNotificationsTestAccess {
                         "return batch completion escaped the start barrier");
         }
 
+        void exercise_backward() {
+            cfg.router_backward_dispatch_enabled = cfg.router_backward_combine_enabled = true;
+            cfg.nvlink_return_ready_gpu_publication_enabled = true;
+            start();
+            for (uint64_t i = 0; i < cfg.num_iterations; ++i) {
+                rows = i ? std::array<int64_t, world>{0, 2, 1} : std::array<int64_t, world>{2, 1, 0};
+                for (int gpu = 0; gpu < world; ++gpu) {
+                    auto& proxy = *proxies[gpu];
+                    proxy.prepare_return_epoch(proxy.forward_return_epoch(i));
+                    proxy.arm_return_copies(i);
+                    __atomic_store_n(flags[gpu], groups, __ATOMIC_RELEASE);
+                }
+                for (auto& proxy : proxies) proxy->read_down_ready_trace(i);
+                for (int gpu = 0; gpu < world; ++gpu) {
+                    for (int peer = 0; peer < world; ++peer) {
+                        dst[gpu][peer].fill(255);
+                        src[gpu][peer].fill(static_cast<unsigned char>(20 * i + 4 * gpu + peer + 1));
+                    }
+                    auto& proxy = *proxies[gpu];
+                    proxy.prepared_iteration_ = i;
+                    proxy.iteration_prepared_ = true;
+                    proxy.payload_state_ = Proxy::PayloadState::BackwardDone;
+                    rejects([&] { proxy.complete_iteration_step(i); }, "matching finished payload");
+                    rejects([&] { proxy.finish_backward_returns(i); }, "active returns");
+                    proxy.start_backward_returns(i);
+                    rejects([&] { proxy.complete_iteration_step(i); }, "matching finished payload");
+                    rejects([&] { proxy.start_backward_returns(i); }, "completed gradient dispatch");
+                    require(__atomic_load_n(flags[gpu], __ATOMIC_ACQUIRE) == 0, "forward producer prefix leaked");
+                    const auto ready = proxy.return_ready_publication_addresses().second;
+                    require(__atomic_load_n(reinterpret_cast<int32_t*>(ready), __ATOMIC_ACQUIRE) == 0,
+                            "forward consumer prefix leaked");
+                }
+                for (auto* flag : flags) __atomic_store_n(flag, 1, __ATOMIC_RELEASE);
+                wait([&] {
+                    return std::all_of(proxies.begin(), proxies.end(), [&](const auto& proxy) {
+                        return proxy->return_group_progress_.prefix(2 * i + 1) == 1;
+                    });
+                });
+                check_copies(1);
+                for (auto* flag : flags) __atomic_store_n(flag, groups, __ATOMIC_RELEASE);
+                for (auto& proxy : proxies) {
+                    proxy->finish_backward_returns(i);
+                    rejects([&] { proxy->finish_backward_returns(i); }, "active returns");
+                    proxy->complete_iteration_step(i);
+                }
+                check_copies(groups);
+                check_sent((2 * i + 2) * groups);
+            }
+            stop();
+        }
+
         void exercise() {
             start();
             for (uint64_t iteration = 0; iteration < 2; ++iteration) {
@@ -366,6 +417,7 @@ int main() {
         rdma_proxy::ReturnNotificationsTestAccess::test_timeout_cancel_and_shutdown();
         rdma_proxy::ReturnNotificationsTestAccess::Fixture(true).exercise();
         rdma_proxy::ReturnNotificationsTestAccess::Fixture(false).exercise();
+        rdma_proxy::ReturnNotificationsTestAccess::Fixture(true).exercise_backward();
         std::cout << "return batch synchronization checks passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

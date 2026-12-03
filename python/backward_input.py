@@ -1,0 +1,96 @@
+"""Hopper up-projection input gradient and its column-group return to the source GPUs."""
+
+from dataclasses import replace
+
+
+def interleaved_input_weights(w1):
+    """Convert [expert, input, gate | up] to [expert, gate0/up0/..., input]."""
+    experts, hidden, channels = w1.shape
+    return (w1.mT.unflatten(1, (2, channels // 2)).transpose(1, 2)
+            .reshape(experts, channels, hidden).contiguous())
+
+
+def bind_input_gradient(down, dh, weights):
+    if not down.routes:
+        # Empty producers still publish all groups and consume other GPUs' returns.
+        return down.launch_gemm
+    from run import hopper_pregather_gemm as pregather
+
+    args = down.kernel_options.for_routes(down.routes)
+    args.hidden = dh.shape[1]
+    # The forward and backward have identical packed M rows and output N columns.
+    # dH already contains the router weight from the fused activation backward.
+    inputs = replace(down.inputs, X=dh, A=dh, W_up=weights, route_weights=None)
+    return pregather.make_launch(args, inputs)
+
+
+class InputGradient:
+    def __init__(self, torch, w1, source):
+        self.torch = torch
+        # Expert weights are fixed for this benchmark, including across route changes.
+        self.weights = interleaved_input_weights(w1)
+        self.output = torch.empty_like(source)
+        self.start = torch.cuda.Event(enable_timing=True)
+        self.gemm_done = torch.cuda.Event(enable_timing=True)
+
+    def run(self, iteration, stream, down, dh, native_call):
+        combine = down.intra_node_combine
+        inter = combine.inter_node_combine
+        exchange = down.return_exchange
+        launch = bind_input_gradient(down, dh, self.weights)
+        combine.prepare_iteration(stream=stream)
+        native_call("start_backward_returns", iteration)
+        try:
+            # Forward already joined this route's map upload. Record a fresh event
+            # after resetting the consumer's slots, before the producer starts.
+            combine.mapping_ready.record(stream)
+            self.start.record(stream)
+            with self.torch.cuda.nvtx.range("meon/backward/up_act_grad"):
+                launch()
+            self.gemm_done.record(stream)
+            with self.torch.cuda.nvtx.range("meon/backward/intra_node_combine"):
+                combine.launch()
+            # Both GPU streams are now running. The calling thread progresses the
+            # existing reverse QPs while the GPU reduces completed column groups.
+            native_call("finish_backward_returns", iteration)
+            with self.torch.cuda.nvtx.range("meon/backward/inter_node_combine"):
+                inter.run(local_finished=combine.finished, output=self.output)
+            if exchange.needs_return_counts:
+                exchange.finish_iteration(f"backward-{iteration}")
+            combine.finish()
+            # The last group can be visible before every producer CTA exits.
+            self.gemm_done.synchronize()
+        except BaseException:
+            combine.abort()
+            raise
+        return self.start.elapsed_time(self.gemm_done), self.start.elapsed_time(inter.end)
+
+
+def check_input_gradient(torch, metadata, up, dh, output, batches, source_orders, *, column_chunk=128):
+    """Check every dense dX entry against FP32 expert contributions in original token order."""
+    from projection_validation import _assert_values
+
+    orders = [order.to(dh.device) for order in source_orders]
+    source_ranks = [node * 8 + gpu for node, gpu in up.source_pairs]
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for col in range(0, output.shape[1], column_chunk):
+            end = min(col + column_chunk, output.shape[1])
+            partials = dh.new_zeros((len(orders), len(output), end - col), dtype=torch.float32)
+            for expert, expert_batches in enumerate(batches):
+                gate, other = up.weights[expert, col:end].float().chunk(2, dim=1)
+                for source, rows, tokens in expert_batches:
+                    grad = dh[rows].float()
+                    dx = grad[:, ::2] @ gate.T
+                    dx.addmm_(grad[:, 1::2], other.T)
+                    partials[source_ranks[source]].index_add_(0, orders[source][tokens], dx)
+            # Gloo sums by original source rank and token, independently of the
+            # scatter addresses, reverse RDMA row lists and final combine's row map.
+            with torch.inference_mode(False):
+                totals = partials.to(device="cpu", copy=True)
+                metadata.dist.all_reduce(totals, group=metadata.group)
+            _assert_values(torch, output[:, col:end].cpu(), totals[metadata.rank],
+                           f"combined dX columns {col}:{end}", reduction=True)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32

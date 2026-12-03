@@ -1,4 +1,4 @@
-"""Hopper backward dispatch, fused SwiGLU activation gradient and expert weight gradients."""
+"""Hopper MoE backward dispatch, expert projections and gradient combine."""
 
 import ctypes
 from functools import partial
@@ -6,6 +6,7 @@ import math
 import time
 
 from backward_weights import WeightGradients, check_packed_x, check_weight_gradients, reference_batches
+from backward_input import InputGradient, check_input_gradient
 
 
 def source_token_order(torch, experts, source_gpu, node, gpu, per_gpu):
@@ -28,10 +29,13 @@ def check_gradient_payload(torch, metadata, up, send):
     # Gloo deserializes these CPU tensors outside the compute thread.
     with torch.inference_mode(False):
         originals = metadata._all((metadata.r.cpu(), send[:, cols].float().cpu()))
+    orders = []
     for (node, gpu), buf in zip(up.source_pairs, up.x_buffers):
         experts, values = originals[node * 8 + gpu]
         order = source_token_order(torch, experts, gpu, metadata.node, metadata.local, len(up.weights))
         torch.testing.assert_close(buf[:len(order), cols].float().cpu(), values[order], rtol=0, atol=0)
+        orders.append(order)
+    return orders
 
 
 def check_activation_gradient(torch, up, down, dh, weighted_a, *, batches=None):
@@ -96,6 +100,7 @@ class BackwardActivation:
         self.generator = torch.Generator(device=self.send.device)
         self.dh_storage = None
         self.weight_grads = None
+        self.input_grad = None
 
     def bind(self, down):
         """Compile before the barrier so every rank can immediately dispatch and compute."""
@@ -140,6 +145,8 @@ class BackwardActivation:
             rows, launch = self.bind(down)
             if self.weight_grads is None:
                 self.weight_grads = WeightGradients(torch, self.up.weights, down.weights)
+            if self.input_grad is None:
+                self.input_grad = InputGradient(torch, self.up.weights, self.send)
             # Local staging overwrites part of the forward pool even before backward_start.
             packed_x = self.up.x_pool.index_select(0, self.up.pooled_a_idx[:down.routes])
             batches = None
@@ -155,15 +162,23 @@ class BackwardActivation:
             elapsed_ms = _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call)
             try:
                 self.weight_grads.launch(self.up, down, packed_x, self.dh, self.weighted_a)
+                with torch.cuda.nvtx.range("meon/backward/up_act_grad_combine"):
+                    dx_times = self.input_grad.run(iteration, stream, down, self.dh, native_call)
                 if validate:
-                    check_gradient_payload(torch, self.metadata, self.up, self.send)
+                    source_orders = check_gradient_payload(torch, self.metadata, self.up, self.send)
                     if down.routes:
                         check_activation_gradient(torch, self.up, down, self.dh, self.weighted_a,
                                                   batches=batches)
                     check_weight_gradients(torch, self.up, packed_x, self.dh, self.weighted_a,
                                            self.weight_grads, batches)
+                    check_input_gradient(torch, self.metadata, self.up, self.dh, self.input_grad.output,
+                                         batches, source_orders)
+                    print(f"Backward dX reference check passed: iteration={iteration}", flush=True)
             finally:
                 self.send.copy_(self.original)
                 stream.synchronize()
             native_call("complete_iteration", iteration)
-            return (elapsed_ms, *self.weight_grads.elapsed_ms())
+            # iteration_done retired all peer GPU reads, including optional checks.
+            # The next forward scatter-add reuses these same compact destinations.
+            down.finish_iteration()
+            return (elapsed_ms, *self.weight_grads.elapsed_ms(), *dx_times)

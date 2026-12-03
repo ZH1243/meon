@@ -1,6 +1,8 @@
 """Independent CPU references for the streamed Hopper backward stage."""
+import argparse
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import sys
@@ -16,6 +18,7 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
 from backward_activation import BackwardActivation, check_activation_gradient, check_gradient_payload, source_token_order
+from backward_input import InputGradient, bind_input_gradient, check_input_gradient, interleaved_input_weights
 from backward_weights import WeightGradients, check_packed_x, check_weight_gradients, reference_batches
 
 
@@ -73,10 +76,11 @@ class BackwardActivationTests(unittest.TestCase):
 
         w1 = rand(3, 18, 7).mT.requires_grad_()
         w2 = rand(3, 9, 7).requires_grad_()
-        x, dy = rand(2, 5, 7), rand(2, 5, 7)
-        pool = x.flatten(0, 1).clone()
+        x, dy = rand(2, 5, 7).requires_grad_(), rand(2, 5, 7)
+        pool = x.detach().flatten(0, 1).clone()
         indices = torch.tensor([2, 9, 0, 2, -1], dtype=torch.int32)
-        up = SimpleNamespace(x_pool=pool, pooled_a_idx=indices, x_buffers=pool.view_as(x).unbind(),
+        up = SimpleNamespace(weights=w1, source_pairs=[(0, 1), (0, 0)], x_pool=pool,
+                             pooled_a_idx=indices, x_buffers=pool.view_as(x).unbind(),
                              a_idx=[torch.tensor([2, 0, 2]), torch.tensor([4])],
                              work_table=torch.tensor([[2, 0, 1, 3, 1, 1], [0, 0, 0, 1, 0, 1]]))
         down = SimpleNamespace(routes=4, weights=w2, inputs=SimpleNamespace())
@@ -104,7 +108,7 @@ class BackwardActivationTests(unittest.TestCase):
             down.inputs.cu_seqlens_m = offsets
             down.routes = len(assignments)
             p = torch.tensor([.25, .5, .125, 0.]) if weighted else torch.ones(4)
-            pool.copy_(x.flatten(0, 1))
+            pool.copy_(x.detach().flatten(0, 1))
             packed = pool.index_select(0, indices[:down.routes])
             batches = reference_batches(torch, up, down)
             check_packed_x(torch, up, packed, batches)
@@ -116,10 +120,23 @@ class BackwardActivationTests(unittest.TestCase):
             pa = p[:, None] * torch.nn.functional.silu(gate) * other
             y = torch.stack([pa[r] @ w2[e] for r, (e, _, _) in enumerate(assignments)])
             loss = (y * torch.stack([dy[s, t] for _, s, t in assignments])).sum()
-            dh, dw1, dw2 = torch.autograd.grad(loss, (h, w1, w2))
+            dh, dw1, dw2, dx = torch.autograd.grad(loss, (h, w1, w2, x))
             packed_dh = torch.stack(dh.chunk(2, dim=1), dim=-1).flatten(1)
             pool.copy_(dy.flatten(0, 1))
             with torch.no_grad():
+                weights = interleaved_input_weights(w1)
+                computed = torch.zeros_like(dx)
+                for row, (expert, src, token) in enumerate(assignments):
+                    computed[src, token] += packed_dh[row] @ weights[expert]
+                torch.testing.assert_close(computed, dx)
+                # The two source GPU ranks are reversed in the packed buffer list.
+                orders = [torch.arange(5), torch.arange(5)]
+                control = SimpleNamespace(dist=Mock(), group=None, rank=1)
+                check_input_gradient(torch, control, up, packed_dh, dx[0], batches, orders, column_chunk=2)
+                control.rank = 0
+                check_input_gradient(torch, control, up, packed_dh, dx[1], batches, orders, column_chunk=2)
+                with self.assertRaises(AssertionError):
+                    check_input_gradient(torch, control, up, packed_dh, dx[1].roll(1, 0), batches, orders, column_chunk=2)
                 gradients.launch(up, down, packed, packed_dh, pa)
                 self.assertEqual(calls[-2:], [(True, None), (False, ("out",))])
                 torch.testing.assert_close(gradients.dw1, dw1)
@@ -181,12 +198,14 @@ class BackwardActivationTests(unittest.TestCase):
         stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
         model = BackwardActivation.__new__(BackwardActivation)
         model.torch = SimpleNamespace(inference_mode=torch.inference_mode, cuda=SimpleNamespace(
-            stream=lambda s: contextlib.nullcontext(), current_stream=lambda device: stream))
+            stream=lambda s: contextlib.nullcontext(), current_stream=lambda device: stream,
+            nvtx=SimpleNamespace(range=lambda name: contextlib.nullcontext())))
         model.send, model.original = send, x
         indices = torch.tensor([3, 0, 3], dtype=torch.int32)
         model.up = SimpleNamespace(x_pool=staged, pooled_a_idx=indices)
         model.weight_grads = Mock()
         model.weight_grads.elapsed_ms.return_value = (0.25, 0.5)
+        model.input_grad = Mock()
         model.dh, model.weighted_a = object(), object()
         model.generator = torch.Generator()
         model.metadata = SimpleNamespace(config=SimpleNamespace(router_seed=42), rank=13,
@@ -196,7 +215,7 @@ class BackwardActivationTests(unittest.TestCase):
             started, computed = threading.Event(), threading.Event()
             staged.copy_(x + epoch)
             expected_x = staged.index_select(0, indices[:entries])
-            down = SimpleNamespace(routes=entries)
+            down = SimpleNamespace(routes=entries, finish_iteration=lambda: observed.append("clear"))
             observed = []
             def compute():
                 self.assertTrue(started.wait(2))
@@ -213,7 +232,7 @@ class BackwardActivationTests(unittest.TestCase):
                     if entries:
                         self.assertTrue(computed.wait(2))
                     observed.append("dispatch_done")
-                else:
+                elif phase == "complete_iteration":
                     self.assertTrue(torch.equal(x, send))
             def weights(up, runner, packed_x, dh, pa):
                 self.assertEqual(observed[-1], "dispatch_done")
@@ -222,35 +241,181 @@ class BackwardActivationTests(unittest.TestCase):
                 self.assertTrue(torch.equal(up.x_pool, send.flip([0])))
                 observed.append("weight_gradients")
             model.weight_grads.launch.side_effect = weights
+            def input_grad(iteration, stream, down, dh, call):
+                self.assertEqual(observed[-1], "weight_gradients")
+                call("start_backward_returns", iteration)
+                call("finish_backward_returns", iteration)
+                return 1., 2.
+            model.input_grad.run.side_effect = input_grad
             model.bind = lambda down: (entries, compute if entries else None)
             with ThreadPoolExecutor(max_workers=1) as coordinator:
-                _, dw2_ms, dw1_ms = model.run(epoch, stream, down, coordinator, native, validate=False)
-            self.assertEqual((dw2_ms, dw1_ms), (0.25, 0.5))
+                _, *times = model.run(epoch, stream, down, coordinator, native, validate=False)
+            self.assertEqual(times, [0.25, 0.5, 1., 2.])
             self.assertEqual(observed, ["prepare_backward", "run_backward_payload", "dispatch_done",
-                                        "weight_gradients", "complete_iteration"])
+                                        "weight_gradients", "start_backward_returns", "finish_backward_returns",
+                                        "complete_iteration", "clear"])
             if last is not None:
                 self.assertFalse(torch.equal(staged, last))
             last = staged.clone()
 
         model.bind = lambda down: (0, None)
         down.routes = 0
-        for failure in ("run_backward_payload", "weight_gradients"):
+        for failure in ("run_backward_payload", "weight_gradients", "finish_backward_returns", "complete_iteration"):
             phases = []
             def fail_at(phase, *args):
                 phases.append(phase)
                 if phase == failure:
                     raise RuntimeError(phase)
             model.weight_grads.launch.side_effect = lambda *args: fail_at("weight_gradients")
+            def input_stage(*args):
+                fail_at("finish_backward_returns")
+                return 1., 2.
+            model.input_grad.run.side_effect = input_stage
             with ThreadPoolExecutor(max_workers=1) as coordinator, self.assertRaisesRegex(RuntimeError, failure):
                 model.run(3, stream, down, coordinator, fail_at, validate=False)
             self.assertEqual(phases[-1], failure)
             # An unsuccessful transport may still own the registered send tensor until teardown.
-            self.assertEqual(torch.equal(send, x), failure == "weight_gradients")
+            self.assertEqual(torch.equal(send, x), failure != "run_backward_payload")
+
+    def test_input_gradient_records_before_wait_and_joins_before_reuse(self):
+        calls = Mock()
+        stage = InputGradient.__new__(InputGradient)
+        stage.start, stage.gemm_done = calls.start, calls.gemm_done
+        stage.weights, stage.output = object(), object()
+        stage.torch = SimpleNamespace(cuda=SimpleNamespace(nvtx=SimpleNamespace(range=lambda name: contextlib.nullcontext())))
+        stream, dh = object(), object()
+        combine = calls.combine
+        down = SimpleNamespace(intra_node_combine=combine, return_exchange=calls.exchange)
+        down.return_exchange.needs_return_counts = True
+        def native(phase, iteration):
+            getattr(calls, phase)(iteration)
+        with patch("backward_input.bind_input_gradient", return_value=calls.gemm) as bind:
+            stage.run(7, stream, down, dh, native)
+            bind.assert_called_once_with(down, dh, stage.weights)
+            self.assertEqual([c[0] for c in calls.mock_calls], [
+                "combine.prepare_iteration", "start_backward_returns", "combine.mapping_ready.record",
+                "start.record", "gemm", "gemm_done.record", "combine.launch", "finish_backward_returns",
+                "combine.inter_node_combine.run", "exchange.finish_iteration", "combine.finish",
+                "gemm_done.synchronize", "start.elapsed_time", "start.elapsed_time"])
+            combine.inter_node_combine.run.assert_called_once_with(local_finished=combine.finished, output=stage.output)
+            calls.exchange.finish_iteration.assert_called_once_with("backward-7")
+            calls.reset_mock()
+            calls.finish_backward_returns.side_effect = RuntimeError("return failure")
+            with self.assertRaisesRegex(RuntimeError, "return failure"):
+                stage.run(8, stream, down, dh, native)
+            combine.abort.assert_called_once()
+            combine.inter_node_combine.run.assert_not_called()
+
+    def test_input_gradient_binds_current_wave_and_scatter_storage(self):
+        @dataclass
+        class Inputs:
+            X: object
+            A: object
+            W_up: object
+            route_weights: object
+            gather_work_table: object
+            scatter_row_addresses: object
+            wave_store_workspace: object
+            wave_ready_host_address: object
+
+        kernel = Mock()
+        opts = SimpleNamespace(for_routes=lambda routes: SimpleNamespace(routes=routes, hidden=16))
+        weights = interleaved_input_weights(torch.randn(2, 32, 64).mT)
+        for count in (4, 2, 0, 3):
+            dh = torch.empty(count, 32)
+            inputs = Inputs(*(object() for _ in range(8)))
+            down = SimpleNamespace(inputs=inputs, routes=count, kernel_options=opts, launch_gemm=Mock())
+            with patch.dict(sys.modules, {"run": SimpleNamespace(hopper_pregather_gemm=kernel)}):
+                launch = bind_input_gradient(down, dh, weights)
+            if not count:
+                self.assertIs(launch, down.launch_gemm)
+                continue
+            args, bound = kernel.make_launch.call_args.args
+            self.assertEqual((args.routes, args.hidden), dh.shape)
+            self.assertIs(bound.X, dh)
+            self.assertIs(bound.A, dh)
+            self.assertIs(bound.W_up, weights)
+            self.assertIsNone(bound.route_weights)
+            self.assertIsNotNone(inputs.route_weights)
+            for name in ("gather_work_table", "scatter_row_addresses", "wave_store_workspace", "wave_ready_host_address"):
+                self.assertIs(getattr(bound, name), getattr(inputs, name))
+
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
+    def test_input_gradient_reference_across_gloo_ranks(self):
+        import torch.distributed as dist
+
+        dist.init_process_group("gloo")
+        try:
+            rank = dist.get_rank()
+            metadata = SimpleNamespace(dist=dist, group=dist.group.WORLD, rank=rank)
+            w1 = torch.arange(1, 21).float().reshape(5, 4)
+            up = SimpleNamespace(weights=w1[None] * (1 + rank), source_pairs=[(0, 1), (0, 0)])
+            orders = [torch.tensor([2, 0]), torch.tensor([1, 0])]
+            dh = torch.tensor([[1., 2., 3., 4.], [-1., -2., -3., -4.]])
+            row = torch.tensor([0])
+            routed = [(0, row, row), (1, row + 1, row)]
+            # Independent split-gate layout and original source tokens.
+            per_expert = w1 @ torch.tensor([1., 3., 2., 4.])
+            for sources in (2, 1):
+                expected = torch.zeros(3, 5)
+                expected[2 if rank else 1] = (1 if rank else -1) * (3 if sources == 2 else 1) * per_expert
+                batches = [routed if rank < sources else []]
+                with torch.inference_mode():
+                    check_input_gradient(torch, metadata, up, dh, expected, batches, orders, column_chunk=2)
+        finally:
+            dist.destroy_process_group()
 
 
 @unittest.skipUnless(torch is not None and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
                      "requires Hopper")
 class HopperBackwardTests(unittest.TestCase):
+    def test_input_gradient_scatter_add_and_wave_publication(self):
+        root = Path(os.environ.get("QUACK_ROOT", Path(__file__).resolve().parents[3] / "quack_for_communication_overlap"))
+        sys.path.insert(0, str(root))
+        from run import hopper_pregather_gemm as pregather
+
+        hidden, activation, counts = 384, 256, [19, 0, 140]
+        routes, tile, tokens = sum(counts), 128, 37
+        parser = argparse.ArgumentParser()
+        pregather.add_kernel_arguments(parser)
+        args = parser.parse_args(["--tile-m=192", "--tile-n=128", "--cluster-m=1", "--max-swizzle-size=1",
+                                  "--sm-count=4", "--pingpong", "--gather-table", "--gather-table-expert-waves",
+                                  "--gather-table-wave-barrier", "--gather-table-publish-ready", "--scatter-table",
+                                  "--multi-buffer-scatter", "--n-tile-major-output", "--epilogue-store=bulk_rows_reduce"])
+        vars(args).update(experts=len(counts), routes=routes, hidden=activation, output_dim=hidden,
+                          device_capacity=9, activation=None, down_projection=False)
+        generator = torch.Generator(device="cuda").manual_seed(317)
+        def values(*shape):
+            return torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
+        w1 = (values(len(counts), 2 * activation, hidden) / hidden**.5).mT
+        w2 = values(len(counts), activation, hidden)
+        a, dh = values(routes, activation), values(routes, 2 * activation)
+        row = torch.arange(routes, device="cuda")
+        mapping = torch.stack((row % 2, (row // 2) % tokens), dim=1)
+        outputs = tuple(a.new_zeros((hidden // tile, tokens * tile)) for _ in range(2))
+        # An accidental second route-weight multiplication would zero all of dX.
+        inputs = pregather.prepare_grouped_inputs(args, a, w2, counts, output_buffers=outputs,
+                    scatter_mapping=mapping, route_weights=torch.zeros(routes, device="cuda"))
+        down = SimpleNamespace(routes=routes, inputs=inputs, kernel_options=SimpleNamespace(
+            for_routes=lambda n: argparse.Namespace(**vars(args))))
+        launch = bind_input_gradient(down, dh, interleaved_input_weights(w1))
+        for scale in (1., -1.):
+            for out in outputs:
+                out.zero_()
+            dh.mul_(scale)
+            launch()
+            self.assertEqual(inputs.ready_groups.item(), hidden // tile)
+            expected = torch.zeros((2 * tokens, hidden), dtype=torch.float32, device="cuda")
+            for expert, lo, hi in [(0, 0, counts[0]), (2, counts[0], routes)]:
+                grad = dh[lo:hi].float()
+                gates, ups = w1[expert].float().chunk(2, dim=1)
+                contrib = grad[:, ::2] @ gates.T + grad[:, 1::2] @ ups.T
+                expected.index_add_(0, mapping[lo:hi, 0] * tokens + mapping[lo:hi, 1], contrib)
+            from projection_validation import _assert_values
+            for src, out in enumerate(outputs):
+                actual = out.view(-1, tokens, tile).transpose(0, 1).reshape(tokens, hidden)
+                _assert_values(torch, actual, expected.view(2, tokens, hidden)[src], "scattered dX", reduction=True)
+
     def test_prepared_forward_streams_activation_backward_and_runs_both_weight_gradients(self):
         root = Path(os.environ.get("QUACK_ROOT", Path(__file__).resolve().parents[3] / "quack_for_communication_overlap"))
         sys.path.insert(0, str(root))

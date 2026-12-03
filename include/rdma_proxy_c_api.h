@@ -515,6 +515,16 @@ RDMA_PROXY_C_API int rdma_proxy_run_iteration_payload(RdmaProxyHandle* handle, u
 RDMA_PROXY_C_API int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_prepare_backward(RdmaProxyHandle* handle, uint64_t iteration, uint64_t* table_rows);
 RDMA_PROXY_C_API int rdma_proxy_run_backward_payload(RdmaProxyHandle* handle, uint64_t iteration);
+
+/* With router_backward_combine_enabled, start a second per-group return on the
+ * current route after run_backward_payload. All forward readers must have joined
+ * and the additive scatter destinations must be zero. Start resets and arms
+ * the registered prefixes before the embedder launches the input-gradient GEMM
+ * and local combine. Finish progresses reverse RDMA and joins NVLink returns
+ * and GPU-visible writes. Join token-order combine and any readers before
+ * complete_iteration. All arguments use the logical iteration number. */
+RDMA_PROXY_C_API int rdma_proxy_start_backward_returns(RdmaProxyHandle* handle, uint64_t iteration);
+RDMA_PROXY_C_API int rdma_proxy_finish_backward_returns(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_complete_iteration(RdmaProxyHandle* handle, uint64_t iteration);
 /* Report whether iteration_done includes a barrier across this node's local ranks. */
 RDMA_PROXY_C_API int rdma_proxy_local_iteration_done_enabled(RdmaProxyHandle* handle, int32_t* enabled);
@@ -615,6 +625,7 @@ RDMA_PROXY_C_API int rdma_proxy_check_rdma_return(
  * Times are CPU detection microseconds since iteration preparation, including
  * up computation and host launch/compilation delays, not GPU timestamps.
  * read waits for the final prefix; capacity must hold up to final_groups entries.
+ * With backward combine enabled, read this forward trace before start_backward_returns.
  */
 RDMA_PROXY_C_API int rdma_proxy_configure_down_ready_trace(
     RdmaProxyHandle* handle, int32_t final_groups, uintptr_t* device_address);
@@ -648,7 +659,7 @@ RDMA_PROXY_C_API int rdma_proxy_arm_return_copies(RdmaProxyHandle* handle, uint6
 /* CPU DRAM readiness snapshot, enabled by nvlink_return_completion_notifications_enabled.
  * prefix=N means groups [0,N) arrived from every other local GPU and this
  * GPU's retained outputs are ready for those groups. No final
- * reduction or reverse RDMA is implied. Requires the matching prepared iteration.
+ * reduction or reverse RDMA is implied. Query during the matching forward return.
  * With the feature enabled, read_down_ready_trace also waits for incoming
  * notifications to be consumed and outgoing notifications to be dispatched
  * and consumed by their destinations.

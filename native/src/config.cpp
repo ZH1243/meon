@@ -317,6 +317,9 @@ void apply_arg(ProxyConfig& config, const std::string& key, const std::string& v
     else if (key == "router_backward_dispatch_enabled") {
         config.router_backward_dispatch_enabled = (value == "1" || value == "true" || value == "yes");
     }
+    else if (key == "router_backward_combine_enabled") {
+        config.router_backward_combine_enabled = (value == "1" || value == "true" || value == "yes");
+    }
     else if (key == "router_benchmark_metadata_enabled") {
         config.router_benchmark_metadata_enabled = (value == "1" || value == "true" || value == "yes");
     }
@@ -729,6 +732,8 @@ static ProxyConfig parse_config_file(const std::string& path) {
         object, "router_dynamic_routing_enabled", config.router_dynamic_routing_enabled);
     config.router_backward_dispatch_enabled = get_bool(
         object, "router_backward_dispatch_enabled", config.router_backward_dispatch_enabled);
+    config.router_backward_combine_enabled = get_bool(
+        object, "router_backward_combine_enabled", config.router_backward_combine_enabled);
     config.router_benchmark_metadata_enabled = get_bool(
         object, "router_benchmark_metadata_enabled", config.router_benchmark_metadata_enabled);
     config.router_benchmark_metadata_validation_enabled = get_bool(
@@ -1046,6 +1051,9 @@ void validate_config(const ProxyConfig& config) {
         throw std::runtime_error("benchmark metadata exchange requires dynamic routing on two nodes of "
                                  "eight GPUs, 128 experts, top-8 and at most 10000000 tokens");
     }
+    if (config.router_backward_combine_enabled &&
+        (!config.router_backward_dispatch_enabled || !config.nvlink_return_completion_notifications_enabled))
+        throw std::runtime_error("backward combine requires backward dispatch and per-group return notifications");
     if (config.router_backward_dispatch_enabled &&
         (!config.router_benchmark_metadata_enabled || !config.router_pooled_up_gemm_enabled ||
          !config.nvlink_forward_preparation_enabled || !config.nvlink_forward_completion_notifications_enabled ||
@@ -1517,6 +1525,7 @@ std::string config_summary(const ProxyConfig& config) {
         << " router_routing_enabled=" << (config.router_routing_enabled ? "true" : "false")
         << " router_dynamic_routing_enabled=" << (config.router_dynamic_routing_enabled ? "true" : "false")
         << " router_backward_dispatch_enabled=" << (config.router_backward_dispatch_enabled ? "true" : "false")
+        << " router_backward_combine_enabled=" << (config.router_backward_combine_enabled ? "true" : "false")
         << " router_benchmark_metadata_enabled=" << (config.router_benchmark_metadata_enabled ? "true" : "false")
         << " router_benchmark_metadata_validation_enabled="
         << (config.router_benchmark_metadata_validation_enabled ? "true" : "false")

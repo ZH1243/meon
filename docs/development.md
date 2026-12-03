@@ -2029,6 +2029,12 @@ PYTHONPATH=tests/python python -m unittest -v test_backward_activation
 (cd "$QUACK_ROOT" && python -m pytest -q tests/test_hopper_backward_gather.py tests/test_linear_varlen_k.py::test_gemm_varlen_k_concat_out_m)
 ```
 
+If the first down-projection weight gradient reports an unbound `len_m` in `quack/gemm_sm90.py`, update the QuACK checkout used by both nodes. The indexed GEMM varies K per expert and uses the full feature width for its M bound. This single-GPU test exercises the same transposed output, a partial M tile, repeated source rows and an empty expert against a PyTorch reference.
+
+```bash
+(cd "$QUACK_ROOT" && python -m pytest -q tests/test_hopper_backward_gather.py::test_down_weight_grad_gather_k_partial_m_tile)
+```
+
 Append `--benchmark-backward` to both copies of the existing pooled, weighted, end-of-iteration-reset command. For a numerical run, append the following arguments last to each node's command. This exercises route replacement, verifies the saved forward `X` against logical source rows before pool reuse and checks every `dH`, `pA`, `dW2` and `dW1` entry against FP32 references. It also compares four original `dO` columns across every dispatched row using independently reconstructed source-token order on both nodes.
 
 ```bash

@@ -769,6 +769,16 @@ extern "C" int rdma_proxy_complete_iteration(RdmaProxyHandle* handle, uint64_t i
     return execute_iteration(handle, iteration, IterationAction::Complete);
 }
 
+extern "C" int rdma_proxy_local_iteration_done_enabled(RdmaProxyHandle* handle, int32_t* enabled) {
+    clear_error();
+    if (!handle || !enabled) {
+        last_error = "invalid local iteration_done query";
+        return -1;
+    }
+    *enabled = handle->proxy.local_iteration_done_enabled();
+    return 0;
+}
+
 extern "C" int rdma_proxy_prepare_early_up(RdmaProxyHandle* handle, uint64_t iteration,
                                              uintptr_t stream, int32_t* armed) {
     clear_error();

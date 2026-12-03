@@ -3982,6 +3982,11 @@ void Proxy::synchronize_iteration(uint64_t iteration) const {
     synchronize_iteration_phase("iteration_done", iteration);
 }
 
+bool Proxy::local_iteration_done_enabled() const {
+    return config_.num_gpus_per_node > 1 &&
+           (config_.local_iteration_sync_enabled || config_.router_dynamic_routing_enabled);
+}
+
 void Proxy::synchronize_iteration_phase(const std::string& phase, uint64_t iteration, bool transport_only) const {
     if (peers_.empty()) {
         synchronize_local_iteration_phase(phase, iteration, transport_only);
@@ -4035,9 +4040,10 @@ bool Proxy::needs_local_payload_start_barrier() const {
 }
 
 void Proxy::synchronize_local_iteration_phase(const std::string& phase, uint64_t iteration, bool transport_only) const {
-    const bool required = phase == "iteration_start" ? needs_local_payload_start_barrier() :
-        config_.local_iteration_sync_enabled || config_.router_dynamic_routing_enabled;
-    if (!required || config_.num_gpus_per_node <= 1) return;
+    const bool required = phase == "iteration_start"
+        ? config_.num_gpus_per_node > 1 && needs_local_payload_start_barrier()
+        : local_iteration_done_enabled();
+    if (!required) return;
     if (!local_iteration_sync_header_) {
         throw std::runtime_error("local iteration shared memory is not initialized");
     }

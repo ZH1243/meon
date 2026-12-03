@@ -22,7 +22,7 @@ class Storage:
     pass
 
 
-class ReturnCountTests(unittest.TestCase):
+class CompletionPolicyTests(unittest.TestCase):
     def test_counts_for_output_validation_and_older_peers(self):
         peers = [{"optional_return_counts": True}] * 8
         for combine, check_copy, check_combine, expected in (
@@ -30,8 +30,32 @@ class ReturnCountTests(unittest.TestCase):
                 (True, True, False, True), (True, False, True, True)):
             options = SimpleNamespace(intra_node_combine=combine, check_return_token_results=check_copy,
                                       check_intra_node_combine=check_combine)
-            self.assertEqual(MODULE._needs_return_counts(options, peers), expected)
-            self.assertTrue(MODULE._needs_return_counts(options, [*peers[:-1], {}]))
+            self.assertEqual(MODULE._completion_barriers(options, peers)[0], expected)
+            self.assertTrue(MODULE._completion_barriers(options, [*peers[:-1], {}])[0])
+
+    def test_only_unchecked_readers_with_a_post_combine_local_barrier_can_opt_in(self):
+        flags = dict.fromkeys(("check_return_token_results", "check_intra_node_combine",
+                               "check_rdma_return_token_results", "check_inter_node_combine",
+                               "check_projections"), False)
+        options = SimpleNamespace(**flags)
+        self.assertTrue(MODULE._readers_done_at_iteration_done(options, True))
+        self.assertFalse(MODULE._readers_done_at_iteration_done(options, False))
+        for name in flags:
+            with self.subTest(check=name):
+                checked = SimpleNamespace(**{**flags, name: True})
+                self.assertFalse(MODULE._readers_done_at_iteration_done(checked, True))
+
+    def test_all_local_ranks_must_agree_to_skip_reader_completion(self):
+        options = SimpleNamespace(intra_node_combine=True, check_return_token_results=False,
+                                  check_intra_node_combine=False)
+        peers = [{"optional_return_counts": True, "readers_done_at_iteration_done": True}] * 8
+        self.assertEqual(MODULE._completion_barriers(options, peers), (False, False))
+        self.assertEqual(MODULE._completion_barriers(options, [*peers[:-1], {}]), (True, True))
+        for dissent in ({"readers_done_at_iteration_done": False}, {}):
+            settings = [*peers[:-1], {"optional_return_counts": True, **dissent}]
+            self.assertEqual(MODULE._completion_barriers(options, settings), (False, True))
+        options.intra_node_combine = False
+        self.assertEqual(MODULE._completion_barriers(options, [{}] * 8), (True, False))
 
 
 class CompletionTests(unittest.TestCase):

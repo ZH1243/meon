@@ -508,6 +508,8 @@ RDMA_PROXY_C_API int rdma_proxy_run_iteration(
  * iteration_done. Do not mix the one- and two-phase calls for an iteration. */
 RDMA_PROXY_C_API int rdma_proxy_run_iteration_payload(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_complete_iteration(RdmaProxyHandle* handle, uint64_t iteration);
+/* Report whether iteration_done includes a barrier across this node's local ranks. */
+RDMA_PROXY_C_API int rdma_proxy_local_iteration_done_enabled(RdmaProxyHandle* handle, int32_t* enabled);
 
 /* GPU-event timing for readiness-gated computation launched by the embedder. */
 RDMA_PROXY_C_API int rdma_proxy_record_computation_end(

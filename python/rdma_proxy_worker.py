@@ -2149,6 +2149,14 @@ class DownReadyTrace:
         return [(groups[i], times[i]) for i in range(count.value)]
 
 
+def _query_native_flag(library, handle, query, label):
+    enabled = ctypes.c_int32()
+    query.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32)]
+    query.restype = ctypes.c_int
+    require_proxy_success(library, query(handle, ctypes.byref(enabled)), f"querying {label}")
+    return bool(enabled.value)
+
+
 def optional_router_mode(library, handle, proxy_argv, query_name, config_key, label):
     query = getattr(library, query_name, None)
     if query is None:
@@ -2165,11 +2173,15 @@ def optional_router_mode(library, handle, proxy_argv, query_name, config_key, la
         if enabled:
             raise RuntimeError(f"{label} requires rebuilding librdma_cpu_proxy")
         return False
-    enabled = ctypes.c_int32()
-    query.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32)]
-    query.restype = ctypes.c_int
-    require_proxy_success(library, query(handle, ctypes.byref(enabled)), f"querying {label}")
-    return bool(enabled.value)
+    return _query_native_flag(library, handle, query, label)
+
+
+def local_iteration_done_enabled(library, handle, dynamic):
+    query = getattr(library, "rdma_proxy_local_iteration_done_enabled", None)
+    if query is None:
+        # On older libraries dynamic routing always joins every local rank at iteration_done.
+        return dynamic
+    return _query_native_flag(library, handle, query, "local iteration_done barrier")
 
 
 def dynamic_routing_enabled(library, handle, proxy_argv):
@@ -2450,7 +2462,9 @@ def run_proxy_with_concurrent_kernel(
                 from rdma_return_exchange import ReturnExchange
                 return_exchange = ReturnExchange(
                     torch, library, handle, down, down_options,
-                    node_rank, local_gpu_index, cuda_device_id, num_iterations.value)
+                    node_rank, local_gpu_index, cuda_device_id, num_iterations.value,
+                    post_combine_local_done=(complete_iteration is not None and
+                                             local_iteration_done_enabled(library, handle, dynamic)))
             if dynamic and num_iterations.value > 1:
                 async_scatter = AsyncScatterLookup.reserve_if_supported(library, down, down_options, return_exchange)
             if return_exchange is not None and down_options.intra_node_combine:
@@ -2889,8 +2903,8 @@ def run_proxy_with_concurrent_kernel(
                 return_exchange.finish_iteration(iteration)
             if combine is not None:
                 combine.finish()
-                # No rank may overwrite returned buffers while a peer still combines or validates.
-                return_exchange.gather_completion("intra-node-done", iteration)
+                if return_exchange.needs_combine_done:
+                    return_exchange.gather_completion("intra-node-done", iteration)
             if (down is not None and down.combine and down.output_reset_policy == "before-down"
                     and iteration + 1 < num_iterations.value):
                 # Snapshot the completed writer before the next route can publish

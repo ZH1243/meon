@@ -15,9 +15,29 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
 import rdma_proxy_worker as worker
+import rdma_return_exchange as returns
 
 
 class BenchmarkRoutingWorkerTests(unittest.TestCase):
+    def test_local_iteration_done_query_and_older_native_libraries(self):
+        old = SimpleNamespace()
+        self.assertTrue(worker.local_iteration_done_enabled(old, 11, dynamic=True))
+        self.assertFalse(worker.local_iteration_done_enabled(old, 11, dynamic=False))
+
+        def query(handle, result):
+            self.assertEqual(handle, 11)
+            result._obj.value = 1
+            return 0
+
+        library = SimpleNamespace(rdma_proxy_local_iteration_done_enabled=query)
+        self.assertTrue(worker.local_iteration_done_enabled(library, 11, dynamic=False))
+        library.rdma_proxy_local_iteration_done_enabled = Mock(return_value=0)
+        self.assertFalse(worker.local_iteration_done_enabled(library, 11, dynamic=False))
+        library.rdma_proxy_local_iteration_done_enabled = Mock(return_value=-1)
+        library.rdma_proxy_last_error = lambda: b"injected query failure"
+        with self.assertRaisesRegex(RuntimeError, "injected query failure"):
+            worker.local_iteration_done_enabled(library, 11, dynamic=True)
+
     def test_index_allocator_returns_the_exchange_slot_for_each_global_source(self):
         capacity = 80
         arrays = [SimpleNamespace(address=2**40 + rank * 4096, capacity=capacity) for rank in range(16)]
@@ -117,7 +137,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False,
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
                    fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
-                   benchmark_peer_reuse=True):
+                   benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -125,6 +145,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 if native_publication and name == "prepare":
                     test.assertIs(current_stream(0), setup_stream)
                 events.append((name, *args[1:]))
+                if name == "iteration-done" and args[1] == fail_done_epoch:
+                    return -1
                 return 0
             return status_call
 
@@ -146,6 +168,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         if split_api:
             library.rdma_proxy_run_iteration_payload = status("payload-ready")
             library.rdma_proxy_complete_iteration = status("iteration-done")
+        if fail_done_epoch is not None:
+            library.rdma_proxy_last_error = lambda: b"injected iteration_done failure"
         if early:
             def arm(handle, epoch, stream, armed):
                 events.append(("early-reset", epoch, stream))
@@ -415,7 +439,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   down_gather_table=True, down_gather_table_expert_waves=True,
                                   down_gather_table_publish_ready=True, return_token_results=native_returns,
                                   intra_node_combine=native_returns, inter_node_combine=inter_combine,
-                                  return_token_timeout=2,
+                                  return_token_timeout=2, down_output_reset=down_output_reset,
+                                  check_return_token_results=need_counts, check_intra_node_combine=False,
+                                  check_rdma_return_token_results=False, check_inter_node_combine=False,
                                   benchmark_ready_up_gemm=False, check_projections=False, trace_down_ready=False)
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.dict(sys.modules, benchmark_metadata_backend=SimpleNamespace(
@@ -429,7 +455,15 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 stack.enter_context(patch.object(worker, "DownProjectionRunner", down_factory(events)))
             if native_returns:
                 maps, exchange, intra = Mock(), Mock(), Mock(inter_node_combine=None)
-                exchange.needs_return_counts = need_counts
+
+                def setup_exchange(*args, post_combine_local_done):
+                    self.assertEqual(post_combine_local_done, inter_combine)
+                    done = returns._readers_done_at_iteration_done(options, post_combine_local_done)
+                    settings = [{"optional_return_counts": True, "readers_done_at_iteration_done": done}] * 8
+                    exchange.needs_return_counts, exchange.needs_combine_done = returns._completion_barriers(
+                        options, settings)
+                    return exchange
+
                 exchange.completion_wait_ns = {}
                 def counts(epoch):
                     events.append(("return-counts", epoch))
@@ -477,7 +511,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 lookup.register_reserved.side_effect = register_reserved
                 stack.enter_context(patch.object(worker.AsyncScatterLookup, "reserve_if_supported", return_value=lookup))
                 stack.enter_context(patch("return_maps.ReturnMaps.reserve_if_supported", return_value=maps))
-                stack.enter_context(patch("rdma_return_exchange.ReturnExchange", return_value=exchange))
+                stack.enter_context(patch("rdma_return_exchange.ReturnExchange", side_effect=setup_exchange))
                 stack.enter_context(patch("intra_node_combine.IntraNodeCombine", return_value=intra))
             stack.enter_context(contextlib.redirect_stdout(output))
             if fail_prepare:
@@ -498,6 +532,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected stats conversion failure"))
             if fail_inter_epoch is not None:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected inter-node combine stream failure"))
+            if fail_done_epoch is not None:
+                stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected iteration_done failure"))
             if inter_combine and not split_api:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "requires a rebuilt native proxy"))
             if compute:
@@ -619,12 +655,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     events.append(("scatter", rows))
             clock = Mock()
             clock.elapsed_time.return_value = 1.0
+            reset_event = "tail-reset" if options.down_output_reset == "end-of-iteration" else "snapshot-down-rows"
             down = SimpleNamespace(
                 cpu_scatter=bool(rows), cpu_scatter_publication="threaded", combine=True, combine_rows=4,
                 route_weights=None, kernel_options=prepared_options,
-                output_reset_policy="before-down", intra_node_combine=None, flops=2 * rows,
+                output_reset_policy=options.down_output_reset, intra_node_combine=None, flops=2 * rows,
                 reset_start=clock, reset_end=clock, mapping_start=clock, gemm_start=clock, end=clock,
-                warmup=lambda: None, finish_iteration=lambda: events.append(("snapshot-down-rows", rows)),
+                warmup=lambda: None, finish_iteration=lambda: events.append((reset_event, rows)),
                 configure_cpu_scatter=configure_scatter,
                 wait_cpu_scatter_ready=lambda epoch: events.append(("wait-scatter", epoch)),
             )
@@ -753,27 +790,46 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                         self.assertLess(schedule, up)
                     self.assertLess(schedule, consumed)
 
-    def test_inter_combine_precedes_optional_counts_and_reader_barrier(self):
+    def test_inter_combine_and_required_reader_barriers_precede_tail_reset(self):
+        rows = (1, 0, 2)
         for need_counts in (False, True):
             with self.subTest(need_counts=need_counts), patch(
                     "down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):
                 events, output = self.run_worker(compute=True, scatter_publication="threaded",
                                                  native_returns=True, inter_combine=True, need_counts=need_counts,
-                                                 rows_per_epoch=(1, 0, 2), down_factory=self.down_factory)
+                                                 rows_per_epoch=rows, down_factory=self.down_factory,
+                                                 down_output_reset="end-of-iteration")
                 self.assertEqual(output.count("return_done_us="), 3 if need_counts else 0)
-                self.assertEqual(output.count("combine_done_us="), 3)
-                for epoch in range(3):
+                self.assertEqual(output.count("combine_done_us="), 3 if need_counts else 0)
+                for epoch, count in enumerate(rows):
                     self.assertNotIn(("payload", epoch), events)
                     inter = events.index(("inter-run",), events.index(("payload-ready", epoch)))
                     done = events.index(("iteration-done", epoch))
                     self.assertLess(events.index(("inter-gpu-finished",), inter), done)
                     finish = events.index(("local-finish",), done)
+                    reset = events.index(("tail-reset", count))
+                    self.assertLess(finish, reset)
+                    if epoch + 1 < len(rows):
+                        self.assertLess(reset, events.index(("install", epoch + 1)))
                     if need_counts:
                         self.assertLess(done, events.index(("return-counts", epoch)))
                         self.assertLess(events.index(("return-counts", epoch)), finish)
+                        barrier = events.index(("intra-node-done", epoch))
+                        self.assertLess(finish, barrier)
+                        self.assertLess(barrier, reset)
                     else:
                         self.assertNotIn(("return-counts", epoch), events)
-                    self.assertLess(finish, events.index(("intra-node-done", epoch)))
+                        self.assertNotIn(("intra-node-done", epoch), events)
+
+    def test_failed_iteration_done_prevents_reset_and_next_iteration(self):
+        with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):
+            events, _ = self.run_worker(compute=True, scatter_publication="threaded", native_returns=True,
+                                        inter_combine=True, rows_per_epoch=(1, 0, 2), down_factory=self.down_factory,
+                                        down_output_reset="end-of-iteration", fail_done_epoch=1)
+        self.assertIn(("iteration-done", 1), events)
+        self.assertEqual([event for event in events if event[0] == "tail-reset"], [("tail-reset", 1)])
+        self.assertNotIn(("install", 2), events)
+        self.assertIn(("close", False), events)
 
     def test_inter_combine_failure_keeps_iteration_open_until_shutdown(self):
         with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):

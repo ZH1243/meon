@@ -47,6 +47,7 @@ void check_dynamic_rank(int gpu, const std::string& run_id, const std::string& p
         "--num_gpus_per_node=2", "--num_tokens=32", "--token_dimension=8", "--num_experts=4",
         "--top_k=2", "--num_iterations=3", "--completion_timeout_ms=5000",
         "--router_computation_kernel_enabled=false", "--router_dynamic_routing_enabled=true",
+        "--local_iteration_sync_enabled=false",
         "--log_level=error", rank.c_str(), run.c_str(), dir.c_str()};
     auto require = [](bool success) {
         if (!success) throw std::runtime_error(std::string("dynamic routing ABI: ") + rdma_proxy_last_error());
@@ -64,6 +65,7 @@ void check_dynamic_rank(int gpu, const std::string& run_id, const std::string& p
     auto* handle = owner.get();
     int32_t enabled = 0;
     require(handle && rdma_proxy_dynamic_routing_enabled(handle, &enabled) == 0 && enabled == 1);
+    require(rdma_proxy_local_iteration_done_enabled(handle, &enabled) == 0 && enabled == 1);
     require(rdma_proxy_initialize(handle) == 0);
     RdmaProxyDownWaveGeometry geometry{sizeof(RdmaProxyDownWaveGeometry), 7, 3, 2, 8};
     uint64_t words = 0;
@@ -270,6 +272,27 @@ int main(int argc, char** argv) {
     if (!handle) {
         std::cerr << "per-iteration proxy creation failed: " << rdma_proxy_last_error() << '\n';
         return 1;
+    }
+    int32_t local_done = -1;
+    if (rdma_proxy_local_iteration_done_enabled(nullptr, &local_done) == 0 ||
+        rdma_proxy_local_iteration_done_enabled(handle, nullptr) == 0 ||
+        rdma_proxy_local_iteration_done_enabled(handle, &local_done) != 0 || local_done != 0 ||
+        rdma_proxy_last_error()[0] != '\0') {
+        std::cerr << "unexpected default local iteration_done query result\n";
+        return 1;
+    }
+    for (int local_gpus : {1, 2}) {
+        const std::string count_arg = "--num_gpus_per_node=" + std::to_string(local_gpus);
+        std::vector<const char*> args(proxy_argv, proxy_argv + proxy_argc);
+        args.push_back("--local_iteration_sync_enabled=true");
+        args.push_back(count_arg.c_str());
+        std::unique_ptr<RdmaProxyHandle, decltype(&rdma_proxy_destroy)> local(
+            rdma_proxy_create(static_cast<int>(args.size()), args.data()), rdma_proxy_destroy);
+        if (!local || rdma_proxy_local_iteration_done_enabled(local.get(), &local_done) != 0 ||
+            local_done != (local_gpus > 1)) {
+            std::cerr << "invalid static local iteration_done result for " << local_gpus << " GPU(s)\n";
+            return 1;
+        }
     }
     int32_t benchmark_enabled = -1;
     RdmaProxyBenchmarkConfig benchmark_config{};

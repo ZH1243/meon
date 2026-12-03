@@ -642,7 +642,7 @@ ROUTER_METADATA_BENCH_LIBRARY="$PWD/build/exchange-cpu/librouter_metadata_bench.
 
 #### Comparing local completion waits with H800 report 25
 
-Update `python/rdma_proxy_worker.py` and `python/rdma_return_exchange.py` on both nodes. Use the same QuACK checkout and launch arguments. The return-copy startup line reports `local_completion=fifo` when all workers on that node support wakeup notifications. A node containing an older worker uses the shared-record polling path.
+Update `python/rdma_proxy_worker.py` and `python/rdma_return_exchange.py` on both nodes. Use the same QuACK checkout and launch arguments. When an iteration needs a Python completion gather, the return-copy startup line reports `local_completion=fifo` if all workers on that node support wakeup notifications. A worker without FIFO support selects shared-record polling for the node.
 
 Run the small numerical check with projection and return/combine validation enabled, then repeat the report 25 profile. Each `local_completion` summary line records host time spent in the return-count gather (`return_done_us`) and, when enabled, the reader-completion gather (`combine_done_us`). Compare these for iteration *i* with route-generator finish-time spread and `reuse_barrier_us` in iteration *i + 1*. In report 25 the median Gloo reuse-barrier time was 9.84 ms across node 0’s eight GPUs in iterations 1–4. The preceding gathers and the 16-rank Gloo barrier protect different buffers.
 
@@ -655,7 +655,7 @@ OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discove
 
 #### Comparing inter-node combine launch with H800 report 26
 
-Update the Python worker, `rdma_return_exchange.py` and `inter_node_combine.py` on both nodes. With the report 26 flags, each `local_completion` line should contain `combine_done_us` alone. Use GPU 0, iterations 1–4, and compare the last PCIe RX sample above 5% to the inter-node combine start. In report 26 that gap was 3.75–4.76 ms. The PCIe samples approximate the end of bulk transfer. The kernel still requires native completion and visibility, plus the current local combine event. Compare full iteration time as well.
+Update the Python worker, `rdma_return_exchange.py` and `inter_node_combine.py` on both nodes. After the return-count optimization, the report 26 flags left only `combine_done_us` in the local completion timings. Workers that reuse the post-combine native barrier now skip that gather as well. Use GPU 0, iterations 1–4, and compare the last PCIe RX sample above 5% to the inter-node combine start. In report 26 that gap was 3.75–4.76 ms. The PCIe samples approximate the end of bulk transfer. The kernel still requires native completion and visibility, plus the current local combine event. Compare full iteration time as well.
 
 On the small numerical run, enable both return-copy and intra-node checks and confirm they pass on every rank. In that configuration `return_done_us` should appear alongside `combine_done_us`. The gather follows inter-node launch. Return-only runs continue to provide the valid counts to their consumers.
 
@@ -669,7 +669,7 @@ OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discove
 
 #### Checking the post-combine barrier against H800 report 27
 
-Update the Python worker and rebuild the native shared library on both nodes with `cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared -j4`. Use the report 27 launch arguments on both nodes. Each rank should finish the inter-node combine kernel before its native `phase=iteration_done` completes. The native log reports the remote and same-node waits as `peer_wait_us` and `local_wait_us`. The Python `combine_done_us` field measures the later same-node reader check-in.
+Update the Python worker and rebuild the native shared library on both nodes with `cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared -j4`. Use the report 27 launch arguments on both nodes. Each rank should finish the inter-node combine kernel before its native `phase=iteration_done` completes. The native log reports the remote and same-node waits as `peer_wait_us` and `local_wait_us`. When the Python reader gather runs, `combine_done_us` measures that later same-node check-in.
 
 For the performance comparison, use GPU 0 and iterations 1–4. Measure the last PCIe RX sample above 5% to inter-node combine start as in report 27, and compare full iteration time. Repeat the small two-node run with the return-copy, intra-node, RDMA-return and inter-node checks enabled to verify reuse across iterations.
 
@@ -1655,6 +1655,22 @@ Host verification used arm64 macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and
 ```bash
 cmake --build build/mock -j6
 ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
+### Reader completion after H800 report 77
+
+On node 0, GPU 0 in report 77, steady iterations 1–4 spent 2.20–2.63 ms inside the Python `intra-node-done` gather. The GPU gap from the end of inter-node combine to the start of the first down-output fill was 2.85–3.55 ms. Each local rank had already joined its final combine stream before publishing native `iteration_done`.
+
+Deploy `python/rdma_proxy_worker.py` and `python/rdma_return_exchange.py` together on both nodes. The native library used for report 77 already synchronizes dynamic routes at `iteration_done`. With the same unchecked 8,192-token launch, look for `local_completion=iteration_done` at startup and the absence of `combine_done_us` in the steady iterations. Compare the same GPU gap and full pipeline time against report 77. Run the small weighted check with projection, return and combine checks enabled to exercise the separate reader gather. The two-node timing and numerical comparison require Hopper and GPUDirect RDMA. [Weighted correctness command](#benchmark-metadata-backend)
+
+Host checks used arm64 macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and a Debug mock native build. The worker regressions cover changing and empty routes, final reset, failure of the native barrier and fallback for older workers.
+
+```bash
+cmake --build build/mock -j6
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 PYTHONPATH=tests/python /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest -q test_return_exchange_cleanup test_benchmark_routing_worker
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 

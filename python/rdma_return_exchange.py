@@ -76,12 +76,28 @@ class _CompletionWakeups:
         self.resources.close()
 
 
-def _needs_return_counts(options, settings):
+def _readers_done_at_iteration_done(options, post_combine_local_done):
+    # The split worker joins the inter-node stream, which waits on the local
+    # combine event, before publishing iteration_done. Checked runs keep the
+    # explicit reader barrier through return and combine validation.
+    return (post_combine_local_done
+            and not options.check_return_token_results
+            and not options.check_intra_node_combine
+            and not options.check_rdma_return_token_results
+            and not options.check_inter_node_combine
+            and not options.check_projections)
+
+
+def _completion_barriers(options, settings):
     # The return-only result exposes peer row counts. With combine, only
     # validation consumes them. Older local workers always enter this collective.
-    return (not options.intra_node_combine or options.check_return_token_results
-            or options.check_intra_node_combine
-            or not all(peer.get("optional_return_counts", False) for peer in settings))
+    needs_counts = (not options.intra_node_combine or options.check_return_token_results
+                    or options.check_intra_node_combine
+                    or not all(peer.get("optional_return_counts", False) for peer in settings))
+    # A worker missing the advertisement will enter the original local gather.
+    needs_combine_done = (options.intra_node_combine and
+                          not all(peer.get("readers_done_at_iteration_done", False) for peer in settings))
+    return needs_counts, needs_combine_done
 
 
 class ReturnExchange:
@@ -91,7 +107,8 @@ class ReturnExchange:
     event stay alive until native shutdown and the imports-closed barrier.
     """
 
-    def __init__(self, torch, library, handle, down, options, node, rank, device, iterations):
+    def __init__(self, torch, library, handle, down, options, node, rank, device, iterations, *,
+                 post_combine_local_done=False):
         startup_begin = time.monotonic()
 
         def trace_startup(message):
@@ -152,10 +169,11 @@ class ReturnExchange:
             settings = self.control.gather("configuration", {
                 "signature": signature, "device": device, "sources": sources, "completion_fifo": self.wakeups.path,
                 "optional_return_counts": True,
+                "readers_done_at_iteration_done": _readers_done_at_iteration_done(options, post_combine_local_done),
             })
             if any(item["signature"] != signature for item in settings):
                 raise ValueError("return layouts/options must match across local ranks")
-            self.needs_return_counts = _needs_return_counts(options, settings)
+            self.needs_return_counts, self.needs_combine_done = _completion_barriers(options, settings)
             paths = [item.get("completion_fifo") for item in settings]
             if all(paths):
                 self.wakeups.connect(paths)
@@ -234,6 +252,8 @@ class ReturnExchange:
                 # here, even if a worker is killed during the measured run.
                 self.wakeups.directory.cleanup()
             completion_mode = "fifo" if self.wakeups is not None else "poll"
+            if not self.needs_return_counts and not self.needs_combine_done:
+                completion_mode = "iteration_done"
             print(f"Return copies configured: receive_slots={len(self.received)} "
                   f"mode={'per-group' if options.return_token_results_per_group else 'whole-buffer'} "
                   f"stream=dedicated-nonblocking local_completion={completion_mode}; "

@@ -66,6 +66,7 @@ public:
     void run_iteration_step(uint64_t iteration);
     void run_iteration_payload(uint64_t iteration);
     void complete_iteration_step(uint64_t iteration);
+    bool local_iteration_done_enabled() const;
     void record_router_computation_end(uint64_t iteration, uintptr_t cuda_stream);
     float router_computation_elapsed_ms(uint64_t iteration);
     std::size_t router_computation_num_tokens() const;

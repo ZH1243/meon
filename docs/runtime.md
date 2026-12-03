@@ -986,6 +986,8 @@ At the end of a finite run, each GPU proxy writes its RDMA bandwidth summary to 
 
 Set `local_iteration_sync_enabled=true` to add a same-node GPU-proxy barrier at the iteration boundaries. With this enabled, the proxy first completes the existing same-GPU-index cross-node barrier, then marks its `iteration_start` / `iteration_done` slot in a POSIX shared-memory segment and polls the slots for every local GPU index on the node. When the worker runs inter-node combine, `rdma_proxy_run_iteration_payload` returns after the incoming and outgoing RDMA markers and any required receive visibility flush. After the final combine stream finishes, the worker calls `rdma_proxy_complete_iteration` to enter `iteration_done`. Callers using `rdma_proxy_run_iteration` execute both native phases in one call. Use the same `local_iteration_sync_run_id` for every proxy in one launch, and prefer a unique value per launch.
 
+Dynamic routing also enables the local `iteration_done` barrier. The worker queries the effective setting through `rdma_proxy_local_iteration_done_enabled`. With an older native library, it can establish this guarantee for dynamic routing and keeps the Python reader barrier for fixed routing. The return-copy startup line reports `local_completion=iteration_done` when all local workers agree to use the native post-combine barrier and return, combine and projection checks are off. That run can clear or reuse down outputs after the native barrier and local cleanup. [Return and combine ordering](architecture.md#return-reduce-and-retire) · [H800 report 77 comparison](development.md#reader-completion-after-h800-report-77)
+
 Set `num_iterations` to `0` for an indefinite loop. `completion_timeout_ms` bounds how long an iteration waits for completions before failing with per-QP progress details.
 
 ## Why Receive WRs Are Required
@@ -2208,7 +2210,7 @@ The kernel reduces 14 received plus two retained contributions in one launch;
 single-node mode reduces seven received plus one retained contribution.
 This stage sums already-weighted partials when enabled; reverse RDMA and final
 cross-node reduction are separate stages.
-Existing GEMM event timings exclude combine completion and its additional barrier,
+Existing GEMM event timings exclude combine completion and the wait for peer readers,
 although concurrent execution can affect down-GEMM performance.
 
 Run the standalone numerical/readiness test on Hopper from this repository:
@@ -2247,9 +2249,9 @@ polling without marking unfinished groups complete.
 The worker resets the prefix and all CTA slots to zero before proxy iteration
 preparation, and synchronizes this reset before allowing new work. The addresses
 remain stable across iterations. Embedders must finish all output consumers
-before the next iteration/reset or teardown. The worker already waits for combine
-completion and its same-node barrier; integrating reverse RDMA must also join
-those transfers before buffer reuse. Disabled mode allocates no output-ready flag
+before the next iteration/reset or teardown. The worker joins reverse RDMA and
+waits for local readers through the native post-combine barrier or the Python
+reader gather before buffer reuse. Disabled mode allocates no output-ready flag
 or slots and keeps its original work distribution.
 
 `--check-intra-node-combine` also checks that the final prefix equals

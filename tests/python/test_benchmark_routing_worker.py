@@ -624,7 +624,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 route_weights=None, kernel_options=prepared_options,
                 output_reset_policy="before-down", intra_node_combine=None, flops=2 * rows,
                 reset_start=clock, reset_end=clock, mapping_start=clock, gemm_start=clock, end=clock,
-                warmup=lambda: None,
+                warmup=lambda: None, finish_iteration=lambda: events.append(("snapshot-down-rows", rows)),
                 configure_cpu_scatter=configure_scatter,
                 wait_cpu_scatter_ready=lambda epoch: events.append(("wait-scatter", epoch)),
             )
@@ -689,6 +689,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 reserve.assert_called_once()
                 for epoch, rows in enumerate(rows_per_epoch):
                     start = events.index(("install", epoch))
+                    if epoch + 1 < len(rows_per_epoch):
+                        snapshot = events.index(("snapshot-down-rows", rows))
+                        self.assertLess(events.index(("down", rows)), snapshot)
+                        if native_returns:
+                            self.assertLess(events.index(("intra-node-done", epoch)), snapshot)
+                        self.assertLess(snapshot, events.index(("install", epoch + 1)))
                     if native_returns and epoch:
                         map_start = events.index(("start-maps", epoch))
                         down = events.index(("down", rows))

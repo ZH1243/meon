@@ -1660,25 +1660,32 @@ stages (including reset, excluding gaps between stages). Down FLOPs are
 `2 * meaningful_routes * activated_width * token_dimension`. Cold compilation
 can inflate initial event timings; use later iterations for performance analysis.
 
-`--down-output-reset=before-down` is the default: the per-source output clears
-run between up and down on the compute stream. To move these clears to the
-iteration tail, append `--down-output-reset=end-of-iteration` to the existing
-single-node command, or to both node commands. This is a Python worker setting;
-it requires `--down-projection2` and does not require a native or QuACK rebuild.
-The down outputs are separate allocations from the up inputs and intermediate
-output. Only those down destinations move; wave counters and readiness resets
-retain their existing ordering.
+With `--local-gpu-combine`, warmup zeros the full allocations once. After a
+down GEMM, each source has a compact prefix of `r` distinct input rows that
+received contributions on this GPU. Multiple experts can add to the same row.
+The reset skips empty sources. For each nonempty source it clears one contiguous
+prefix of `r * token_dimension` elements in row-major layout, or
+`r * ceil(token_dimension / down_tile_n) * down_tile_n` elements in
+N-tile-major layout. Consecutive N tiles start `r * down_tile_n` elements
+apart. Clearing everything the last GEMM wrote keeps a larger future prefix
+ready for additive stores, even across an empty iteration.
 
-The tail policy clears once after warmup to initialize the first iteration.
-Each successful measured iteration then clears after outgoing/incoming returns,
-local and inter-node combine, reuse barriers, and enabled numerical checks have
-finished reading the outputs. It waits for the reset event on the compute
-stream before proceeding, including after the final iteration. Thus it removes
-the zeroing gap between up and down, but does not overlap reset with the next
-up GEMM or eliminate the reset cost. It adds no device-wide synchronization.
-`reset_ms` uses its own start/end events under both policies;
-`up_plus_down_ms` and the complete pipeline timing still include one reset per
-measured iteration. Projection checks remain outside pipeline timing.
+`--down-output-reset=before-down` (the default) clears the previous writer's
+prefixes between up and down on the compute stream. The worker saves the counts
+before a routing refresh can overwrite them. With
+`--down-output-reset=end-of-iteration`, the worker clears the current writer's
+prefixes after return copies, local and inter-node combine, reader barriers and
+enabled numerical checks. The tail policy also clears warmup's synthetic writes
+before the first measured iteration and performs the final iteration's reset.
+Threaded CPU scatter already publishes the counts on the host. GPU scatter with
+returns reuses the host copy made for returns. GPU scatter without returns
+reads the per-source count vector after down completes.
+
+Both placements are Python worker settings for `--down-projection2`. The tail
+policy waits for its reset event before the next iteration.
+`reset_ms` measures the clears on the compute stream.
+`up_plus_down_ms` and complete pipeline time include them. Projection checks
+run outside pipeline timing.
 
 For remote validation, first run the existing command with
 `--down-output-reset=end-of-iteration --check-projections` for at least three

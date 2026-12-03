@@ -753,8 +753,8 @@ def add_down_arguments(parser):
     parser.add_argument("--down-projection2", action="store_true")
     parser.add_argument(
         "--down-output-reset", choices=("before-down", "end-of-iteration"), default="before-down",
-        help="when to zero down outputs: before down GEMM (default), or after all iteration "
-             "consumers and checks; end-of-iteration still includes reset in pipeline timing",
+        help="zero down outputs before down GEMM (default) or after all iteration consumers and checks. "
+             "Local GPU combine clears the written rows per source. Both placements include reset in pipeline timing.",
     )
     parser.add_argument(
         "--down-sm-count", type=int, default=None,
@@ -1188,6 +1188,9 @@ class DownProjectionRunner:
         hidden, output_dim = args.hidden, args.output_dim
         self.combine = options.local_gpu_combine
         self.output_reset_policy = options.down_output_reset
+        # Refreshed combine runners reuse the same destinations. Keep the last
+        # writer's counts independently of the next native scatter lookup.
+        self._written_output_rows = previous._written_output_rows if self.combine and previous is not None else None
         self.cpu_scatter = options.cpu_scatter_preparation and routes > 0
         self.cpu_scatter_publication = options.cpu_scatter_publication or "deferred"
         self.cpu_scatter_metadata = None
@@ -1392,14 +1395,15 @@ class DownProjectionRunner:
     def warmup(self):
         """Initialize the down CUDA path before any readiness-gated up launch."""
         torch = self.up.torch
+        self.reset_outputs()
         if isinstance(self.inputs, EmptyDownInputs):
-            self.reset_outputs()
+            if self.combine:
+                self._written_output_rows = [0] * len(self.registered_outputs)
             torch.cuda.synchronize(self.up.cuda_device_id)
             return
         print(f"[gpu={self.up.cuda_device_id}] DownGEMM warming up before concurrent iterations", flush=True)
         with torch.inference_mode():
             self.up.output.zero_()
-            self.inputs.zero_up_output()
             if self.combine:
                 # Exercise the full mapping path without reading the unpublished
                 # live table. One synthetic batch covers all routes; remaining
@@ -1425,10 +1429,11 @@ class DownProjectionRunner:
             self.launch_gemm()
             for event in (self.reset_start, self.reset_end, self.mapping_start, self.gemm_start, self.end):
                 event.record()
+            # The full clear above initialized even rows first used by a later
+            # route. Warmup itself wrote the synthetic mapping's compact prefixes.
+            self._written_output_rows = self.combine_valid_rows.tolist() if self.combine else None
             if self.output_reset_policy == "end-of-iteration":
-                # Warmup leaves additive results in the destinations. Establish
-                # zeros for the first measured iteration before dropping its reset.
-                self.reset_outputs()
+                self.reset_outputs(self._written_output_rows)
         torch.cuda.synchronize(self.up.cuda_device_id)
         print(f"[gpu={self.up.cuda_device_id}] DownGEMM warmup complete", flush=True)
 
@@ -1554,27 +1559,43 @@ class DownProjectionRunner:
                                * self.up.output.element_size())
         self.inputs.scatter_row_addresses.copy_(addresses)
 
-    def reset_outputs(self):
-        """Clear only down destinations on the caller's stream, with independent timing."""
+    def reset_outputs(self, written_rows=None):
+        """Clear the last writer's compact prefixes, or initialize the full destinations."""
         with self.up.torch.inference_mode():
             self.reset_start.record()
-            if self.inputs is None:
-                # The deferred path owns fixed, full-capacity scatter destinations.
+            if written_rows is not None:
+                for source, output in enumerate(self.registered_outputs):
+                    rows = written_rows[source]
+                    if rows:
+                        # All N tiles are packed at the live-row stride. Include
+                        # the physical width of the last tile, including padding.
+                        physical_width = output.numel() // self.combine_rows
+                        output.view(-1).narrow(0, 0, rows * physical_width).zero_()
+            elif self.combine:
+                # Initialize the full allocations, including rows first used by a later route.
                 for output in self.registered_outputs:
                     output.zero_()
             else:
                 self.inputs.zero_up_output()
             self.reset_end.record()
 
-    def finish_iteration(self):
-        """Reset after all output readers/checks have joined the caller's stream.
+    def _completed_output_rows(self):
+        if not self.routes:
+            return [0] * len(self.registered_outputs)
+        if self.cpu_scatter_counts is not None:
+            return self.cpu_scatter_counts.tolist()
+        if self.return_exchange is not None:
+            # publish_counts queued this copy before recording end.
+            self.end.synchronize()
+            return self.return_exchange.rows_host.tolist()
+        return self.combine_valid_rows.tolist()
 
-        Return copies, combine streams, peer validation and projection checks
-        must finish before this call. The scoped wait charges this reset to the
-        completed iteration and leaves the destinations ready for the next one.
-        """
+    def finish_iteration(self):
+        """Save this writer's compact row counts and apply the configured tail reset."""
+        if self.combine:
+            self._written_output_rows = self._completed_output_rows()
         if self.output_reset_policy == "end-of-iteration":
-            self.reset_outputs()
+            self.reset_outputs(self._written_output_rows)
             self.reset_end.synchronize()
 
     def launch(self, wait_for_metadata=None, wait_for_wave_schedule=None, before_combine=None):
@@ -1583,7 +1604,10 @@ class DownProjectionRunner:
         with self.up.torch.inference_mode():
             if self.output_reset_policy == "before-down":
                 self._log_combine_startup("reset begin")
-                self.reset_outputs()
+                self.reset_outputs(self._written_output_rows)
+                # A caller can launch again without finish_iteration. In that
+                # case the footprint of this new write is unknown.
+                self._written_output_rows = None
             self.mapping_start.record()
             self.finish_wave_schedule(wait_for_metadata)
             if wait_for_wave_schedule is not None:
@@ -1623,10 +1647,9 @@ class DownProjectionRunner:
     def collected_combine_outputs(self):
         """Return one row-major valid tensor per source for inspection/testing.
 
-        Synchronizes this runner's last launch. The timed path uses device-side
-        counts and packed buffers directly, without this host count readback.
-        QuACK's generic collected_up_output assumes capacity-based tile strides
-        and must not be used for these dynamically packed combine outputs.
+        Synchronizes this runner's last launch and reconstructs the rows using
+        each source's live N-tile stride. QuACK's generic collected_up_output
+        assumes capacity-based tile strides.
         """
         if not self.combine:
             raise ValueError("combine outputs require --local-gpu-combine")
@@ -2868,6 +2891,11 @@ def run_proxy_with_concurrent_kernel(
                 combine.finish()
                 # No rank may overwrite returned buffers while a peer still combines or validates.
                 return_exchange.gather_completion("intra-node-done", iteration)
+            if (down is not None and down.combine and down.output_reset_policy == "before-down"
+                    and iteration + 1 < num_iterations.value):
+                # Snapshot the completed writer before the next route can publish
+                # new counts into the same host tensor. Its clear stays before down.
+                down.finish_iteration()
             # Snapshot existing completion joins before projection validation;
             # append the optional tail reset separately without hiding its cost.
             # Return/combine check flags must also be disabled for performance runs.

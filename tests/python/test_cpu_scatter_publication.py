@@ -65,6 +65,84 @@ class MetadataSlabTests(unittest.TestCase):
             raise unittest.SkipTest("PyTorch is not installed")
         cls.torch = torch
 
+    def test_compact_resets_across_refreshed_routes(self):
+        torch = self.torch
+        capacity, width, tile = 6, 7, 4
+        up = SimpleNamespace(torch=torch, cuda_device_id=0, device_capacity=9, source_pairs=[(0, 0), (1, 0)],
+                             x_buffers=[torch.empty(capacity, width) for _ in range(2)],
+                             output=torch.empty(24, 4), weights=torch.empty(1, width, 4),
+                             gemm_dimension=4, tile_n=4, max_swizzle_size=1, weight_storage=None)
+        lookup = SimpleNamespace(counts=torch.zeros(2, dtype=torch.int64), inverse=None)
+
+        def prepare(args, a, weights, counts, *, output_buffers, scatter_row_addresses):
+            return SimpleNamespace(output_buffers=lambda: output_buffers, scatter_row_addresses=scatter_row_addresses)
+
+        parser = argparse.ArgumentParser()
+        worker.add_down_arguments(parser)
+        pregather = mock.Mock(prepare_grouped_inputs=prepare)
+        with mock.patch.dict(sys.modules, {"run": SimpleNamespace(hopper_pregather_gemm=pregather),
+                                           "quack.gemm": mock.Mock()}), \
+                mock.patch.object(torch.cuda, "Event"), mock.patch.object(torch.cuda, "synchronize"):
+            for tiled in (False, True):
+                for policy in ("before-down", "end-of-iteration"):
+                    with self.subTest(tiled=tiled, policy=policy):
+                        options = parser.parse_args(["--local-gpu-combine", "--cpu-scatter-preparation",
+                                                     "--cpu-scatter-publication=threaded", f"--down-tile-n={tile}",
+                                                     f"--down-output-reset={policy}"])
+                        options.down_n_tile_major_output = tiled
+                        stride = 8 if tiled else width  # Two N tiles including the padded column.
+                        down = worker.DownProjectionRunner(torch, up, [0], options)
+                        buffers = down.output_buffers()
+                        for buffer in buffers:
+                            buffer.fill_(91)
+                        down.warmup()  # Cold empty route must initialize untouched capacity for later growth.
+                        for buffer in buffers:
+                            self.assertFalse(buffer.any())
+                            buffer.view(-1)[-stride:].fill_(91)  # This row is never routed.
+
+                        for live in ([2, 0], [1, 4], [0, 0], [5, 2]):
+                            # The next native lookup can replace the shared counts before runner construction.
+                            lookup.counts.copy_(torch.tensor(live))
+                            down = worker.DownProjectionRunner(torch, up, [2 * sum(live)], options, previous=down,
+                                                               kernel_options=down.kernel_options, async_scatter=lookup)
+
+                            def reduce():
+                                for buffer, rows in zip(buffers, live):
+                                    self.assertFalse(buffer.view(-1)[:-stride].any())
+                                    buffer.view(-1)[:rows * stride].add_(3)
+                            down.launch_gemm = reduce
+                            down.launch()
+                            for buffer, rows in zip(buffers, live):
+                                self.assertTrue((buffer.view(-1)[:rows * stride] == 3).all())
+                            down.finish_iteration()
+                            for buffer, rows in zip(buffers, live):
+                                expected = torch.zeros_like(buffer).view(-1)
+                                expected[-stride:] = 91
+                                if policy == "before-down":
+                                    expected[:rows * stride] = 3
+                                torch.testing.assert_close(buffer.view(-1), expected)
+
+    def test_tail_reset_uses_per_source_physical_prefixes(self):
+        torch = self.torch
+        counts = torch.tensor([0, 1, 4, 5])
+        for source in ("cpu_scatter", "return_copy", "device_counts"):
+            with self.subTest(source=source):
+                down = worker.DownProjectionRunner.__new__(worker.DownProjectionRunner)
+                down.combine, down.routes, down.combine_rows = True, 20, 5
+                down.up = SimpleNamespace(torch=torch)
+                down.registered_outputs = [torch.full((2, 20), 17.) for _ in range(4)]
+                down.cpu_scatter_counts = counts if source == "cpu_scatter" else None
+                down.return_exchange = SimpleNamespace(rows_host=counts) if source != "device_counts" else None
+                down.combine_valid_rows = counts if source == "device_counts" else None
+                down.output_reset_policy = "end-of-iteration"
+                down.reset_start, down.reset_end, down.end = mock.Mock(), mock.Mock(), mock.Mock()
+                down.finish_iteration()
+                for buf, rows in zip(down.registered_outputs, counts.tolist()):
+                    self.assertFalse(buf.view(-1)[:rows * 8].any())
+                    self.assertTrue((buf.view(-1)[rows * 8:] == 17).all())
+                self.assertEqual(down.end.synchronize.call_count, int(source == "return_copy"))
+                down.reset_end.synchronize.assert_called_once_with()
+
     def test_async_lookup_publishes_host_counts_to_return_owner(self):
         torch = self.torch
         for checked in (False, True):
@@ -606,10 +684,12 @@ class MetadataDependencyTests(unittest.TestCase):
             runner.up = SimpleNamespace(torch=SimpleNamespace(inference_mode=nullcontext))
             runner._log_combine_startup = lambda message: None
             runner.output_reset_policy = "before-down"
+            runner._written_output_rows = None
             runner.reset_start, runner.reset_end = event("reset"), event("reset-end")
             runner.mapping_start = event("mapping")
             runner.gemm_start, runner.end = event("gemm"), event("done")
-            runner.inputs = SimpleNamespace(zero_up_output=lambda: events.append("zero"))
+            runner.inputs = SimpleNamespace()
+            runner.registered_outputs = [SimpleNamespace(zero_=lambda: events.append("zero"))]
             runner.combine, runner.cpu_scatter = True, True
             runner.route_weights = object()  # Deferred weighted metadata is retained.
             runner.return_exchange = SimpleNamespace(publish_counts=lambda: events.append("counts"))

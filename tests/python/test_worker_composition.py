@@ -379,19 +379,20 @@ class CompositionCudaTests(unittest.TestCase):
         # Keep the warmup runner as an independent GPU producer of reference
         # addresses. Only the refreshed runner consumes the threaded upload.
         reference_down = down
+
+        def make_combine(runner):
+            return FinalCombine(compact, indices, input_rows, hidden, tile_n=tile_n, num_ctas=2,
+                                register_prefetch=True, ready_groups=runner.inputs.ready_groups)
+
+        combine = make_combine(down)
+        combine()  # Warm the real callable before any waiting kernel is launched.
+        torch.cuda.synchronize()
+        down.finish_iteration()
         if preparation == "threaded" and not defer_wave_schedule:
             down = worker.DownProjectionRunner(torch, up, expert_counts, options,
                                                trace_configure=configure_trace, previous=reference_down,
                                                kernel_options=reference_down.kernel_options)
-        combine = FinalCombine(compact, indices, input_rows, hidden, tile_n=tile_n, num_ctas=2,
-                               register_prefetch=True, ready_groups=down.inputs.ready_groups)
-        # The initial down launch published the warmup prefix on the original runner.
-        if down is not reference_down:
-            with torch.inference_mode():
-                down.inputs.ready_groups.copy_(reference_down.inputs.ready_groups)
-        combine()  # Warm the real callable before any waiting kernel is launched.
-        torch.cuda.synchronize()
-        down.finish_iteration()
+            combine = make_combine(down)
         producer, publication, consumer = torch.cuda.Stream(), torch.cuda.Stream(), torch.cuda.Stream()
         pinned_table = table.cpu().pin_memory()
         pinned_counts = [torch.tensor([end], dtype=torch.int32, pin_memory=True)
@@ -550,8 +551,7 @@ class CompositionCudaTests(unittest.TestCase):
             if defer_wave_schedule:
                 # FinalCombine captures the ready-prefix pointer at construction.
                 # Each refreshed down runner owns a fresh GPU workspace.
-                combine = FinalCombine(compact, indices, input_rows, hidden, tile_n=tile_n, num_ctas=2,
-                                       register_prefetch=True, ready_groups=down.inputs.ready_groups)
+                combine = make_combine(down)
                 with torch.inference_mode():
                     combine.output.fill_(float("nan"))
                 consumer.wait_stream(torch.cuda.current_stream())

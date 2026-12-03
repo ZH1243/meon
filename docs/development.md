@@ -1644,6 +1644,20 @@ ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
+### Clearing compact down outputs on Hopper
+
+In H800 report 75, all 16 BF16 fills after inter-node combine on node 0, GPU 0 cleared 112 MiB each. That is 1.75 GiB per computing GPU per iteration. From the start of the first fill to the end of the last, the four steady iterations took 0.622–0.625 ms. For this shape the compact reset writes 14,336 bytes per distinct source token that reached the computing GPU. Each nonempty source still has its own fill.
+
+For the two-host check, deploy the updated Python worker on both nodes and run the small weighted projection and combine check. Then profile the original 8,192-token command with the same seeds and arguments. Compare the steady BF16 fill kernels after inter-node combine, logged `reset_ms` and complete pipeline time. The hardware timing and two-node numerical check require H800 and GPUDirect RDMA. [Weighted correctness command](#benchmark-metadata-backend)
+
+Host verification used arm64 macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and a Debug mock build. The Python suite passed 166 tests and the native suite passed 49, with eight skips in each suite. The CPU regression uses changing and empty routes, an unused row filled with a sentinel, and both reset placements in row-major and N-tile-major layouts.
+
+```bash
+cmake --build build/mock -j6
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
 ## Pooled up GEMM on H200
 
 Use eight H200s per host. Start in the Meon checkout with the GPU/NIC maps and CUDA 12.9 environment from the [Hopper quick start](#hopper-h100-quick-start). The paired runs use one build and QuACK checkout. The pooled reference was inspected at QuACK revision `05e4efc4bb70fed084b3e2f8488f3ed316b1838b`. Run this setup on each host.

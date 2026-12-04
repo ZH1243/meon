@@ -76,6 +76,7 @@ public:
     float router_computation_elapsed_ms(uint64_t iteration);
     std::size_t router_computation_num_tokens() const;
     void reserve_threaded_cpu_scatter(std::size_t address_columns);
+    bool reserve_benchmark_compute();
     std::size_t down_wave_capacity_words(const DownWaveGeometry& geometry) const;
     void configure_down_wave_schedule(const DownWaveGeometry& geometry, uintptr_t slab, uint64_t words);
     DownWaveLayout start_down_wave_schedule(uint64_t iteration, const uint64_t* counts, uint64_t num_experts);
@@ -521,6 +522,7 @@ private:
     std::unique_ptr<IterationRouting> iteration_routing_;
     std::unique_ptr<RouterRouting> iteration_source_;
     std::optional<uint64_t> routing_iteration_;
+    bool benchmark_compute_reserved_{false};
     struct SplitBenchmarkReceive {
         // The coordinator joins the last transport reader before the next install.
         std::vector<int32_t> indices;

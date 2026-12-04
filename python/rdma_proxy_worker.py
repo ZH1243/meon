@@ -353,6 +353,7 @@ class GroupedGemmRunner:
         routing_extents: tuple[int, int] | None = None,
         prepared_up_gemm: bool | None = None,
         save_preact: bool = False,
+        initial_assignment_rows: int | None = None,
     ) -> None:
         validate_up_sm_count(sm_count, cluster_m)
         self.torch = torch_module
@@ -478,7 +479,9 @@ class GroupedGemmRunner:
         if self.gated:
             self.weights = self.weights.transpose(1, 2)
         self.weights.mul_(1.0 / math.sqrt(hidden_dimension))
-        # Dynamic routing sizes the first allocation in bind_routing, just like later growth.
+        if initial_assignment_rows is not None:
+            # A single M tile for compute-only warmup. No exchange slot is read.
+            routing_extents = (1, clusters_n // group_size)
         initial_output_rows = len(x_buffers) * first_a_idx.numel() if routing_extents is None else 0
         self.output_storage = torch_module.empty(
             (initial_output_rows, output_dimension),
@@ -515,6 +518,12 @@ class GroupedGemmRunner:
         self.ready_rows = ready_rows
         self.index_storage = self.a_idx
         self.table_storage = work_table
+        if initial_assignment_rows is not None:
+            sources = len(x_buffers)
+            # Round 1.5 times the balanced load up to whole per-source prefixes.
+            per_source = (3 * initial_assignment_rows + 2 * sources - 1) // (2 * sources)
+            reserve_rows = sources * min(first_a_idx.numel(), max(1, per_source))
+            self.output_storage, self.preact_storage = self._reserve_activations(reserve_rows, sources)
         self._source_index_rows = None  # Fixed routes use the full registered buffers.
         if self.x_pool is not None:
             self.pooled_index_storage = self.pooled_a_idx
@@ -587,6 +596,35 @@ class GroupedGemmRunner:
             return None
         return self.torch.stack(self.route_weights)
 
+    def _allocate_activations(self, rows):
+        output = self.output_storage.new_empty((rows, self.output_storage.shape[1]))
+        preact = output.new_empty((rows, self.gemm_dimension)) if self.save_preact else None
+        return output, preact
+
+    def _reserve_activations(self, preferred, required):
+        try:
+            return self._allocate_activations(preferred)
+        except self.torch.cuda.OutOfMemoryError:
+            if preferred == required:
+                raise
+        # Release the failed pair before retrying at the required live extent.
+        return self._allocate_activations(required)
+
+    def warmup_pooled(self):
+        """Resolve the real QuACK plan with one already-published, local compute tile."""
+        table = self.pooled_work_table
+        rows = min(self.cta_tile_m, self.output.shape[0])
+        self.x_pool[0].zero_()
+        self.pooled_a_idx[:rows].zero_()
+        table.zero_()
+        table[:, 2].fill_(rows)
+        groups = len(table)
+        tiles = math.ceil(self.gemm_dimension / self.tile_n)
+        table[:, 3].copy_(self.torch.arange(groups, device=table.device, dtype=table.dtype) * (tiles // groups))
+        self.ready_rows.fill_(groups)
+        self.launch()
+        return rows
+
     def bind_routing(self, source_index_rows, table_rows, *, timed=None):
         """Bind QuACK to live prefixes. Padding is storage, never scheduler work."""
         max_source_rows = self.index_storage[0].numel()
@@ -600,15 +638,10 @@ class GroupedGemmRunner:
             # Reserve one extra row per four live rows in each source.
             spare_per_source = (source_index_rows + 3) // 4
             capacity_rows = min(source_index_rows + spare_per_source, max_source_rows) * source_count
-            try:
-                storage = storage.new_empty((capacity_rows, storage.shape[1]))
-            except self.torch.cuda.OutOfMemoryError:
-                if capacity_rows == output_rows:
-                    raise
-                storage = storage.new_empty((output_rows, storage.shape[1]))
+            storage, self.preact_storage = self._reserve_activations(capacity_rows, output_rows)
 
         if self.save_preact:
-            if self.preact_storage is None or storage is not self.output_storage:
+            if self.preact_storage is None:
                 self.preact_storage = storage.new_empty((storage.shape[0], self.gemm_dimension))
             self.saved_h = self.preact_storage[:output_rows]
         pooled = self.x_pool is not None
@@ -2432,6 +2465,15 @@ def run_proxy_with_concurrent_kernel(
         routing_times_ns = []
         benchmark_timings = []
         extents = None
+        reserve_first = getattr(benchmark_metadata, "reserve_first_compute", None)
+        first_reserved = bool(reserve_first and reserve_first(
+            getattr(down_options, "benchmark_prepare_first_iteration", True) and capacity == 9
+            and down_options.pooled_up_gemm and activation == "swiglu"
+            and (not down_options.down_projection2 or
+                 (down_options.local_gpu_combine and down_options.cpu_scatter_preparation
+                  and down_options.cpu_scatter_publication == "threaded"
+                  and down_options.down_gather_table_publish_ready))))
+        refresh_compute = dynamic and (num_iterations.value > 1 or first_reserved)
         if dynamic:
             if (down_options.down_projection2 and down_options.cpu_scatter_preparation
                     and down_options.cpu_scatter_publication == "threaded"):
@@ -2442,8 +2484,9 @@ def run_proxy_with_concurrent_kernel(
                     reserve.restype = ctypes.c_int
                     columns = 2 if down_options.down_n_tile_major_output else 1
                     require_proxy_success(library, reserve(handle, columns), "reserving threaded CPU scatter staging")
-            extents, elapsed = prepare_epoch(0)
-            routing_times_ns.append(elapsed)
+            if not first_reserved:
+                extents, elapsed = prepare_epoch(0)
+                routing_times_ns.append(elapsed)
         grouped_gemm = GroupedGemmRunner(
             torch,
             device_buffers,
@@ -2460,6 +2503,7 @@ def run_proxy_with_concurrent_kernel(
             quack_root=quack_root,
             sm_count=up_sm_count,
             routing_extents=extents,
+            initial_assignment_rows=benchmark_metadata.config.num_tokens * 8 if first_reserved else None,
             prepared_up_gemm=prepared_up_gemm,
             **({"save_preact": True} if backward_enabled else {}),
         )
@@ -2473,35 +2517,42 @@ def run_proxy_with_concurrent_kernel(
             require_proxy_success(library, fn(handle, iteration, *args), f"{name} for iteration {iteration}")
 
         computation_tokens = ctypes.c_uint64()
-        require_proxy_success(
-            library,
-            library.rdma_proxy_get_computation_num_tokens(
-                handle, ctypes.byref(computation_tokens)
-            ),
-            "querying GroupedGEMM routed-token count",
-        )
+        kernel_stream = torch.cuda.Stream(device=cuda_device_id)
+        if first_reserved:
+            kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
+            with torch.cuda.stream(kernel_stream), torch.cuda.nvtx.range("meon/setup/up_gemm_warmup"):
+                warmup_rows = grouped_gemm.warmup_pooled()
+        else:
+            require_proxy_success(
+                library, library.rdma_proxy_get_computation_num_tokens(handle, ctypes.byref(computation_tokens)),
+                "querying GroupedGEMM routed-token count")
         if computation_tokens.value == 0 and not dynamic:
             raise RuntimeError("GroupedGEMM has zero meaningful routed tokens")
         hidden_dimension = int(grouped_gemm.x_buffers[0].shape[1])
-        kernel_stream = torch.cuda.Stream(device=cuda_device_id)
         down = None
         if down_options.down_projection2:
-            counts = get_expert_counts(library, handle)
-            if sum(counts) != computation_tokens.value:
-                raise RuntimeError("per-expert counts disagree with total routed rows")
+            if first_reserved:
+                counts = [warmup_rows] + [0] * (len(grouped_gemm.weights) - 1)
+            else:
+                counts = get_expert_counts(library, handle)
+                if sum(counts) != computation_tokens.value:
+                    raise RuntimeError("per-expert counts disagree with total routed rows")
             if down_options.trace_down_ready or down_options.return_token_results:
                 trace = DownReadyTrace(library, handle)
             down = DownProjectionRunner(
                 torch, grouped_gemm, counts, down_options,
                 trace_configure=trace.configure if trace is not None else None,
-                reuse_identity_indices=dynamic and num_iterations.value > 1)
-            if dynamic and num_iterations.value > 1:
+                reuse_identity_indices=refresh_compute)
+            if refresh_compute:
                 from down_wave_schedule import DownWaveSchedule
                 down_schedule = DownWaveSchedule.reserve_if_supported(
                     torch, library, handle, grouped_gemm, down_options, partial(require_proxy_success, library))
             with torch.cuda.stream(kernel_stream):
                 down.warmup()
-            if down.cpu_scatter:
+                if first_reserved and backward is not None:
+                    with torch.cuda.nvtx.range("meon/setup/backward_warmup"):
+                        backward.warmup(down)
+            if down.cpu_scatter and not first_reserved:
                 down.configure_cpu_scatter(library, handle)
             if down_options.return_token_results:
                 from rdma_return_exchange import ReturnExchange
@@ -2510,7 +2561,7 @@ def run_proxy_with_concurrent_kernel(
                     node_rank, local_gpu_index, cuda_device_id, num_iterations.value,
                     post_combine_local_done=(complete_iteration is not None and
                                              local_iteration_done_enabled(library, handle, dynamic)))
-            if dynamic and num_iterations.value > 1:
+            if refresh_compute:
                 async_scatter = AsyncScatterLookup.reserve_if_supported(library, down, down_options, return_exchange)
             if return_exchange is not None and down_options.intra_node_combine:
                 from intra_node_combine import IntraNodeCombine
@@ -2524,20 +2575,28 @@ def run_proxy_with_concurrent_kernel(
                     print(f"[gpu={cuda_device_id}] Intra-node combine setup/compilation begin",
                           flush=True)
                 down.intra_node_combine = IntraNodeCombine(
-                    return_exchange, down_options, dynamic_capacity=down.combine_rows if dynamic else None)
+                    return_exchange, down_options, dynamic_capacity=down.combine_rows if dynamic else None,
+                    defer_routes=first_reserved)
                 if down_options.inter_node_combine:
                     from inter_node_combine import InterNodeCombine
                     if down_options.trace_down_ready:
                         print(f"[gpu={cuda_device_id}] Inter-node combine setup/compilation begin",
                               flush=True)
                     down.intra_node_combine.inter_node_combine = InterNodeCombine(
-                        down.intra_node_combine, down_options)
-            if (down_options.check_projections and down.route_weights is not None
+                        down.intra_node_combine, down_options, defer_routes=first_reserved)
+            if (not first_reserved and down_options.check_projections and down.route_weights is not None
                     and return_exchange is not None):
                 from projection_validation import configure_original_reference
                 configure_original_reference(
                     grouped_gemm, down, library, handle, return_exchange,
                     num_experts=num_experts)
+        if first_reserved:
+            # Retire all warmup reads and restore the prefix before any rank can forward.
+            torch.cuda.synchronize(cuda_device_id)
+            grouped_gemm.ready_rows.zero_()
+            torch.cuda.current_stream(cuda_device_id).synchronize()
+            print(f"Benchmark compute prepared before route 0: output_capacity_rows={grouped_gemm.output_storage.shape[0]}",
+                  flush=True)
         iteration_throughputs = []
         pipeline_timings: list[tuple[int, float]] = []
         down_timings = []
@@ -2568,9 +2627,13 @@ def run_proxy_with_concurrent_kernel(
 
         bind_native = getattr(library, "rdma_proxy_bind_native_local_publication", None)
         query_native = getattr(library, "rdma_proxy_get_native_local_publication", None)
-        use_native_publication = (can_launch_early and prepare_local is not None and num_iterations.value > 1
+        use_native_publication = (can_launch_early and prepare_local is not None and refresh_compute
                                   and getattr(benchmark_metadata, "device_indices", None) is not None
                                   and bind_native is not None and query_native is not None)
+        if first_reserved:
+            # A missing runner capability on one rank must disable the split
+            # handoff on every peer before their first exchange.
+            use_native_publication = all(benchmark_metadata._all(use_native_publication))
 
         def bind_publication_storage():
             scatter, size = None, 0
@@ -2592,7 +2655,7 @@ def run_proxy_with_concurrent_kernel(
             bind_native.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(CpuScatterConfig), ctypes.c_size_t]
             query_native.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32)]
             bind_native.restype = query_native.restype = ctypes.c_int
-            use_native_publication = publication_state(0) == LOCAL_UNBOUND
+            use_native_publication = first_reserved or publication_state(0) == LOCAL_UNBOUND
             if use_native_publication:
                 bind_publication_storage()
         early_metadata = use_native_publication and getattr(benchmark_metadata, "supports_metadata_before_staging", False)
@@ -2768,7 +2831,8 @@ def run_proxy_with_concurrent_kernel(
             bind_request = binding_job = None
             start_barrier = None
             native_requested = grew_slab = False
-            if dynamic and iteration:
+            refresh_route = dynamic and (iteration != 0 or first_reserved)
+            if refresh_route:
                 # All GPU and peer readers of the previous generation have retired.
                 # Finish Python's optional checks before the native thread reuses A_idx.
                 torch.cuda.synchronize(cuda_device_id)
@@ -2858,7 +2922,7 @@ def run_proxy_with_concurrent_kernel(
                     torch.cuda.synchronize(cuda_device_id)
 
             def log_startup(message):
-                if iteration == 0 and down is not None and down.combine:
+                if iteration == 0 and not first_reserved and down is not None and down.combine:
                     print(f"[gpu={cuda_device_id}] iteration=0: {message}", flush=True)
 
             if early_up_iteration is None and down is not None and down.intra_node_combine is not None:
@@ -2897,7 +2961,7 @@ def run_proxy_with_concurrent_kernel(
                 with torch.cuda.stream(kernel_stream):
                     if early_up_iteration is not None and down is not None and down.intra_node_combine is not None:
                         down.intra_node_combine.prepare_iteration(stream=kernel_stream)
-                    async_returns = iteration != 0 and return_maps is not None
+                    async_returns = refresh_route and return_maps is not None
                     if down is not None:
                         needs_metadata_wait = (down.cpu_scatter and
                                                down.cpu_scatter_publication in ("deferred", "threaded"))
@@ -2963,9 +3027,9 @@ def run_proxy_with_concurrent_kernel(
             # Return/combine check flags must also be disabled for performance runs.
             if benchmark_metadata is not None and routing_stats is None:
                 # Empty and inactive split routes finish their ordinary payload before reporting.
-                routing_stats = format_split_stats() if early_metadata and iteration else benchmark_metadata.last_stats
+                routing_stats = format_split_stats() if early_metadata and refresh_route else benchmark_metadata.last_stats
             pipeline_ms = (time.perf_counter_ns() - pipeline_started_ns - reference_setup_ns) / 1e6
-            if dynamic and iteration == 0:
+            if dynamic and iteration == 0 and not first_reserved:
                 pipeline_ms += routing_times_ns[0] / 1e6
             if down_options.check_projections:
                 from projection_validation import check_projections
@@ -3073,7 +3137,7 @@ def run_proxy_with_concurrent_kernel(
             print("Benchmark routing elapsed_us covers generation through installation or staging release. "
                   "reuse_barrier_us measures the peer or Gloo wait before submission. exchange_staging_us "
                   "includes the native graph launch barrier. r_ready_to_up_submit_us covers route readiness "
-                  "through host return from up-GEMM submission, including compute setup in iteration zero.",
+                  "through host return from up-GEMM submission.",
                   flush=True)
             for iteration, (stats, submitted) in enumerate(benchmark_timings):
                 print_benchmark_routing(node_rank, local_gpu_index, iteration, routing_times_ns[iteration],
@@ -3186,6 +3250,8 @@ def main() -> int:
                              "when available on every rank (disable to use Gloo)")
     parser.add_argument("--benchmark-native-forwarding", action=argparse.BooleanOptionalAction, default=True,
                         help="request local NVLink forwarding from the benchmark metadata exchange worker when supported")
+    parser.add_argument("--benchmark-prepare-first-iteration", action=argparse.BooleanOptionalAction, default=True,
+                        help="reserve pooled Hopper compute and returns before route 0 and use the split first exchange")
     parser.add_argument("--benchmark-metadata-validation", action=argparse.BooleanOptionalAction, default=None,
                         help="scan benchmark route values during native installation (default: enabled)")
     parser.add_argument("--gemm-arch", choices=("auto", "hopper", "blackwell"), default="auto",

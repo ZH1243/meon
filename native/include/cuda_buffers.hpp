@@ -282,6 +282,7 @@ public:
     float router_computation_elapsed_ms(uint64_t iteration);
     std::size_t router_computation_num_tokens() const;
     void reserve_threaded_cpu_scatter(std::size_t address_columns);
+    void reserve_benchmark_compute();
     std::size_t dynamic_computation_route_capacity() const;
     void configure_cpu_scatter(const RdmaProxyCpuScatterConfig& config);
     void configure_cpu_scatter_async(const RdmaProxyCpuScatterConfig& config,
@@ -360,7 +361,8 @@ private:
     void validate_expert_metadata(const RouterExpertMetadata& metadata, bool validate_indices) const;
     void assign_expert_metadata(NvlinkReceiveBuffer& buffer, RouterExpertMetadata metadata);
     void clear_iteration_cpu_scatter();
-    void initialize_router_computation_scheduler_locked(const RdmaProxyBenchmarkDeviceIndices* device_indices = nullptr);
+    void initialize_router_computation_scheduler_locked(const RdmaProxyBenchmarkDeviceIndices* device_indices = nullptr,
+                                                       bool reserve_only = false);
     uint64_t metadata_generations_installed_{0};
     void finish_borrowed_index_writes();
     bool borrowed_index_writes_pending_{false};

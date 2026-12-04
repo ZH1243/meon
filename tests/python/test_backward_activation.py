@@ -24,6 +24,21 @@ from backward_weights import WeightGradients, check_packed_x, check_weight_gradi
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class BackwardActivationTests(unittest.TestCase):
+    def test_packed_input_reuses_storage_and_grows_for_skew(self):
+        pool = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+        indices = torch.tensor([3, 3, 2, 0, 5], dtype=torch.int32)
+        backward = BackwardActivation.__new__(BackwardActivation)
+        backward.torch = torch
+        backward.up = SimpleNamespace(x_pool=pool, pooled_a_idx=indices)
+        original = backward.packed_x_storage = pool.new_empty((3, 4))
+        for rows in (2, 0, 3, 5, 1):
+            packed = backward._pack_input(rows)
+            torch.testing.assert_close(packed, pool.index_select(0, indices[:rows]))
+            if rows == 5:
+                grown = backward.packed_x_storage
+                self.assertIsNot(grown, original)
+            self.assertIs(backward.packed_x_storage, grown if rows in (5, 1) else original)
+
     def test_reference_matches_autograd_with_nontrivial_routes(self):
         gen = torch.Generator().manual_seed(435)
         def tensor(*shape):
@@ -421,6 +436,7 @@ class HopperBackwardTests(unittest.TestCase):
         sys.path.insert(0, str(root))
         from quack.gemm_config import GemmConfig
         from quack.hopper_swiglu_gather import HopperSwiGLUGatherPlan
+        from rdma_proxy_worker import GroupedGemmRunner
 
         device, dtype = "cuda", torch.bfloat16
         generator = torch.Generator(device=device).manual_seed(713)
@@ -428,21 +444,31 @@ class HopperBackwardTests(unittest.TestCase):
             return torch.randn(shape, generator=generator, device=device, dtype=dtype)
         m, k, n = 159, 384, 256
         x, dy = tensor(311, k), tensor(311, k)
-        index = torch.randint(311, (m,), device=device, generator=generator, dtype=torch.int32)
+        index = torch.empty(m, device=device, dtype=torch.int32)
         w1 = (tensor(3, 2*n, k) / k**0.5).mT
         w2 = tensor(3, n, k) / k**0.5
         p = torch.rand(m, device=device, generator=generator)
         tiles = [(2, 19, m), (0, 0, 19)]
-        table = torch.tensor([[e, lo, hi, g] for e, lo, hi in tiles for g in (0, 1)],
-                             dtype=torch.int32, device=device)
-        ready = torch.full((1,), len(table), dtype=torch.int32, device=device)
+        table = torch.empty((2 * len(tiles), 4), dtype=torch.int32, device=device)
+        ready = torch.zeros(1, dtype=torch.int32, device=device)
         h, a = tensor(m, 2*n), tensor(m, n)
         config = GemmConfig(tile_m=128, tile_n=256, tile_k=64, cluster_m=2, cluster_n=1,
                             cluster_k=1, pingpong=False, is_dynamic_persistent=False, max_swizzle_size=1,
                             device_capacity=9, use_tma_gather=False)
         fwd = HopperSwiGLUGatherPlan.from_pooled(x, w1, A_idx=index, gather_work_table=table,
                    gather_work_table_ready=ready, postact_out=a, preact_out=h, config=config)
-        fwd.bind_launch(m, len(table)).launch()
+        sample = SimpleNamespace(torch=torch, x_pool=x, pooled_a_idx=index[:16], pooled_work_table=table[:2],
+                                 output=a[:16], cta_tile_m=128, gemm_dimension=2*n, tile_n=256, ready_rows=ready,
+                                 launch=fwd.bind_launch(16, 2).launch)
+        GroupedGemmRunner.warmup_pooled(sample)
+        ready.zero_()
+        index.random_(len(x), generator=generator)
+        table.copy_(torch.tensor([[e, lo, hi, g] for e, lo, hi in tiles for g in (0, 1)],
+                                 dtype=table.dtype, device=device))
+        ready.fill_(len(table))
+        marks = []
+        fwd.bind_launch(m, len(table)).launch(plan_observer=marks.append)
+        self.assertEqual(marks, ["plan_reused"])
         for expert, lo, hi in tiles:
             ref = x[index[lo:hi].long()].float() @ w1[expert].float()
             gate, other = ref.chunk(2, dim=1)

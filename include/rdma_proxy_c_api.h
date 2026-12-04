@@ -79,6 +79,11 @@ RDMA_PROXY_C_API int rdma_proxy_wait_down_wave_schedule(
 RDMA_PROXY_C_API int rdma_proxy_reserve_threaded_cpu_scatter(
     RdmaProxyHandle* handle, int32_t address_columns);
 
+/* After binding the benchmark allocator's device slots and before route zero,
+ * reserve persistent gather storage. Sets reserved to 1 on supported paths,
+ * 0 otherwise. No route, ready prefix, or transport epoch is published. */
+RDMA_PROXY_C_API int rdma_proxy_reserve_benchmark_compute(RdmaProxyHandle* handle, int32_t* reserved);
+
 RDMA_PROXY_C_API int rdma_proxy_configure_cpu_scatter(
     RdmaProxyHandle* handle, const RdmaProxyCpuScatterConfig* config);
 
@@ -127,7 +132,8 @@ RDMA_PROXY_C_API int rdma_proxy_configure_cpu_scatter_async(
 RDMA_PROXY_C_API int rdma_proxy_wait_cpu_scatter_ready(
     RdmaProxyHandle* handle, uint64_t iteration, uintptr_t cuda_stream, uint64_t timeout_ms);
 
-/* Reserve once during dynamic route setup. nodes lists N source/destination
+/* Reserve once after installing a dynamic route or after a successful pre-route
+ * benchmark compute reservation. nodes lists N source/destination
  * nodes in combine order, G is the number of local GPUs, C is num_tokens.
  * device_slab is borrowed until shutdown. Its int32 layout is the intra-node
  * rows [N*G, N*C+2], then inter-node rows [N, C+2] if include_inter is 1.
@@ -135,7 +141,7 @@ RDMA_PROXY_C_API int rdma_proxy_wait_cpu_scatter_ready(
 RDMA_PROXY_C_API int rdma_proxy_configure_return_maps(
     RdmaProxyHandle* handle, const int32_t* nodes, uint64_t num_nodes,
     uint64_t capacity, uintptr_t device_slab, uint64_t words, int32_t include_inter);
-/* Call once for a refreshed route before prepare_iteration, even when this GPU
+/* Call once for an installed route before prepare_iteration, even when this GPU
  * has zero expert work. The two host outputs (num_nodes each, in nodes order)
  * are filled synchronously from installed route extents. The worker builds
  * the maps in parallel and uploads them after final up-gather submission. */
@@ -399,7 +405,8 @@ RDMA_PROXY_C_API int rdma_proxy_install_borrowed_benchmark_device_indices(
 RDMA_PROXY_C_API int rdma_proxy_install_benchmark_device_indices_for_compute(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices);
-/* Optional two-phase version for a refreshed, bound direct compute route.
+/* Optional two-phase version for a bound direct compute route. For iteration
+ * zero, reserve_benchmark_compute must have succeeded on every rank first.
  * Install after metadata and device indices are visible, even while the staging
  * graph is running. The same borrowed buffer and RDMA source lifetimes apply. Extents can be
  * queried immediately. The matching completion call requires a successful
@@ -409,8 +416,9 @@ RDMA_PROXY_C_API int rdma_proxy_install_benchmark_device_indices_for_compute(
 RDMA_PROXY_C_API int rdma_proxy_install_benchmark_before_staging(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing,
     const RdmaProxyBenchmarkHostRoute* host_route, const RdmaProxyBenchmarkDeviceIndices* device_indices);
-/* Optional handoff before collecting the full route on a refreshed, bound
- * direct compute path. Retire the prior readers on all ranks first. For
+/* Optional handoff before collecting the full route on a bound direct compute
+ * path. On the first route, all ranks must finish reservation and warmup. On
+ * later routes retire the prior readers on all ranks first. For
  * prepared local forwarding with complete-round scheduling, this releases
  * the copy producer. The submitter observes staging_event and participates in
  * the configured batch-start handshake. Other scheduling modes use their usual

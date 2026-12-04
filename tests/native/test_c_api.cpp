@@ -80,6 +80,9 @@ void check_dynamic_rank(int gpu, const std::string& run_id, const std::string& p
     require(rdma_proxy_reserve_threaded_cpu_scatter(handle, 0) != 0 && *rdma_proxy_last_error());
     require(rdma_proxy_reserve_threaded_cpu_scatter(handle, 3) != 0 && *rdma_proxy_last_error());
     require(rdma_proxy_reserve_threaded_cpu_scatter(handle, address_columns) == 0 && !*rdma_proxy_last_error());
+    int32_t reserved = -1;
+    require(rdma_proxy_reserve_benchmark_compute(handle, nullptr) != 0 && *rdma_proxy_last_error());
+    require(rdma_proxy_reserve_benchmark_compute(handle, &reserved) == 0 && reserved == 0);
     uint64_t indices = 0, table_rows = 0, count = 0, tokens = 0, top_k = 0;
     require(rdma_proxy_get_routing_extents(handle, &indices, &table_rows) != 0);
     const int32_t source_node = 0;

@@ -6,7 +6,7 @@ import math
 import time
 
 from backward_weights import WeightGradients, check_packed_x, check_weight_gradients, reference_batches
-from backward_input import InputGradient, check_input_gradient
+from backward_input import InputGradient, bind_input_gradient, check_input_gradient
 
 
 def source_token_order(torch, experts, source_gpu, node, gpu, per_gpu):
@@ -88,6 +88,8 @@ def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_ca
 
 
 class BackwardActivation:
+    packed_x_storage = None
+
     def __init__(self, torch, metadata, up):
         from quack.epilogue.library import dgated_mod
 
@@ -101,6 +103,43 @@ class BackwardActivation:
         self.dh_storage = None
         self.weight_grads = None
         self.input_grad = None
+
+    def _prepare_gradients(self, down):
+        if self.weight_grads is None:
+            self.weight_grads = WeightGradients(self.torch, self.up.weights, down.weights)
+        if self.input_grad is None:
+            self.input_grad = InputGradient(self.torch, self.up.weights, self.send)
+
+    def _workspace(self, rows):
+        return (self.up.saved_h.new_empty((rows, self.up.gemm_dimension)),
+                self.send.new_empty((rows, self.send.shape[1])))
+
+    def _pack_input(self, rows):
+        pool, indices = self.up.x_pool, self.up.pooled_a_idx[:rows]
+        if self.packed_x_storage is None:
+            return pool.index_select(0, indices)
+        if len(self.packed_x_storage) < rows:
+            self.packed_x_storage = pool.new_empty((rows, pool.shape[1]))
+        packed = self.packed_x_storage[:rows]
+        self.torch.index_select(pool, 0, indices, out=packed)
+        return packed
+
+    def warmup(self, down):
+        """Warm the backward projections with the local setup tile before any payload epoch."""
+        with self.torch.inference_mode():
+            self._prepare_gradients(down)
+            try:
+                self.dh_storage, self.packed_x_storage = self._workspace(len(self.up.output_storage))
+            except self.torch.cuda.OutOfMemoryError:
+                pass
+            if self.packed_x_storage is None:
+                self.dh_storage, self.packed_x_storage = self._workspace(down.routes)
+            _, launch = self.bind(down)
+            launch()
+            self.weight_grads.launch(self.up, down, self._pack_input(down.routes), self.dh, self.weighted_a)
+            bind_input_gradient(down, self.dh, self.input_grad.weights)()
+            down.reset_outputs(down._written_output_rows)
+            self.torch.cuda.current_stream(self.send.device).synchronize()
 
     def bind(self, down):
         """Compile before the barrier so every rank can immediately dispatch and compute."""
@@ -143,12 +182,9 @@ class BackwardActivation:
         stream.wait_stream(torch.cuda.current_stream(self.send.device))
         with torch.inference_mode(), torch.cuda.stream(stream):
             rows, launch = self.bind(down)
-            if self.weight_grads is None:
-                self.weight_grads = WeightGradients(torch, self.up.weights, down.weights)
-            if self.input_grad is None:
-                self.input_grad = InputGradient(torch, self.up.weights, self.send)
+            self._prepare_gradients(down)
             # Local staging overwrites part of the forward pool even before backward_start.
-            packed_x = self.up.x_pool.index_select(0, self.up.pooled_a_idx[:down.routes])
+            packed_x = self._pack_input(down.routes)
             batches = None
             if validate:
                 batches = reference_batches(torch, self.up, down)

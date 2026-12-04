@@ -101,8 +101,11 @@ reusing inputs or disconnecting. Per-source
 `rme2_view` and `rme2_x3_x4_view` also use the full wait. The embedding
 retains each borrowed route until its payload readers retire.
 
-For a refreshed two-node split epoch, `rme2_submit_with_local_forwarding`
-accepts the payload handle and its native request and last-error functions.
+For a two-node split epoch, `rme2_submit_with_local_forwarding` accepts the
+payload handle and its native request and last-error functions. When
+`rme2_supports_initial_local_forwarding()` returns 1 and every payload rank has
+reserved its compute and forwarding resources, exchange epoch 1 can deliver
+the callback for payload iteration 0. Later exchange epochs remain consecutive.
 After installing the metadata, the exchange worker wakes the metadata waiter
 and calls the payload with the local packed x4 slice and recorded staging event.
 The batched route-view call confirms that the request finished before the

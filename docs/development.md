@@ -1060,7 +1060,7 @@ OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discove
 
 #### Timing forward RDMA after H800 report 46
 
-Rebuild the payload library on both H800 nodes with `cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4`. The two-node launchers enable early forward RDMA for refreshed direct benchmark routes. Iteration zero uses coordinator startup. For a correctness run, use the two-node benchmark metadata workload with `--check-projections` and the return/combine checks enabled.
+Rebuild the payload library on both H800 nodes with `cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4`. The two-node launchers enable early forward RDMA for refreshed direct benchmark routes. This capture used coordinator startup for iteration zero. For a correctness run, use the two-node benchmark metadata workload with `--check-projections` and the return/combine checks enabled.
 
 For timing, repeat the report 46 command on both nodes with the same seed, shapes and GPU placement. Keep `--trace-up-launch` and append `--nvlink_forward_prepared_nvtx_enabled=true` to both commands. Use `--router_benchmark_early_forward_rdma_enabled=false` on both nodes for the baseline and `true` for the early run. Enable CUDA and NVTX capture in Nsight Systems. On each rank, compare the following intervals for iterations 1–4 of the five-iteration run.
 
@@ -1446,7 +1446,7 @@ nsys export --type sqlite --output node0.sqlite node0.nsys-rep
 sqlite3 -readonly -header -column node0.sqlite '.read scripts/metadata_handoff.sql'
 ```
 
-Start with `request_rank = 1` and `ranks_seen = 8` for each refreshed iteration. The query uses the native iteration payloads to pair the publisher and waiter across threads, and matches the Python mark on the waiter's thread. Iteration 0 uses the full wait. Older exchange libraries supply the pre-existing timing boundaries. [Handoff query](../scripts/metadata_handoff.sql)
+Start with `request_rank = 1` and `ranks_seen = 8` for each refreshed iteration. The query uses the native iteration payloads to pair the publisher and waiter across threads, and matches the Python mark on the waiter's thread. Iteration 0 in this capture used the full wait. Older exchange libraries supply the pre-existing timing boundaries. [Handoff query](../scripts/metadata_handoff.sql)
 
 | Interval | How to read it |
 | --- | --- |
@@ -2056,6 +2056,29 @@ still require the Hopper hosts. The host regression commands were
 ```bash
 OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ctest --test-dir build/mock -R 'test_(down_wave_schedule|c_api|cpu_scatter|benchmark_routing)$' --output-on-failure
+```
+
+### Checking the first iteration on Hopper
+
+Rebuild the payload and metadata exchange libraries in the existing Hopper build directory on **both nodes**, and deploy the matching meon Python worker. The pooled SwiGLU path uses the QuACK checkout selected by `QUACK_ROOT`.
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared router_metadata_exchange2 -j4
+```
+
+For the numerical check, run the [two-node weighted backward workload](#checking-backward-dispatch-on-hopper) with `--num_iterations=2` and all projection, return and combine checks enabled. Use the same seed on both nodes. For timing, use the original five-iteration, 8,192-token command with its checks disabled and `--trace-up-launch`. Repeat it with `--no-benchmark-prepare-first-iteration` on both nodes for a baseline.
+
+Before route 0, check for `Benchmark compute prepared before route 0: output_capacity_rows=98304` at this token count. On a nonempty route that fits, the iteration-0 logs with the two-node launch profile should show `plan_cache=prepared`, `early_up_launch=1` and `local_forwarding_handoff=exchange_worker`. The first reuse barrier is Gloo. In Nsight Systems, the launch under `meon/setup/up_gemm_warmup` is local setup. Measure from the GPU up kernel submitted under iteration 0's `meon/up/up_call` to the first outgoing NVLink payload copy on the same GPU. Record the signed interval so a copy that starts first has a negative value. Compare with iterations 1–4. Also compare process start to the first completed forward/backward result to measure the effect of moving work into initialization.
+
+Local checks used an Apple M1 Max, macOS 15.6.1, CPU PyTorch 1.13.1 and the Debug mock build. The main suites passed 188 Python and 49 native tests, with 12 and eight skips respectively. The metadata exchange passed 25 Python and 11 native tests, with two Python skips. Both node scripts accepted the 8,192-token weighted backward command in worker dry runs for all 16 ranks. The eight-rank native regression exercises the first event-backed copy to a neighbor, route installation, return maps and backward reuse. Python tests cover an empty first route, one-iteration runs, activation growth and first-launch cancellation. The two-node Hopper numerical and timing checks above require GPUDirect RDMA.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 RME2_ABI_BIN="$PWD/build/exchange-host/test_native_abi" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s benchmarks/router_metadata_exchange2 -q
 ```
 
 ### Checking backward dispatch on Hopper

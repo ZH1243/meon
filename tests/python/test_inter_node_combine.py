@@ -147,6 +147,22 @@ class DynamicMappingTests(unittest.TestCase):
                 expected[token] += value
         return expected
 
+    def test_deferred_first_route_binds_registered_map_and_live_views(self):
+        source = self.make_source(2)
+        self.install(source, ([], []))
+        rows = self.torch.empty((2, self.capacity + 2), device=self.device, dtype=self.torch.int32)
+        source.exchange.return_maps = SimpleNamespace(inter_rows=rows)
+        combine = InterNodeCombine.__new__(InterNodeCombine)
+        inputs, _, capacity, reserved = combine._init_route_data(source, defer_routes=True)
+        self.assertIs(reserved, rows)
+        self.assertIsNone(combine.rows_host)
+        self.assertEqual(capacity, self.capacity)
+        self.assertEqual([t.shape[1] for t in inputs], [0, 0])
+        self.install(source, ([4, 1], [2]))
+        combine.bind_return_views(source, [2, 1])
+        self.assertEqual([t.shape[1] for t in combine.inputs], [2, 1])
+        self.assertEqual((self.queries, self.builds), ([], []))
+
     def test_direct_refresh_and_independent_check(self):
         torch = self.torch
         generations = (([], []), ([4, 1], [1, 2]), ([], [2]), ([3, 0], [0, 4]))

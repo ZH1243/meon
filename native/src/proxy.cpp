@@ -655,9 +655,8 @@ void Proxy::install_borrowed_benchmark_route_views(uint64_t iteration, const Rdm
                 throw std::runtime_error("invalid or overlapping benchmark device routing slots");
         }
     }
-    // Initialization, legacy installers, and paths without the local source
-    // ready protocol keep the synchronous transport handoff.
-    const bool split = mode != BenchmarkInstall::Synchronous && iteration != 0 && device_indices &&
+    const bool first_split = mode == BenchmarkInstall::BeforeStaging && benchmark_compute_reserved_;
+    const bool split = mode != BenchmarkInstall::Synchronous && (iteration != 0 || first_split) && device_indices &&
         config_.router_local_input_early_ready_enabled && config_.num_nodes == 2 &&
         config_.num_gpus_per_node == 8;
     if (mode == BenchmarkInstall::BeforeStaging && (!split || !local_publication_binding_.stream))
@@ -680,7 +679,8 @@ void Proxy::install_borrowed_benchmark_route_views(uint64_t iteration, const Rdm
 }
 
 void Proxy::start_benchmark_local_forwarding(uint64_t iteration, const RdmaProxyBenchmarkLocalStaging& staging) {
-    if (staging.struct_size < sizeof(staging) || !iteration || !staging.epoch || staging.epoch != iteration + 1 ||
+    if (staging.struct_size < sizeof(staging) || (!iteration && !benchmark_compute_reserved_) ||
+        !staging.epoch || staging.epoch != iteration + 1 ||
         !staging.staging_event || staging.rows > config_.num_tokens || (staging.rows && !staging.x4))
         throw std::runtime_error("invalid benchmark local staging handoff");
     if (!config_.router_benchmark_metadata_enabled || !local_publication_binding_.stream ||
@@ -1415,6 +1415,24 @@ void Proxy::reserve_threaded_cpu_scatter(std::size_t address_columns) {
     cuda_buffers_.reserve_threaded_cpu_scatter(address_columns);
 }
 
+bool Proxy::reserve_benchmark_compute() {
+    if (!initialized_ || routing_iteration_ || routing_failed_ || iteration_prepared_)
+        throw std::runtime_error("reserve benchmark compute before the first route");
+    if (!native_local_publication_supported() || !config_.nvlink_forward_completion_notifications_enabled ||
+        config_.nvlink_forward_notification_flush_only_enabled)
+        return false;
+    if (!benchmark_compute_reserved_) {
+        try {
+            cuda_buffers_.reserve_benchmark_compute();
+            benchmark_compute_reserved_ = true;
+        } catch (...) {
+            routing_failed_ = true;
+            throw;
+        }
+    }
+    return true;
+}
+
 std::size_t Proxy::down_wave_capacity_words(const DownWaveGeometry& geometry) const {
     if (!initialized_) throw std::runtime_error("down wave sizing requires an initialized proxy");
     const auto routes = cuda_buffers_.dynamic_computation_route_capacity();
@@ -1605,7 +1623,7 @@ void Proxy::require_installed_combine_route() const {
 void Proxy::configure_return_maps(const int32_t* nodes, uint64_t num_nodes, uint64_t capacity,
                                   uintptr_t device_slab, uint64_t words, bool include_inter) {
     std::unique_lock<std::shared_mutex> routes_lock(forwarding_routes_mutex_);
-    require_installed_combine_route();
+    if (!benchmark_compute_reserved_ || routing_iteration_ || routing_failed_) require_installed_combine_route();
     if (!nodes || !num_nodes || num_nodes > static_cast<uint64_t>(config_.num_nodes) ||
         capacity != config_.num_tokens || words > std::numeric_limits<std::size_t>::max())
         throw std::runtime_error("invalid async return map dimensions");
@@ -1859,6 +1877,7 @@ void Proxy::shutdown() {
         split_benchmark_receive_ = {};
     }
     local_publication_binding_ = {};
+    benchmark_compute_reserved_ = false;
     completed_routing_iterations_ = 0;
     metadata_reuse_iteration_ = 0;
     dynamic_payload_active_.store(false);

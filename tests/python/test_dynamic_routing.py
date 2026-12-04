@@ -139,6 +139,35 @@ class DynamicRoutingTests(unittest.TestCase):
             fixed = make_up(activation=None)
             self.assertIs(fixed.route_weights, fixed.weight_storage)
 
+    def test_first_reservation_keeps_exchange_slots_and_grows_paired_activations(self):
+        launch = Mock()
+        with self.up_runner_factory(pooled=True, weighted=True, **{
+                "quack.gemm_interface": SimpleNamespace(gemm_act=launch)}) as make_up:
+            up = make_up(activation="swiglu", prepared_up_gemm=False, save_preact=True,
+                         output_dimension=256, max_swizzle_size=2, initial_assignment_rows=101)
+            self.assertEqual(tuple(up.output_storage.shape), (152, 256))
+            self.assertEqual(tuple(up.preact_storage.shape), (152, 512))
+            bases = up.output_storage, up.preact_storage
+            for indices, weights in zip(up.index_storage, up.weight_storage):
+                indices.fill_(29)
+                weights.fill_(17)
+            self.assertEqual(up.warmup_pooled(), 2)
+            self.assertEqual(up.pooled_work_table.tolist(), [[0, 0, 2, 0], [0, 0, 2, 2]])
+            self.assertEqual(up.ready_rows.item(), 2)
+            launch.assert_called_once()
+            for indices, weights in zip(up.index_storage, up.weight_storage):
+                self.assertTrue((indices == 29).all() and (weights == 17).all())
+            for per_source, table_rows in ((1, 0), (76, 5)):
+                up.bind_routing(per_source, table_rows)
+                self.assertIs(up.output_storage, bases[0])
+                self.assertIs(up.preact_storage, bases[1])
+                self.assertEqual(len(up.saved_h), 2 * per_source)
+            up.bind_routing(77, 5)
+            self.assertGreaterEqual(len(up.preact_storage), 154)
+            self.assertEqual(len(up.output_storage), len(up.preact_storage))
+            self.assertIsNot(up.output_storage, bases[0])
+            self.assertIsNot(up.preact_storage, bases[1])
+
     def test_only_gpu_scatter_and_projection_checks_read_live_weights(self):
         with self.up_runner_factory(weighted=True) as make_up:
             torch = self.torch

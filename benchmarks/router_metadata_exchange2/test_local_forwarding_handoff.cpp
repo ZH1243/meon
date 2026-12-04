@@ -90,6 +90,7 @@ void run_epoch(rme2::LocalForwardingHandoff& handoff, uint64_t epoch, bool fail,
 
 int main() {
     rme2::LocalForwardingHandoff handoff;
+    run_epoch(handoff, 1, false, false);
     run_epoch(handoff, 2, false, false);
     run_epoch(handoff, 3, false, false);
     run_epoch(handoff, 4, false, true);

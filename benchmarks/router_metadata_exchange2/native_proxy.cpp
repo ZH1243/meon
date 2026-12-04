@@ -762,6 +762,7 @@ struct Rme2Proxy {
 };
 
 extern "C" int rme2_abi_version() { return 15; }
+extern "C" int rme2_supports_initial_local_forwarding() { return 1; }
 static int enable_device_indices(Rme2Proxy* p, bool with_weights) {
     return api([&] {
         require(p, "null metadata proxy");
@@ -1146,8 +1147,8 @@ static int submit(Rme2Proxy* p, uint64_t iteration, const int32_t* offsets, cons
                 "submit requires prior wait and consecutive iterations starting at 1");
         if (forwarding)
             require(forwarding->payload && forwarding->request && forwarding->last_error &&
-                    p->nodes == 2 && iteration > 1 && p->source_r && p->staging_graph,
-                    "native forwarding requires a payload target and a refreshed two-node staging snapshot");
+                    p->nodes == 2 && p->source_r && p->staging_graph,
+                    "native forwarding requires a payload target and a two-node staging snapshot");
         require(!(p->d2h_after_local_staging || p->local_staging_after_d2h) || p->staging_graph,
                 "serialized staging/D2H requires a captured staging graph");
         check(cudaSetDevice(p->device), "select submit GPU");

@@ -891,7 +891,15 @@ bool CudaBuffers::is_router_computation_input(
         buffer.source_gpu_index >= 0;
 }
 
-void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxyBenchmarkDeviceIndices* device_indices) {
+void CudaBuffers::reserve_benchmark_compute() {
+    std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
+    if (!config_.router_dynamic_routing_enabled || metadata_generations_installed_)
+        throw std::runtime_error("reserve benchmark compute storage before the first route");
+    initialize_router_computation_scheduler_locked(nullptr, true);
+}
+
+void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxyBenchmarkDeviceIndices* device_indices,
+                                                               bool reserve_only) {
     if (router_computation_scheduler_state_.initialized && !config_.router_dynamic_routing_enabled) {
         throw std::runtime_error("router computation scheduler is already initialized");
     }
@@ -938,6 +946,7 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
     std::size_t a_idx_capacity = 0;
     for (const auto buffer_index : router_computation_buffer_indices_) {
         const auto& buffer = nvlink_recv_buffers_[buffer_index];
+        if (reserve_only) continue;
         if (!buffer.expert_metadata_ready) {
             throw std::runtime_error(
                 "cannot initialize router computation scheduler before metadata exchange completes");
@@ -998,6 +1007,8 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
                 allocate_buffer(device, DeviceBufferAllocationRequest{
                     kind, type, -1, buffer.source_node_rank, buffer.source_gpu_index,
                     storage_indices * sizeof(Value), {storage_indices}});
+            // The exchange owns direct slots. Reservation only binds their addresses.
+            if (reserve_only) return;
             const bool index = kind == DeviceBufferKind::kRouterAIdx;
             const auto* slots = index && device_indices ? device_indices->indices : device_weights;
             if (slots) {
@@ -1075,7 +1086,7 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
     }
     if (borrowed_index_writes_pending_)
         finish_borrowed_index_writes();
-    else if (!device_indices && config_.router_dynamic_routing_enabled && !config_.mock_mode)
+    else if (!reserve_only && !device_indices && config_.router_dynamic_routing_enabled && !config_.mock_mode)
         check_cuda(cudaStreamSynchronize(nullptr), "complete routing index uploads before compute");
 #endif
     std::size_t total_batches = 0;
@@ -1114,7 +1125,7 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
         publication.table_rows = 1;
     }
     publication.num_input_buffers = receive_buffer_count;
-    publication.a_idx_capacity = a_idx_capacity;
+    publication.a_idx_capacity = reserve_only ? 0 : a_idx_capacity;
     publication.n_groups_per_m_cluster = n_groups_per_m_cluster;
     publication.group_size = static_cast<int32_t>(group_size);
     // Each expert can receive at most one assignment per source token. Bound
@@ -1180,6 +1191,7 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
             ready_values[ready_rows] = static_cast<int32_t>(ready_rows);
         }
     }
+    if (reserve_only) return;
     state.initialized = true;
     RDMA_PROXY_LOG_INFO(
         "initialized QuACK gather-table scheduler local_experts=",

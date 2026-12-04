@@ -163,8 +163,8 @@ class TokenOrderCombine:
 
 
 class InterNodeCombine(TokenOrderCombine):
-    def __init__(self, combine, options):
-        inputs, token_lists, num_tokens, rows = self._init_route_data(combine)
+    def __init__(self, combine, options, *, defer_routes=False):
+        inputs, token_lists, num_tokens, rows = self._init_route_data(combine, defer_routes=defer_routes)
         capacity_buffers = None
         if combine.dynamic_capacity is not None:
             capacity_buffers = tuple(
@@ -183,7 +183,7 @@ class InterNodeCombine(TokenOrderCombine):
         return tuple(combine.outputs[node] if node == combine.exchange.node else combine.rdma_return.received[node]
                      for node in combine.nodes)
 
-    def _init_route_data(self, combine):
+    def _init_route_data(self, combine, *, defer_routes=False):
         self._exchange = combine.exchange
         self._nodes = (ctypes.c_int32 * len(combine.nodes))(*combine.nodes)
         inputs = self._live_inputs(combine)
@@ -200,12 +200,16 @@ class InterNodeCombine(TokenOrderCombine):
                                      ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32), ctypes.c_uint64]
         self._build_rows.restype = ctypes.c_int
         maps = getattr(self._exchange, "return_maps", None)
-        self.rows_host = torch.empty((len(self._nodes), num_tokens + 2), dtype=torch.int32,
-                                     device="cpu", pin_memory=maps is None and device.type == "cuda")
-        rows = maps.inter_rows if maps is not None else torch.empty_like(self.rows_host, device=device)
-        self._upload_native_rows(inputs, rows, num_tokens)
-        if maps is not None:
-            self.rows_host = None
+        shape = (len(self._nodes), num_tokens + 2)
+        self.rows_host = None
+        if maps is None or not defer_routes:
+            self.rows_host = torch.empty(shape, dtype=torch.int32, device="cpu",
+                                         pin_memory=maps is None and device.type == "cuda")
+        rows = maps.inter_rows if maps is not None else torch.empty(shape, dtype=torch.int32, device=device)
+        if not defer_routes:
+            self._upload_native_rows(inputs, rows, num_tokens)
+            if maps is not None:
+                self.rows_host = None
         return inputs, None, num_tokens, rows
 
     def _upload_native_rows(self, inputs, rows, num_tokens):

@@ -155,7 +155,10 @@ struct RdmaProxyBenchmarkLocalStaging;
 typedef int (*Rme2RequestLocalForwarding)(struct RdmaProxyHandle*, uint64_t,
                                           const struct RdmaProxyBenchmarkLocalStaging*);
 typedef const char* (*Rme2PayloadLastError)(void);
-/* Optional ABI 15 submission for one refreshed two-node split epoch. Retire the
+/* Optional ABI 15 capability. The first epoch can use the same callback after
+ * all ranks reserve their payload resources and agree they are ready. */
+int rme2_supports_initial_local_forwarding(void);
+/* Optional ABI 15 submission for one two-node split epoch. Retire any
  * preceding payload on every rank first. After publishing metadata, the worker
  * calls the native payload request once with epoch - 1 and the recorded staging
  * event. wait_metadata can return independently. A successful benchmark_route_views

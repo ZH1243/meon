@@ -183,6 +183,17 @@ extern "C" int rdma_proxy_wait_down_wave_schedule(
     } catch (...) { return record_current_exception(); }
 }
 
+extern "C" int rdma_proxy_reserve_benchmark_compute(RdmaProxyHandle* handle, int32_t* reserved) {
+    clear_error();
+    try {
+        if (!handle || !handle->initialized || handle->shut_down || handle->finished || !reserved)
+            throw std::runtime_error("benchmark compute reservation requires an initialized handle and output");
+        select_proxy_cuda_device(*handle);
+        *reserved = handle->proxy.reserve_benchmark_compute();
+        return 0;
+    } catch (...) { return record_current_exception(); }
+}
+
 extern "C" int rdma_proxy_reserve_threaded_cpu_scatter(
     RdmaProxyHandle* handle, int32_t address_columns) {
     clear_error();

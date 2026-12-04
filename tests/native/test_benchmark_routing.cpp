@@ -301,7 +301,8 @@ int destination_node(int epoch, int token) {
     if (epoch == 1) return 1;
     return token == 0 ? 1 : 0;
 }
-int destination_gpu(int epoch, int source_gpu, int source_node) {
+int destination_gpu(int epoch, int source_gpu, int source_node, bool first_reserved) {
+    if (epoch == 0 && first_reserved) return (source_gpu + 1) % gpus;
     if (epoch != 2) return source_gpu;
     // Rank zero has enough work from its own staged source to publish before
     // peer traffic. The other ranks still exercise distinct remote/local masks.
@@ -350,7 +351,8 @@ void wait_for_staged_descriptor(const Rank& rank, int epoch, int source) {
 
 void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transport, bool prebound,
                              std::atomic<int>& finished_consumers, const std::function<void()>& after_install,
-                             const std::function<void()>& before_staging, bool event_forwarding, bool backward) {
+                             const std::function<void()>& before_staging, bool event_forwarding, bool backward,
+                             bool first_reserved) {
     std::array<std::vector<int32_t>, nodes> rows;
     std::vector<int32_t> r;
     // Rotate eight positive slots per token. The remote and local GPUs with
@@ -358,7 +360,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
     const auto weight = [epoch](int source, int token, int slot) {
         return (1 + (slot + token + epoch + source % gpus + 3 * (source / gpus)) % experts_per_gpu) / 36.0f;
     };
-    const auto dest = destination_gpu(epoch, gpu, 0);
+    const auto dest = destination_gpu(epoch, gpu, 0, first_reserved);
     for (int token = 0; token < tokens; ++token) {
         const auto node = destination_node(epoch, token);
         const auto first_expert = (node*gpus + dest) * experts_per_gpu;
@@ -381,7 +383,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
     x3.insert(x3.end(), rows[1].begin(), rows[1].end());
     const auto mask = static_cast<uint8_t>(1u << ((gpu - dest + gpus) % gpus));
     std::vector<uint8_t> x4(x3.size(), mask);
-    const int remote_dest = destination_gpu(epoch, gpu, 1);
+    const int remote_dest = destination_gpu(epoch, gpu, 1, first_reserved);
     auto remote_rows = rows[1];
     if (epoch == 2) remote_rows = {1};  // This GPU sends token 0 and receives the remote source's token 1.
     std::vector<uint8_t> remote_masks(remote_rows.size(), 1u << ((gpu - remote_dest + gpus) % gpus));
@@ -392,7 +394,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
     for (int s = 0; s < nodes*gpus; ++s) {
         offsets[s][0] = 0;
         indices[s].clear();
-        const auto count = destination_gpu(epoch, s % gpus, s / gpus) == gpu ? rows[s/gpus].size() : 0;
+        const auto count = destination_gpu(epoch, s % gpus, s / gpus, first_reserved) == gpu ? rows[s/gpus].size() : 0;
         for (int expert = 0; expert < experts_per_gpu; ++expert) {
             for (std::size_t i = 0; i < count; ++i) {
                 rank.expert_weights[s][indices[s].size()] = weight(s, rows[s/gpus][i], expert);
@@ -427,17 +429,20 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
     if (rank.weighted && !epoch) {
         expect_error([&] { rank.proxy->install_benchmark_routing(epoch, data); });
         auto bad = extended;
-        bad.source_weights[gpu] = nullptr;
+        const auto live = std::find_if(indices.begin(), indices.end(), [](const auto& list) { return !list.empty(); });
+        if (live == indices.end()) throw std::runtime_error("missing nonempty source for weighted handoff test");
+        bad.source_weights[live - indices.begin()] = nullptr;
         expect_error([&] { rank.proxy->install_benchmark_routing(epoch, bad.routing); });
         bad = extended;
         bad.local_weights = nullptr;
         expect_error([&] { rank.proxy->install_benchmark_routing(epoch, bad.routing); });
     }
-    const bool direct_on_all_gpus = prebound && epoch == 2;
+    const bool first_split = first_reserved && epoch == 0;
+    const bool direct_on_all_gpus = prebound && (epoch == 2 || first_split);
     const bool borrowed_source = borrow_source(epoch, gpu) || direct_on_all_gpus;
-    // Keep the original call-scoped contract on epoch zero. The next two
-    // generations use the same producer storage with an explicit retirement.
-    if (epoch == 0) {
+    // The eager first route copies the handoff. Reserved first routes and all
+    // later generations borrow the producer storage with explicit retirement.
+    if (epoch == 0 && !first_split) {
         rank.proxy->install_benchmark_routing(epoch, extended.routing);
         rank.source_weights.fill(0);
         expect_error([&] { rank.proxy->retire_borrowed_benchmark_routing(epoch); });
@@ -499,7 +504,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
                     tokens*experts_per_gpu, addresses.data()}, weight_addresses.data()};
                 auto& views = slots.device_indices;
                 auto mode = split_transport ? BenchmarkInstall::ForCompute : BenchmarkInstall::Synchronous;
-                if (prebound && gpu != 5) mode = BenchmarkInstall::BeforeStaging;
+                if (prebound && (gpu != 5 || first_reserved)) mode = BenchmarkInstall::BeforeStaging;
                 const auto direct_install = [&](const RdmaProxyBenchmarkDeviceIndices& views) {
                     rank.proxy->install_borrowed_benchmark_route_views(epoch, extended.routing, host, &views, mode);
                 };
@@ -554,7 +559,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
                 }) - indices.begin();
                 rank.device_indices.at(live)[0] = -11;
                 if (direct_weights) rank.device_weights.at(live)[0] = -11.f;
-                const bool automatic = split_transport && gpu != 5 && (epoch == 2 || prebound);
+                const bool automatic = split_transport && (gpu != 5 || first_reserved) && (epoch == 2 || prebound);
                 if (automatic && !prebound) rank.bind_scatter(sizeof(rank.scatter_slab));
                 if (event_forwarding && mode == BenchmarkInstall::BeforeStaging) {
                     RdmaProxyBenchmarkLocalStaging staging{sizeof(staging), uint64_t(epoch + 1),
@@ -641,7 +646,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
     const auto common_indices = std::max(rows[0].size(), rows[1].size()) * experts_per_gpu;
     for (int s = 0; s < nodes*gpus; ++s) {
         const auto& installed = rank.proxy->router_expert_metadata_for_source(s / gpus, s % gpus);
-        const bool borrowed = epoch > 0;
+        const bool borrowed = epoch > 0 || first_split;
         const bool shares_offsets = installed.offsets_view().data() == sources[s].offsets;
         const bool shares_indices = installed.indices_view().data() == sources[s].indices;
         if (shares_offsets != borrowed || (!indices[s].empty() && shares_indices != borrowed))
@@ -674,7 +679,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
                 throw std::runtime_error("borrowed expert records changed on the wire");
         }
     }
-    if (epoch == 0) rank.poison_expert_records();
+    if (epoch == 0 && !first_split) rank.poison_expert_records();
     uint64_t count{}, num_tokens{}, top_k{};
     auto query = [&](int32_t* ids, float* weights, uint64_t capacity) {
         rank.proxy->copy_original_router_assignments(ids, weights, capacity, count, num_tokens, top_k);
@@ -701,7 +706,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
         if (row_count != rows[n].size() || total_tokens != tokens ||
             !std::equal(rows[n].begin(), rows[n].end(), outgoing.begin()) ||
             rank.proxy->intra_node_source_masks(n) !=
-                std::vector<uint8_t>(rows[n].size(), 1u << destination_gpu(epoch, gpu, n)))
+                std::vector<uint8_t>(rows[n].size(), 1u << destination_gpu(epoch, gpu, n, first_reserved)))
             throw std::runtime_error("incorrect outgoing rows or incoming source masks");
     }
     // Use remote-first order for both combine kernels, including when one
@@ -761,7 +766,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
         if (domain_counts[domain] != static_cast<uint64_t>(valid))
             throw std::runtime_error("incorrect combine domain length");
         for (int peer = 0; peer < gpus; ++peer) {
-            const bool selected = peer == destination_gpu(epoch, gpu, node);
+            const bool selected = peer == destination_gpu(epoch, gpu, node, first_reserved);
             const auto* row = rank.combine_rows.data() + (domain * gpus + peer) * combine_row_stride;
             for (int column = 0; column < nodes * tokens; ++column) {
                 const int local = column - domain * tokens;
@@ -772,7 +777,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
                 throw std::runtime_error("incorrect combine input stride or domain count");
         }
     }
-    if (!epoch) {
+    if (!epoch && !first_reserved) {
         rank.proxy->configure_return_maps(domain_nodes.data(), nodes, tokens,
             reinterpret_cast<uintptr_t>(rank.packed_maps.data()), rank.packed_maps.size(), true);
     }
@@ -1070,7 +1075,7 @@ void check_cancelled_publication(Rank& rank, int gpu, bool publish_local, bool g
 
 void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = false, bool batch_sync = false,
          bool early_rdma = true, bool pooled = false, bool weighted = false, bool event_forwarding = false,
-         bool backward = false) {
+         bool backward = false, bool first_reserved = false) {
     ProxyConfig config;
     config.num_nodes = nodes;
     config.num_gpus_per_node = gpus;
@@ -1141,6 +1146,26 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         });
     }
     on_all_gpus([&](int gpu) { ranks[gpu].proxy->initialize(); });
+    if (first_reserved) {
+        const std::array<int32_t, nodes> domains{1, 0};
+        for (int gpu = 0; gpu < gpus; ++gpu) {
+            auto& rank = ranks[gpu];
+            if (!rank.proxy->reserve_benchmark_compute()) throw std::runtime_error("missing initial reservation");
+            const auto allocations = rank.allocations.size();
+            rank.proxy->reserve_benchmark_compute();
+            const auto& pub = rank.proxy->router_notification_publication_buffers();
+            if (rank.allocations.size() != allocations || pub.a_idx_capacity || pub.table_rows ||
+                !pub.device_pooled_table.ptr || !rank.device_indices[0] ||
+                rank.proxy->router_computation_scheduler_state().initialized)
+                throw std::runtime_error("reservation installed a route or lost persistent storage");
+            std::array<uint64_t, nodes> counts{};
+            rank.proxy->configure_return_maps(domains.data(), nodes, tokens,
+                reinterpret_cast<uintptr_t>(rank.packed_maps.data()), rank.packed_maps.size(), true);
+            expect_error([&] { rank.proxy->start_return_maps(0, counts.data(), counts.data(), nodes); });
+            if (gpu == 0) rank.bind_scatter(sizeof(rank.scatter_slab));
+            else rank.proxy->bind_native_local_publication(1, nullptr, 0);
+        }
+    }
     if (event_forwarding)
         for (auto& rank : ranks) BenchmarkRoutingTestAccess::use_mock_staging_event(*rank.proxy);
     std::function<void()> check_previous_peer_tables;
@@ -1278,7 +1303,8 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 }
             }
             run_benchmark_iteration(ranks[gpu], gpu, epoch, split_transport, prepared && split_transport,
-                                    finished_consumers, after_install, before_staging, event_forwarding, backward);
+                                    finished_consumers, after_install, before_staging, event_forwarding, backward,
+                                    first_reserved);
         });
         if (delayed_install.valid()) delayed_install.get();
         if (done_reply.valid()) done_reply.get();
@@ -1291,7 +1317,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 after.second - before[i].second != dispatches * static_cast<uint64_t>(config.num_qps_per_peer))
                 throw std::runtime_error("incorrect number of forward data writes or QP markers");
         }
-        if (!epoch) {
+        if (!epoch && !first_reserved) {
             const auto state = ranks[0].proxy->native_local_publication_state(epoch);
             if (state != (split_transport ? RDMA_PROXY_LOCAL_UNBOUND : RDMA_PROXY_LOCAL_INACTIVE))
                 throw std::runtime_error("incorrect publication eligibility at startup");
@@ -1306,14 +1332,14 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             std::array<std::size_t, nodes> row{};
             for (int token = 0; token < tokens; ++token) {
                 const int node = destination_node(epoch, token);
-                const auto& rank = ranks[destination_gpu(epoch, source, node)];
+                const auto& rank = ranks[destination_gpu(epoch, source, node, first_reserved)];
                 auto* input = rank.inputs[node*gpus + source] + row[node]++ * row_bytes;
                 if (!std::all_of(input, input + row_bytes, [&](uint8_t v) {
                         return v == payload_value(epoch, source, token) + (backward ? 128 : 0); }))
                     throw std::runtime_error("benchmark handoff forwarded incorrect payload");
             }
             for (int node = 0; node < nodes; ++node) {
-                const auto& rank = ranks[destination_gpu(epoch, source, node)];
+                const auto& rank = ranks[destination_gpu(epoch, source, node, first_reserved)];
                 const auto& table = rank.proxy->router_expert_metadata_for_source(node, source);
                 const auto state = rank.proxy->router_expert_token_head_state_for_source(node, source);
                 if (table.indices_view().size() != row[node]*experts_per_gpu ||
@@ -1321,7 +1347,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                     throw std::runtime_error("incorrect benchmark source table or completion frontier");
             }
         }
-        if (epoch > 0) {
+        if (epoch > 0 || first_reserved) {
             for (int gpu = 0; gpu < gpus; ++gpu) {
                 auto& rank = ranks[gpu];
                 // The worker may shut down directly after the last iteration.
@@ -1340,7 +1366,8 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 const auto query_size = [&] {
                     rank.proxy->copy_original_router_assignments(nullptr, nullptr, 0, count, num_tokens, top_k);
                 };
-                if (borrow_source(epoch, gpu) || (prepared && split_transport && epoch == 2)) {
+                if (borrow_source(epoch, gpu) || (prepared && split_transport && epoch == 2) ||
+                    (first_reserved && epoch == 0)) {
                     expect_error(query_size);
                     expect_error([&] { (void)rank.proxy->outgoing_token_indices(0); });
                 } else {
@@ -1467,4 +1494,6 @@ int main() {
     run(true, false, true, true, true, true, /*pooled=*/true, /*weighted=*/true, /*event_forwarding=*/true);
     run(true, false, true, true, true, true, /*pooled=*/true, /*weighted=*/true,
         /*event_forwarding=*/true, /*backward=*/true);
+    run(true, false, true, true, true, true, /*pooled=*/true, /*weighted=*/true,
+        /*event_forwarding=*/true, /*backward=*/true, /*first_reserved=*/true);
 }

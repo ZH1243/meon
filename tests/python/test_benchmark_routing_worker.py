@@ -137,7 +137,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    inter_combine=False, need_counts=False, fail_inter_epoch=None, split_api=True, trace_up_launch=False,
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
                    fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
-                   benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False):
+                   benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False,
+                   first_reserved=False):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -248,13 +249,22 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             library.rdma_proxy_prepare_iteration = prepare
         if has_reservation_api:
             library.rdma_proxy_reserve_threaded_cpu_scatter = status("reserve_scatter")
-        buffers = SimpleNamespace(finish_initialization=lambda: events.append(("buffers",)), tensors_of_kind=lambda _: [])
+        buffers = SimpleNamespace(finish_initialization=lambda: events.append(("buffers",)),
+                                  tensors_of_kind=lambda _: [object()] if first_reserved else [])
         test = self
         main_thread = threading.current_thread()
         bind_started, staging_released = threading.Event(), threading.Event()
 
         class Provider:
             supports_metadata_before_staging = metadata_before_staging
+            config = SimpleNamespace(num_tokens=8192)
+            _all = staticmethod(lambda value: [value] * 16)
+
+            def reserve_first_compute(self, enabled):
+                if first_reserved:
+                    test.assertTrue(enabled)
+                    events.append(("reserve-first",))
+                return first_reserved
 
             def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute, weighted, peer_reuse):
                 self.device_indices = object() if native_publication else None
@@ -278,7 +288,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 epoch_installed = epoch
                 test.assertEqual(compute_extents, compute)
                 test.assertEqual(trace_route_views, trace_up_launch)
-                test.assertEqual(split_staging_wait, bool(metadata_before_staging and epoch))
+                test.assertEqual(split_staging_wait, bool(metadata_before_staging and (epoch or first_reserved)))
                 test.assertEqual(on_metadata_installed is not None,
                                  split_staging_wait and up_gemm_bind_thread == "coordinator")
                 if on_exchange_submitted is not None:
@@ -300,7 +310,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     if fail_staging:
                         staging_released.set()
                         raise RuntimeError("injected staging failure")
-                if native_publication and epoch:
+                if native_publication and (epoch or first_reserved):
                     if not rows_per_epoch[epoch] or epoch == inactive_epoch:
                         native_state = 0  # RDMA_PROXY_LOCAL_INACTIVE
                     elif native_returns and bound_bytes < rows_per_epoch[epoch] * 16:
@@ -319,7 +329,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   rme2_stats={"metadata_launch_barrier_ms": 0.025},
                                   release_barrier_ns=0, source_route="receiver",
                                   source_route_storage="borrowed", a_idx_storage="exchange_device")
-                if metadata_before_staging and epoch:
+                if metadata_before_staging and (epoch or first_reserved):
                     self.stats.update(metadata_before_staging=True, exchange_metadata_elapsed_ns=1000)
                 return ((1, rows_per_epoch[epoch]) if compute_extents else None), 6000
 
@@ -342,15 +352,27 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
             def __init__(self, *args, routing_extents, **kwargs):
                 self.cached_extents = set()
-                self.bind_routing(*routing_extents)
+                if first_reserved:
+                    test.assertIsNone(routing_extents)
+                    test.assertEqual(kwargs["initial_assignment_rows"], 65536)
+                    self.epoch = -1
+                    self.output_storage = SimpleNamespace(shape=(98304, 4))
+                    self.weights = [object()]
+                    self.ready_rows = Mock()
+                else:
+                    self.bind_routing(*routing_extents)
+
+            def warmup_pooled(self):
+                events.append(("up-warmup",))
+                return 1
 
             def bind_routing(self, source_rows, rows, *, timed=None):
                 self.epoch = getattr(self, "epoch", -1) + 1
-                test.assertEqual(timed is not None, trace_up_launch and self.epoch > 0)
+                test.assertEqual(timed is not None, trace_up_launch and (self.epoch > 0 or first_reserved))
                 self.empty_epoch = not rows
                 self.extents = (source_rows, rows)
                 events.append(("bind", rows))
-                if metadata_before_staging and self.epoch:
+                if metadata_before_staging and (self.epoch or first_reserved):
                     test.assertIs(current_stream(0), stream)
                     if up_gemm_bind_thread == "coordinator":
                         test.assertIsNot(threading.current_thread(), main_thread)
@@ -373,8 +395,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                         plan_observer("plan_built")
                 self.cached_extents.add(self.extents)
 
+            quack_gemm_act = quack_gemm
+
             def launch(self, *, plan_observer=None):
-                if metadata_before_staging and self.epoch:
+                if metadata_before_staging and (self.epoch or first_reserved):
                     test.assertIs(threading.current_thread(), main_thread)
                     test.assertIs(current_stream(0), stream)
                 if not self.empty_epoch:
@@ -383,7 +407,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     if concurrent_publication and self.epoch:
                         test.assertIs(threading.current_thread(), main_thread)
                         submitted.set()
-                    if native_publication and self.epoch and fail_up:
+                    if native_publication and (self.epoch or first_reserved) and fail_up:
                         raise RuntimeError("injected up launch failure")
                     if concurrent_publication and self.epoch:
                         test.assertTrue(launch_released.wait(3), "local publication waited for QuACK to return")
@@ -405,7 +429,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             finally:
                 events.append(("range-end", name))
 
-        setup_stream = SimpleNamespace(cuda_stream=17)
+        setup_stream = SimpleNamespace(cuda_stream=17, synchronize=lambda: None)
         stream = SimpleNamespace(cuda_stream=42, synchronize=lambda: events.append(("join-stream",)),
                                  wait_stream=lambda other: events.append(("wait-setup",)))
         local = threading.local()
@@ -430,12 +454,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 if native_publication:
                     events.append(("exit-stream", main, selected.cuda_stream))
 
-        torch = SimpleNamespace(cuda=SimpleNamespace(
+        torch = SimpleNamespace(inference_mode=contextlib.nullcontext, cuda=SimpleNamespace(
             get_device_capability=lambda _: (9, 0), Stream=lambda **_: stream,
             Event=lambda **_: SimpleNamespace(record=lambda _: None, synchronize=lambda: None),
             device=lambda _: contextlib.nullcontext(), stream=use_stream, current_stream=current_stream,
             synchronize=lambda _: events.append(("device-sync",)), nvtx=SimpleNamespace(range=nvtx_range)))
-        options = SimpleNamespace(pooled_up_gemm=False, weighted_contributions=weighted_routes, benchmark_backward=backward,
+        options = SimpleNamespace(pooled_up_gemm=first_reserved, local_gpu_combine=native_returns,
+                                  weighted_contributions=weighted_routes, benchmark_backward=backward,
                                   benchmark_native_forwarding=benchmark_native_forwarding,
                                   benchmark_peer_reuse=benchmark_peer_reuse,
                                   down_projection2=scatter_publication is not None,
@@ -558,7 +583,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             if compute:
                 worker.run_proxy_with_concurrent_kernel(
                     library, ["worker"], 0, node_rank=0, local_gpu_index=0, world_size=16, num_experts=128,
-                    expert_gemm_dimension=4, activation=None, expert_gemm_m_tile=128, expert_gemm_n_tile=128,
+                    expert_gemm_dimension=4, activation="swiglu" if first_reserved else None,
+                    expert_gemm_m_tile=128, expert_gemm_n_tile=128,
                     expert_gemm_k_tile=None, expert_gemm_cluster_m=2, expert_gemm_max_swizzle_size=1,
                     quack_root=Path("."), down_options=options, trace_up_launch=trace_up_launch,
                     up_gemm_bind_thread=up_gemm_bind_thread)
@@ -566,6 +592,36 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 worker.run_proxy(library, ["worker"], 0, node_rank=0, local_gpu_index=0,
                                  benchmark_peer_reuse=benchmark_peer_reuse)
         return events, output.getvalue()
+
+    def test_reserved_first_route_uses_normal_exchange_and_return_maps(self):
+        waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
+        for thread, rows in (("coordinator", (2,)), ("submission", (2, 1)), ("submission", (0, 2))):
+            with self.subTest(thread=thread, rows=rows), patch(
+                    "down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=waves):
+                events, report = self.run_worker(
+                    compute=True, rows_per_epoch=rows, first_reserved=True, early=True,
+                    native_publication=True, metadata_before_staging=True, up_gemm_bind_thread=thread,
+                    scatter_publication="threaded", native_returns=True, inter_combine=True,
+                    down_factory=self.down_factory)
+                self.assertLess(events.index(("reserve-first",)), events.index(("up-warmup",)))
+                self.assertLess(events.index(("up-warmup",)), events.index(("install", 0)))
+                self.assertLess(next(i for i, event in enumerate(events) if event[0] == "bind-publication"),
+                                events.index(("exchange-submitted", 0)))
+                for epoch, count in enumerate(rows):
+                    self.assertEqual(events.count(("install", epoch)), 1)
+                    self.assertEqual(events.count(("start-maps", epoch)), 1)
+                    self.assertEqual(events.count(("arm-maps", epoch)), 1)
+                    self.assertEqual(events.count(("native-request", epoch)), int(bool(count)))
+                self.assertEqual(report.count("early_up_launch=1"), sum(bool(count) for count in rows))
+
+    def test_reserved_first_launch_failure_retires_the_polling_kernel(self):
+        events, _ = self.run_worker(compute=True, early=True, first_reserved=True, native_publication=True,
+                                    metadata_before_staging=True, up_gemm_bind_thread="submission",
+                                    rows_per_epoch=(1, 2), fail_up=True)
+        self.assertLess(events.index(("native-request", 0)), events.index(("cancel", 0)))
+        self.assertLess(events.index(("cancel", 0)), events.index(("join-stream",)))
+        self.assertIn(("close", False), events)
+        self.assertNotIn(("install", 1), events)
 
     def test_communication_only_prepares_every_epoch(self):
         events, result = self.run_worker()

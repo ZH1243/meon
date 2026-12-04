@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
 from inter_node_combine import InterNodeCombine
@@ -22,6 +22,32 @@ class ReturnMapTests(unittest.TestCase):
         except ImportError:
             raise unittest.SkipTest("PyTorch is not installed")
         cls.torch = torch
+
+    def test_reverse_rdma_registers_capacity_before_first_route(self):
+        torch = self.torch
+        capacity, width, tile = 6, 32, 8
+        source = torch.empty(capacity * width, dtype=torch.bfloat16)
+        query = Mock(side_effect=AssertionError("queried live rows before route installation"))
+        configure = Mock(return_value=0)
+        lib = SimpleNamespace(rdma_proxy_get_rdma_return_receive_rows=query, rdma_proxy_configure_rdma_returns=configure,
+                              rdma_proxy_check_rdma_return=Mock())
+        exchange = SimpleNamespace(torch=torch, library=lib, node=0, handle=1, require=lambda rc: self.assertEqual(rc, 0))
+        combine = SimpleNamespace(exchange=exchange, nodes=[0, 1], dynamic_capacity=capacity, device=source.device,
+                                  width=width, tile=tile, group_tiles=1, num_groups=width // tile, output=source,
+                                  outputs={1: source[:0].view(width // tile, 0, tile)}, storage_for_node=lambda peer: source)
+        options = SimpleNamespace(check_rdma_return_token_results=False, rdma_return_chunk_bytes=256, return_token_timeout=5)
+        with patch.object(torch.cuda, "synchronize"):
+            net = NetworkReturn(combine, options, defer_routes=True)
+        registered = net.descriptors[0]
+        self.assertEqual((registered.source_rows, registered.destination_rows), (capacity, capacity))
+        self.assertEqual((registered.source, registered.destination), (source.data_ptr(), net.receive_storage[1].data_ptr()))
+        self.assertEqual(net.received[1].shape[1], 0)
+        for sent, received in ((2, 4), (0, 0), (4, 1)):
+            combine.outputs[1] = source[:sent * width].view(width // tile, sent, tile)
+            net.refresh(combine, [0, received])
+            self.assertEqual((net.sources[1].shape[1], net.received[1].shape[1]), (sent, received))
+        query.assert_not_called()
+        configure.assert_called_once()
 
     def test_stable_views_counts_and_independent_consumer_waits(self):
         torch = self.torch

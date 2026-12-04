@@ -47,7 +47,7 @@ def contribution_indices(masks, world):
 
 
 class IntraNodeCombine:
-    def __init__(self, exchange, options, *, dynamic_capacity=None):
+    def __init__(self, exchange, options, *, dynamic_capacity=None, defer_routes=False):
         import torch
         import cuda.bindings.driver as cuda
         import cutlass.cute as cute
@@ -106,7 +106,7 @@ class IntraNodeCombine:
         self.dynamic_capacity = dynamic_capacity
         self.width, self.tile = width, tile
         self.output_tile_n = tile if options.intra_node_combine_n_tile_major_output else 0
-        active = self._init_routes()
+        active = self._init_routes(defer_routes=defer_routes)
         self.buffers = tuple(buffer.view(-1) if dynamic_capacity is not None
                              else buffer.view(-1)[:index.numel() * width]
                              for _, _, _, index, buffer in active)
@@ -116,7 +116,7 @@ class IntraNodeCombine:
         self.rdma_return = None
         if options.rdma_return_token_results:
             from rdma_network_return import NetworkReturn
-            self.rdma_return = NetworkReturn(self, options)
+            self.rdma_return = NetworkReturn(self, options, defer_routes=defer_routes)
             self.addresses = torch.cat((self.addresses, torch.tensor(
                 [self.rdma_return.device_prefix], dtype=torch.int64, device=self.device)))
         if self.capacity_rows or self.ready_groups is not None:
@@ -168,7 +168,7 @@ class IntraNodeCombine:
               f"SM guard={guard}, down CTA budget={options.down_sm_count}, "
               f"device CTA capacity={capacity}", flush=True)
 
-    def _init_routes(self):
+    def _init_routes(self, *, defer_routes=False):
         exchange, torch, capacity = self.exchange, self.torch, self.dynamic_capacity
         self._build_rows = (getattr(exchange.library, "rdma_proxy_build_intra_node_combine_rows", None)
                             if capacity is not None else None)
@@ -199,12 +199,18 @@ class IntraNodeCombine:
             self._build_rows.restype = ctypes.c_int
             self._source_nodes = (ctypes.c_int32 * len(self.nodes))(*self.nodes)
             self._domain_counts = (ctypes.c_uint64 * len(self.nodes))()
-            self.rows_host = torch.empty(shape, dtype=torch.int32, device="cpu",
-                                         pin_memory=maps is None and self.device.type == "cuda")
-            self._update_native_rows()
-            if maps is not None:
-                # Generation zero is eager. Subsequent DMA uses native pinned storage.
-                self.rows_host = None
+            self.rows_host = None
+            if maps is None or not defer_routes:
+                self.rows_host = torch.empty(shape, dtype=torch.int32, device="cpu",
+                                             pin_memory=maps is None and self.device.type == "cuda")
+            if defer_routes:
+                # The cancelled warmup reads the domain length even with no live rows.
+                self.rows[:, -2:].zero_()
+                self._bind_domain_counts([0] * len(self.nodes))
+            else:
+                self._update_native_rows()
+                if maps is not None:
+                    self.rows_host = None
         return active
 
     def _update_native_rows(self):

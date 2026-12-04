@@ -10,7 +10,7 @@ class NetworkReturnBuffer(ctypes.Structure):
 
 
 class NetworkReturn:
-    def __init__(self, combine, options):
+    def __init__(self, combine, options, *, defer_routes=False):
         exchange = combine.exchange
         self.exchange = exchange
         # Retain registered storage even if later kernel compilation/setup fails.
@@ -38,7 +38,8 @@ class NetworkReturn:
             if not source.is_contiguous():
                 raise ValueError("RDMA return source must have packed N-tile-major layout")
             rows = ctypes.c_uint64()
-            exchange.require(query(exchange.handle, peer, ctypes.byref(rows)))
+            if not defer_routes:
+                exchange.require(query(exchange.handle, peer, ctypes.byref(rows)))
             capacity = combine.dynamic_capacity if self.dynamic else rows.value
             storage = torch.empty(max(1, capacity * combine.width), dtype=source.dtype,
                                   device=combine.device)

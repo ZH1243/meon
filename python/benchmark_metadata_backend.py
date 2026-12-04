@@ -144,6 +144,9 @@ class _PreparationStats:
 class BenchmarkMetadataBackend:
     """One benchmark metadata worker, IPC arena and same-index QP per meon rank."""
 
+    first_compute_supported = False
+    first_compute_reserved = False
+
     def __init__(self, library, handle, torch, device_buffers, *, concurrent_compute=False, weighted=False,
                  peer_reuse=True):
         self.library = library
@@ -385,10 +388,20 @@ class BenchmarkMetadataBackend:
                 size.argtypes, size.restype = [], C.c_uint32
                 if size() == C.sizeof(BenchmarkDeviceWeights):
                     level = 2
+        # A legacy worker advertises at most 2. Use the existing collective so
+        # mixed versions never enter a startup collective that an old rank skips.
+        first = getattr(self.session.lib, "rme2_supports_initial_local_forwarding", None)
+        if (level == (2 if self.weighted else 1) and self.install_before_staging is not None
+                and getattr(self.library, "rdma_proxy_reserve_benchmark_compute", None) is not None
+                and first is not None):
+            first.argtypes, first.restype = [], C.c_int
+            if first():
+                level = 3
         shared_level = min(self._all(level))
         if not shared_level:
             return False
-        self.direct_weights = shared_level == 2
+        self.first_compute_supported = shared_level == 3
+        self.direct_weights = self.weighted and shared_level >= 2
         enable = self.session.enable_device_indices_and_weights if self.direct_weights else self.session.enable_device_indices
         self._setup_step("enabling exchange device indices", enable)
         return True
@@ -459,6 +472,24 @@ class BenchmarkMetadataBackend:
         # Both entries are C library symbols. The exchange thread never enters Python.
         target = (self.handle, self.start_local_forwarding, self.library.rdma_proxy_last_error)
         self.native_forwarding_submit = partial(self.session.submit, local_forwarding=target)
+
+    def reserve_first_compute(self, enabled):
+        """Agree on one startup protocol before any rank generates its first live route."""
+        if not self.first_compute_supported or not all(self._all(enabled and self.supports_metadata_before_staging)):
+            return False
+        reserve = self.library.rdma_proxy_reserve_benchmark_compute
+        reserve.argtypes, reserve.restype = [C.c_void_p, C.POINTER(C.c_int32)], C.c_int
+
+        def reserve_local():
+            reserved = C.c_int32()
+            self._check(reserve(self.handle, C.byref(reserved)), "reserving benchmark compute buffers")
+            # _setup_step accepts falsy success values. Zero votes for the
+            # first-route protocol and None selects eager setup on all ranks.
+            return 0 if reserved.value else None
+
+        votes = self._setup_step("reserving first iteration", reserve_local, gather_status=True)
+        self.first_compute_reserved = all(vote == 0 for vote in votes)
+        return self.first_compute_reserved
 
     def enable_handoff_trace(self):
         """Enable publication and metadata-wait marks before the first submission."""
@@ -567,8 +598,8 @@ class BenchmarkMetadataBackend:
         if self.closed or self.failed or iteration != self.next_iteration:
             raise RuntimeError("benchmark metadata requires an active session and consecutive iterations")
         split = split_staging_wait or on_metadata_installed is not None
-        if split and not (iteration and compute_extents and self.supports_metadata_before_staging):
-            raise RuntimeError("early metadata requires a refreshed direct route and compute extents")
+        if split and not ((iteration or self.first_compute_reserved) and compute_extents and self.supports_metadata_before_staging):
+            raise RuntimeError("early metadata requires a refreshed or pre-reserved direct route and compute extents")
         native_submit = self.native_forwarding_submit if split else None
         caller_forwarding = split and native_submit is None and self.wait_local_staging is not None
         try:

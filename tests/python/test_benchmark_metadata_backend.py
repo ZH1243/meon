@@ -499,6 +499,45 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.last_stats["source_route_storage"], "borrowed")
         self.assertEqual(p.last_stats["a_idx_storage"], "exchange_device")
 
+    def test_first_split_requires_agreement_and_uses_epoch_one_without_retirement(self):
+        p = self.provider()
+        p.rank, p.plan, p.stream, p.session = 0, object(), MagicMock(), MagicMock()
+        p.wait_metadata = p.install_before_staging = p.complete_staging = MagicMock(return_value=0)
+        p.device_indices = backend.BenchmarkDeviceIndices()
+        def reserve(handle, flag):
+            flag._obj.value = 1
+            return 0
+        p.library = SimpleNamespace(rdma_proxy_reserve_benchmark_compute=MagicMock(side_effect=reserve),
+                                    rdma_proxy_get_routing_extents=MagicMock(return_value=0))
+        p.session.lib.rme2_supports_initial_local_forwarding.return_value = 1
+        p.install_device_indices = p.install_before_staging
+        p._all = MagicMock(side_effect=lambda level: [level, 1 if level is not None else None])
+        self.assertTrue(p._enable_device_indices())
+        self.assertFalse(p.reserve_first_compute(True))
+        p._all.assert_any_call(3)
+        self.assertEqual(p._all.call_count, 2)  # Capability and slot setup only.
+        p._all = lambda value: [value] * 16
+        self.assertTrue(p._enable_device_indices())
+        self.assertTrue(p.first_compute_supported)
+        p._all = lambda vote: [vote, False]
+        self.assertFalse(p.reserve_first_compute(True))
+        p.library.rdma_proxy_reserve_benchmark_compute.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "early metadata"):
+            p.prepare(0, split_staging_wait=True)
+        p._all = lambda vote: [vote, vote]
+        self.assertTrue(p.reserve_first_compute(True))
+        p._generate, p._barrier = MagicMock(), MagicMock()
+        p.retire_routing = p.exchange_metadata_reuse = MagicMock()
+        p._collect_route_views = lambda epoch: (backend.BenchmarkRouting(), backend.BenchmarkHostRoute())
+        p.native_forwarding_submit = MagicMock()
+        p.prepare(0, split_staging_wait=True)
+        p._generate.assert_called_once_with(0)
+        p.native_forwarding_submit.assert_called_once_with(1, p.plan, p.stream)
+        p._barrier.assert_called_once_with()
+        p.retire_routing.assert_not_called()
+        self.assertEqual(p.next_iteration, 1)
+        self.assertEqual(p.last_stats["local_forwarding_handoff"], "exchange_worker")
+
     def test_early_metadata_releases_staging_with_or_without_an_extents_callback(self):
         failures = (None, "metadata", "forward", "views", "install", "staging", "release")
         modes = ("none", "caller", "exchange_worker")

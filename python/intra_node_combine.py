@@ -2,17 +2,40 @@
 import ctypes
 
 
+def combine_cluster_shape(ctas, cluster_m):
+    if cluster_m <= 0 or ctas <= 0 or ctas % cluster_m:
+        raise ValueError(f"intra-node combine requires positive CTAs and cluster M, with CTAs "
+                         f"divisible by cluster M (CTAs={ctas}, cluster M={cluster_m})")
+    return (cluster_m, 1, 1) if cluster_m > 1 else None
+
+
+def combine_cta_capacity(properties, device_id, cluster_m):
+    """Upper bound on resident persistent CTAs in whole clusters on this device."""
+    if cluster_m == 1:
+        return properties.multi_processor_count
+    from quack.cute_dsl_utils import get_max_active_clusters
+
+    active_clusters = get_max_active_clusters(
+        cluster_m, device_capacity=(properties.major, properties.minor), device_id=device_id)
+    return min(properties.multi_processor_count // cluster_m, active_clusters) * cluster_m
+
+
 def validate_intra_node_sm_budget(total_sms, down_sm_count, combine_ctas, down_cluster_m,
-                                  *, relax_guard=False):
-    """Check launch headroom; this does not reserve or pin physical SMs."""
-    # The default budgets a whole down cluster per combine CTA to allow for
-    # fragmentation. Opting in budgets one SM per CTA, retaining a total cap.
-    available = total_sms - combine_ctas * (1 if relax_guard else down_cluster_m)
+                                  *, relax_guard=False, match_down_cluster=False):
+    """Check persistent CTAs against the usable capacity for this launch geometry."""
+    if match_down_cluster:
+        combine_cluster_shape(combine_ctas, down_cluster_m)
+        if down_sm_count is not None and (down_sm_count <= 0 or down_sm_count % down_cluster_m):
+            raise ValueError("--down-sm-count must be positive and divisible by --down-cluster-m")
+    # Independent blocks can fragment the down clusters. With matching clusters
+    # both grids consume whole clusters from the same capacity.
+    cost = 1 if match_down_cluster or relax_guard else down_cluster_m
+    available = total_sms - combine_ctas * cost
     if down_sm_count is None or down_sm_count > available:
-        policy = "relaxed" if relax_guard else "cluster"
         raise ValueError(f"intra-node combine requires --down-sm-count <= {available} "
                          "to leave room for persistent combine CTAs "
-                         f"(SM guard: {policy}; total SMs: {total_sms})")
+                         f"(CTA capacity={total_sms}, combine CTAs={combine_ctas}, "
+                         f"budget per combine CTA={cost})")
 
 
 def contribution_indices(masks, world):
@@ -51,9 +74,12 @@ class IntraNodeCombine:
             raise ValueError("intra-node combine requires tile_n dividing width and elements/thread dividing tile_n")
         properties = torch.cuda.get_device_properties(self.device)
         relax_sm_guard = getattr(options, "intra_node_combine_relax_sm_guard", False)
+        match_down_cluster = getattr(options, "intra_node_combine_match_down_cluster", False)
+        cluster_m = options.down_cluster_m if match_down_cluster else 1
+        capacity = combine_cta_capacity(properties, exchange.down.up.cuda_device_id, cluster_m)
         validate_intra_node_sm_budget(
-            properties.multi_processor_count, options.down_sm_count, ctas,
-            options.down_cluster_m, relax_guard=relax_sm_guard,
+            capacity, options.down_sm_count, ctas, options.down_cluster_m,
+            relax_guard=relax_sm_guard, match_down_cluster=match_down_cluster,
         )
         query = exchange.library.rdma_proxy_get_intra_node_source_masks
         query.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint8),
@@ -103,7 +129,7 @@ class IntraNodeCombine:
             kernel = RegisterIntraNodeKernel(
                 tuple(dynamic_capacity if dynamic_capacity is not None else entry[3].numel()
                       for entry in active), width, tile, ctas, vec,
-                threads, True, self.output_tile_n)
+                threads, True, self.output_tile_n, cluster_m=cluster_m)
             kernel.dynamic_strides = dynamic_capacity is not None
             kernel.dynamic_domain_capacity = dynamic_capacity
             kernel.domain_peers = exchange.world
@@ -132,12 +158,15 @@ class IntraNodeCombine:
         # Compilation/metadata uploads finish before any readiness-gated launch.
         torch.cuda.synchronize(self.device)
         self._warmup()
+        guard = "relaxed" if relax_sm_guard else "cluster"
+        if match_down_cluster:
+            guard = "matched clusters"
         print(f"Intra-node combine: register-prefetch, rows_by_source="
-              f"{[(n, c) for n, _, c in self.domains]} CTAs={ctas}, "
+              f"{[(n, c) for n, _, c in self.domains]} CTAs={ctas}, cluster M={cluster_m}, "
               f"outputs={'N-tile-major' if self.output_tile_n else 'row-major'} "
               "in staging/RDMA input-row order; "
-              f"SM guard={'relaxed' if relax_sm_guard else 'cluster'}, "
-              f"down CTA budget={options.down_sm_count}", flush=True)
+              f"SM guard={guard}, down CTA budget={options.down_sm_count}, "
+              f"device CTA capacity={capacity}", flush=True)
 
     def _init_routes(self):
         exchange, torch, capacity = self.exchange, self.torch, self.dynamic_capacity

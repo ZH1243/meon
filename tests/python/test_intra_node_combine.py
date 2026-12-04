@@ -8,10 +8,14 @@ from itertools import product
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
+from typing import Optional
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
-from intra_node_combine import contribution_indices, validate_intra_node_sm_budget
+from intra_node_combine import (combine_cluster_shape, combine_cta_capacity, contribution_indices,
+                                validate_intra_node_sm_budget)
 
 
 class MappingTests(unittest.TestCase):
@@ -37,6 +41,38 @@ class MappingTests(unittest.TestCase):
 
 
 class SmBudgetTests(unittest.TestCase):
+    def test_two_cta_clusters_share_the_hopper_budget(self):
+        self.assertIsNone(combine_cluster_shape(8, 1))
+        self.assertEqual(combine_cluster_shape(8, 2), (2, 1, 1))
+        with self.assertRaisesRegex(ValueError, r"--down-sm-count <= 116"):
+            validate_intra_node_sm_budget(132, 124, 8, 2)
+        for relaxed in (False, True):
+            validate_intra_node_sm_budget(132, 124, 8, 2, match_down_cluster=True,
+                                          relax_guard=relaxed)
+            with self.assertRaisesRegex(ValueError, r"--down-sm-count <= 124"):
+                validate_intra_node_sm_budget(132, 126, 8, 2, match_down_cluster=True,
+                                              relax_guard=relaxed)
+            with self.assertRaisesRegex(ValueError, "divisible by cluster M"):
+                validate_intra_node_sm_budget(132, 124, 7, 2, match_down_cluster=True,
+                                              relax_guard=relaxed)
+            with self.assertRaisesRegex(ValueError, "divisible by --down-cluster-m"):
+                validate_intra_node_sm_budget(132, 123, 8, 2, match_down_cluster=True,
+                                              relax_guard=relaxed)
+
+    def test_matched_budget_respects_device_cluster_capacity(self):
+        properties = SimpleNamespace(multi_processor_count=132, major=9, minor=0)
+        query = Mock(return_value=65)
+        with patch.dict(sys.modules, {"quack.cute_dsl_utils": SimpleNamespace(get_max_active_clusters=query)}):
+            self.assertEqual(combine_cta_capacity(properties, 3, 1), 132)
+            query.assert_not_called()
+            capacity = combine_cta_capacity(properties, 3, 2)
+            query.assert_called_once_with(2, device_capacity=(9, 0), device_id=3)
+            self.assertEqual(capacity, 130)
+            with self.assertRaisesRegex(ValueError, r"--down-sm-count <= 122"):
+                validate_intra_node_sm_budget(capacity, 124, 8, 2, match_down_cluster=True)
+            query.return_value = 80
+            self.assertEqual(combine_cta_capacity(properties, 3, 2), 132)
+
     def test_cluster_headroom_remains_the_default(self):
         validate_intra_node_sm_budget(148, 128, 10, 2)
         with self.assertRaisesRegex(ValueError, r"--down-sm-count <= 128"):
@@ -63,6 +99,34 @@ class SmBudgetTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("RDMA_PROXY_TEST_CUDA") == "1", "requires CUDA opt-in")
 class KernelTests(unittest.TestCase):
+    def test_launch_pairs_global_ctas(self):
+        import torch
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10):
+            self.skipTest("requires SM90 or SM100/SM103")
+        sys.path.insert(0, os.environ.get("QUACK_ROOT", str(Path(__file__).resolve().parents[3] /
+                                                          "quack_for_communication_overlap")))
+        import cuda.bindings.driver as cuda
+        import cutlass.cute as cute
+        from cutlass.cute.runtime import from_dlpack
+        from intra_node_combine_kernel import RegisterIntraNodeKernel
+
+        # Read the hardware coordinates through the production launch wrapper.
+        # A numerical reduction alone would also pass with the cluster attribute omitted.
+        class BlockRanks(RegisterIntraNodeKernel):
+            @cute.kernel
+            def kernel(self, received: Optional[tuple], rows: cute.Tensor, output: cute.Tensor,
+                       ready_groups: Optional[cute.Tensor]):
+                if cute.arch.thread_idx()[0] == 0:
+                    output[cute.arch.block_idx()[0]] = cute.arch.block_in_cluster_idx()[0]
+
+        ranks = torch.full((8,), -1, dtype=torch.int32, device="cuda")
+        tensor = from_dlpack(ranks)
+        args = (None, tensor, tensor, None, cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+        kernel = BlockRanks((), 128, 128, 8, 32, 512, True, 128, cluster_m=2)
+        compiled = cute.compile(kernel, *args)
+        compiled(*args)
+        self.assertEqual(ranks.tolist(), [0, 1] * 4)
+
     def test_register_prefetch_group_readiness_and_reuse(self):
         import torch
         root = os.environ.get("QUACK_ROOT", str(Path(__file__).resolve().parents[3] /
@@ -74,17 +138,22 @@ class KernelTests(unittest.TestCase):
         from intra_node_combine_kernel import RegisterIntraNodeKernel
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10):
             self.skipTest("requires SM90 or SM100/SM103")
-        width, tile, tokens = 512, 128, 56
-        for group_tiles, poll_once, local_domains in product((1, 2, 3), (False, True), (False, True)):
+        width, tile = 512, 128
+        cases = [(*case, 1) for case in product((1, 2, 3), (False, True), (False, True))]
+        cases.append((3, True, True, 2))
+        for group_tiles, poll_once, local_domains, cluster_m in cases:
+            # The clustered case gives all eight CTAs payload even in the one-tile tail.
+            first_rows, second_rows, ctas = (37, 19, 4) if cluster_m == 1 else (769, 271, 8)
+            tokens = first_rows + second_rows
             for dtype in (torch.bfloat16, torch.float16):
                 for tiled in (False, True):
                     for publish in (False, True):
                         with self.subTest(group_tiles=group_tiles, dtype=dtype, tiled=tiled,
                                           publish=publish, poll_once=poll_once,
-                                          local_domains=local_domains):
+                                          local_domains=local_domains, cluster_m=cluster_m):
                             # Two original-source domains, each reduced over eight GPUs.
-                            masks = [[1 + ((row * 37) % 127) for row in range(37)],
-                                     [128 if row % 2 else 3 for row in range(19)]]
+                            masks = [[1 + ((row * 37) % 127) for row in range(first_rows)],
+                                     [128 if row % 2 else 3 for row in range(second_rows)]]
                             selected = []
                             input_domains = []
                             offset = 0
@@ -106,7 +175,7 @@ class KernelTests(unittest.TestCase):
                             cancel = torch.zeros_like(ready)
                             groups = (width // tile + group_tiles - 1) // group_tiles
                             published = torch.zeros_like(ready)
-                            slots = torch.zeros(groups * 4, dtype=torch.int32, device="cuda")
+                            slots = torch.zeros(groups * ctas, dtype=torch.int32, device="cuda")
                             host_published = torch.zeros(1, dtype=torch.int32, pin_memory=True)
                             status, host_device_ptr = cuda.cuMemHostGetDevicePointer(host_published.data_ptr(), 0)
                             self.assertEqual(status, cuda.CUresult.CUDA_SUCCESS)
@@ -115,11 +184,12 @@ class KernelTests(unittest.TestCase):
                             args = (tuple(from_dlpack(b, assumed_align=16) for b in buffers),
                                     from_dlpack(rows), from_dlpack(output, assumed_align=16), from_dlpack(addresses))
                             stream = torch.cuda.Stream()
-                            kernel = RegisterIntraNodeKernel(counts, width, tile, 4, 32, 512, True, tile if tiled else 0)
+                            kernel = RegisterIntraNodeKernel(counts, width, tile, ctas, 32, 512, True,
+                                                             tile if tiled else 0, cluster_m=cluster_m)
                             kernel.publish_ready = publish
                             kernel.poll_once_per_group = poll_once
                             kernel.publish_rdma_ready = publish
-                            kernel.output_domains = ((0, 37), (37, 0), (37, 19))
+                            kernel.output_domains = ((0, first_rows), (first_rows, 0), (first_rows, second_rows))
                             kernel.input_domains = tuple(input_domains) if local_domains else None
                             kernel.group_tiles, kernel.prefetch_peers, kernel.lanes_per_group = group_tiles, 4, 4
                             compiled = cute.compile(kernel, *args, cuda.CUstream(stream.cuda_stream))

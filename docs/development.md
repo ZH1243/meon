@@ -2018,6 +2018,46 @@ PY
 
 For an all-ready combine measurement independent of NIC traffic, use `python python/benchmark_intra_node_combine.py --quack-root "$QUACK_ROOT"`. To measure exchange separately, follow its own build and test procedure. The GPU exchange benchmark has dedicated single-node and paired two-node correctness launchers. [CPU exchange](../benchmarks/router_metadata_exchange/README.md) · [GPU exchange](../benchmarks/router_metadata_exchange2/README.md) · [Raw/CuTe metadata benchmarks](../metadata/README.md)
 
+### Measuring clustered intra-node combine on Hopper
+
+On one Hopper GPU, check the hardware cluster ranks, cancellation, partial column
+groups, repeated launches and the per-group GPU and host prefixes. Then time the
+production reduction with all inputs ready. This example uses 8,192 synthetic
+output rows per source domain. For a closer workload match use the worker's
+`rows_by_source` counts.
+
+```bash
+RDMA_PROXY_TEST_CUDA=1 PYTHONPATH=tests/python python -m unittest -v test_intra_node_combine.KernelTests
+for cluster_m in 1 2; do
+  python python/benchmark_intra_node_combine.py --ctas=8 --cluster-m="$cluster_m" \
+    --rows-per-domain=8192 --hidden=7168 --tile-n=128 --group-tiles=2 \
+    --warmup=10 --iterations=100 --json-output="results/combine-cluster-$cluster_m.json"
+done
+```
+
+For the two-node comparison, set `--down-cluster-m=2`, `--down-sm-count=124`,
+`--down-max-swizzle-size=2` and `--intra-node-combine-ctas=8` on both nodes.
+Use `--intra-node-combine-relax-sm-guard` for the independent-block baseline
+and `--intra-node-combine-match-down-cluster` for the clustered run. Keep the
+same routing seed, tiles and `--benchmark-backward` setting for both. First run
+with `--check-intra-node-combine --check-inter-node-combine --check-projections`
+to check forward outputs and the combined input gradient. For timing, use the
+same disabled checks on both runs. Compare median and p95 all-ready latency,
+then compare warm complete-iteration time and backward `gemm_through_combine_ms`
+across ranks. In Nsight Systems, the clustered intra-node launch should report
+a grid of eight blocks and cluster dimensions of `(2, 1, 1)` in both passes.
+
+Local verification used macOS 15.6.1 arm64, CPU PyTorch 1.13.1 and the Debug
+native build. The Python suite passed 181 tests and skipped 12. All four selected
+native tests passed. Both two-node launch scripts accepted the 124/8 configuration
+in worker dry runs for all 16 ranks. GPU execution and the timing comparison above
+still require the Hopper hosts. The host regression commands were
+
+```bash
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+ctest --test-dir build/mock -R 'test_(down_wave_schedule|c_api|cpu_scatter|benchmark_routing)$' --output-on-failure
+```
+
 ### Checking backward dispatch on Hopper
 
 Use the updated meon and QuACK checkouts on both nodes. Build the shared proxy in the existing Hopper build directory on each node. The worker loads the Python kernels from `QUACK_ROOT`.

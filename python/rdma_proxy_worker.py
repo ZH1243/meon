@@ -743,6 +743,10 @@ def add_down_arguments(parser):
     parser.add_argument("--check-intra-node-combine", action=argparse.BooleanOptionalAction, default=False,
                         help="compare intra-node output with an FP32 reference each iteration")
     parser.add_argument("--intra-node-combine-ctas", type=int, default=4)
+    parser.add_argument("--intra-node-combine-match-down-cluster",
+                        action=argparse.BooleanOptionalAction, default=False,
+                        help="launch intra-node combine in clusters of --down-cluster-m CTAs; "
+                             "--intra-node-combine-ctas counts all blocks in the grid")
     parser.add_argument("--intra-node-combine-relax-sm-guard",
                         action=argparse.BooleanOptionalAction, default=False,
                         help="allow down-sm-count <= total SMs - combine CTAs, instead of "
@@ -835,6 +839,9 @@ def validate_down_arguments(args):
         raise ValueError("--check-intra-node-combine requires --intra-node-combine")
     if getattr(args, "intra_node_combine_relax_sm_guard", False) and not args.intra_node_combine:
         raise ValueError("--intra-node-combine-relax-sm-guard requires --intra-node-combine")
+    match_down_cluster = getattr(args, "intra_node_combine_match_down_cluster", False)
+    if match_down_cluster and not args.intra_node_combine:
+        raise ValueError("--intra-node-combine-match-down-cluster requires --intra-node-combine")
     if args.intra_node_combine:
         if not (args.local_gpu_combine and args.return_token_results_per_group):
             raise ValueError("--intra-node-combine requires --local-gpu-combine and "
@@ -880,6 +887,9 @@ def validate_down_arguments(args):
         args.down_sm_count <= 0 or args.down_sm_count % args.down_cluster_m
     ):
         raise ValueError("--down-sm-count must be positive and divisible by --down-cluster-m")
+    if match_down_cluster:
+        from intra_node_combine import combine_cluster_shape
+        combine_cluster_shape(args.intra_node_combine_ctas, args.down_cluster_m)
     if args.down_scatter_table and args.down_epilogue_store == "tma":
         raise ValueError("down scatter requires a bulk-row epilogue")
     if (args.down_multi_buffer_scatter or args.down_n_tile_major_output) and not args.down_scatter_table:

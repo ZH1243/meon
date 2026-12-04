@@ -8,6 +8,8 @@ import random
 import statistics
 import sys
 
+from intra_node_combine import combine_cluster_shape, combine_cta_capacity
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -24,6 +26,8 @@ def parse_args():
     parser.add_argument('--tile-n', type=int, default=128)
     parser.add_argument('--group-tiles', type=int, default=1)
     parser.add_argument('--ctas', type=int, default=8)
+    parser.add_argument('--cluster-m', type=int, default=1,
+                        help='CTAs per combine cluster, with --ctas counting all blocks')
     parser.add_argument('--threads', type=int, choices=(256, 512), default=512)
     parser.add_argument('--elements-per-thread', type=int, choices=(8, 16, 32, 64, 128), default=32)
     parser.add_argument('--prefetch-peers', type=int, choices=(1, 2, 4), default=4)
@@ -44,6 +48,10 @@ def parse_args():
             parser.error(f'{name} must be positive')
     if args.warmup < 0 or not 1 <= args.contributors <= args.peers <= 8:
         parser.error('require warmup >= 0 and 1 <= contributors <= peers <= 8')
+    try:
+        combine_cluster_shape(args.ctas, args.cluster_m)
+    except ValueError as error:
+        parser.error(str(error))
     if args.hidden % args.tile_n or args.tile_n % args.elements_per_thread:
         parser.error('tile-n must divide hidden and elements-per-thread must divide tile-n')
     if args.domains * args.rows_per_domain * args.hidden > 2**31 - 1:
@@ -73,8 +81,10 @@ def main():
     properties = torch.cuda.get_device_properties(args.device)
     # The production publication algorithm polls other CTAs. Avoid oversubscribing
     # the device with blocks that might wait on blocks which have not been scheduled.
-    if args.ctas > properties.multi_processor_count:
-        raise ValueError('ctas must not exceed the device SM count')
+    capacity = combine_cta_capacity(properties, args.device, args.cluster_m)
+    if args.ctas > capacity:
+        raise ValueError(f'--ctas exceeds the device capacity of {capacity} CTAs '
+                         f'for cluster M={args.cluster_m}')
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
     dtype = getattr(torch, args.dtype)
@@ -122,7 +132,8 @@ def main():
                  from_dlpack(rows), from_dlpack(output, assumed_align=16), from_dlpack(pointers))
     stream = torch.cuda.Stream()
     kernel = RegisterIntraNodeKernel(counts, args.hidden, args.tile_n, args.ctas,
-                                    args.elements_per_thread, args.threads, True, args.tile_n)
+                                    args.elements_per_thread, args.threads, True, args.tile_n,
+                                    cluster_m=args.cluster_m)
     kernel.source_tokens = total_rows
     kernel.output_domains = domains
     kernel.input_domains = tuple(input_domains) if args.domain_traversal == 'local' else None
@@ -195,7 +206,8 @@ def main():
                   output_GB_per_s=output_bytes / (median * 1e6),
                   effective_payload_GB_per_s=(input_bytes + output_bytes) / (median * 1e6),
                   samples_ms=samples, correctness='PASSED')
-    print(f'Correctness: PASSED; {total_rows} rows, {groups} column groups, {args.ctas} CTAs; '
+    print(f'Correctness: PASSED; {total_rows} rows, {groups} column groups, {args.ctas} CTAs, '
+          f'cluster M={args.cluster_m}; '
           f'readiness polling={args.readiness_polling}; domain traversal={args.domain_traversal}')
     print(f'Kernel latency: median={median:.4f} ms, min={min(samples):.4f} ms, '
           f'p95={result["latency_ms"]["p95"]:.4f} ms')

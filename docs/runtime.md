@@ -2159,6 +2159,29 @@ relaxed flag to compare against the existing `128/10` baseline while keeping
 the combine CTA count fixed. Repeat on both nodes for a two-node deployment,
 including its existing RDMA-return and inter-node numerical checks.
 
+`--intra-node-combine-match-down-cluster` launches the intra-node combine in
+clusters of `--down-cluster-m` blocks. Forward down GEMM and backward
+up-projection activation gradient both overlap with this combine launch.
+`--intra-node-combine-ctas` counts individual blocks. Each block stripes its
+own portion of the output and supplies its own completion slot for each group.
+CTA 0 still publishes each group after acquiring every block's slot.
+
+With this option, both CTA counts must be divisible by the cluster size. At
+startup the worker checks the sum of the two grids against the device's active
+cluster capacity and visible SM count. This check also applies if the relaxed
+guard is set. For a 132-SM Hopper reporting 66 two-CTA clusters, the following
+settings request 62 GEMM clusters and four combine clusters. CUDA determines
+their placement. Swizzle 2 divides both the 62-cluster full wave and the 56 N
+tiles at width 7168 and tile N 128.
+
+```bash
+--down-cluster-m=2 --down-sm-count=124 --down-max-swizzle-size=2 \
+--intra-node-combine-ctas=8 --intra-node-combine-match-down-cluster
+```
+
+The option defaults to off. Cluster M=1 also uses the original independent-block
+launch. [Hopper correctness and timing comparison](development.md#measuring-clustered-intra-node-combine-on-hopper)
+
 The combine stream waits for an event recorded after down-output reset and
 mapping, before down GEMM. It then polls the native HBM ready prefix with
 system-acquire loads while down GEMM runs on its own stream. A group is consumed
@@ -3366,6 +3389,8 @@ masks, not the two-node test's actual router output. In particular,
 `--rows-per-domain` counts post-routing combine rows, not original input tokens.
 Use `--contributors 1`, `4`, or `8` to compare fan-in, and adjust
 `--rows-per-domain` to model the observed domain sizes.
+Use `--cluster-m 2` with `--ctas 8` to measure four two-CTA clusters.
+The default `--cluster-m 1` measures eight independent CTAs with the same work.
 
 The benchmark compiles and exercises the kernel, captures only its launch in a
 CUDA graph, warms up, then measures individual graph replays with CUDA events.

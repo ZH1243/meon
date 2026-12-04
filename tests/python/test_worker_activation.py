@@ -691,9 +691,25 @@ class ActivationCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--nvlink_return_completion_notifications_enabled=true", result.stdout)
         self.assertIn("--nvlink_return_ready_gpu_publication_enabled=true", result.stdout)
+        flag = "--intra-node-combine-match-down-cluster"
+        hopper = (*common, "--gemm-arch=hopper", "--down-cluster-m=2", "--down-sm-count=124",
+                  "--down-max-swizzle-size=2")
+        for extra in ((flag, "--intra-node-combine-ctas=8"),
+                      ("--intra-node-combine-ctas=7",),
+                      (flag, "--no-intra-node-combine-match-down-cluster", "--intra-node-combine-ctas=7")):
+            result = self.run_cli(*hopper, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("match-down-cluster", result.stdout.splitlines()[-1])
+        result = self.run_cli(*hopper, flag, "--intra-node-combine-ctas=7", "--intra-node-combine-relax-sm-guard")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("divisible by cluster M", result.stderr)
+        result = self.run_cli(flag, "--communication-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("match-down-cluster", result.stdout.splitlines()[-1])
         for options in (("--intra-node-combine",), ("--check-intra-node-combine",),
                         ("--intra-node-combine-n-tile-major-output",),
                         ("--intra-node-combine-publish-ready",),
+                        (flag,),
                         (*common, "--intra-node-combine-ctas=0")):
             self.assertNotEqual(self.run_cli(*options).returncode, 0)
 

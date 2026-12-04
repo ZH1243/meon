@@ -4,8 +4,10 @@ Preserves its striped 128-bit loads and FP32 peer-order accumulation. The proxy
 publishes groups of N tiles (not necessarily one tile) and owns the HBM flag.
 """
 from typing import Optional
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+from intra_node_combine import combine_cluster_shape
 from run.final_combine import _CombineKernel
 
 
@@ -28,6 +30,19 @@ class RegisterIntraNodeKernel(_CombineKernel):
     dynamic_strides = False
     dynamic_domain_capacity = None
     domain_peers = 0
+
+    def __init__(self, *args, cluster_m=1, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cluster_shape = combine_cluster_shape(self.num_ctas, cluster_m)
+
+    @cute.jit
+    def __call__(self, received: Optional[tuple], rows: cute.Tensor, output: cute.Tensor,
+                 ready_groups: Optional[cute.Tensor], stream: cuda.CUstream):
+        # The grid and completion slots count global CTAs even in a clustered launch.
+        self.kernel(received, rows, output, ready_groups).launch(
+            grid=(self.num_ctas, 1, 1), block=(self.threads_per_cta, 1, 1),
+            cluster=self.cluster_shape, stream=stream,
+        )
 
     @cute.kernel
     def kernel(self, received: Optional[tuple], rows: cute.Tensor, output: cute.Tensor,

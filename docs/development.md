@@ -2073,7 +2073,9 @@ At 8,192 tokens, look for `Benchmark compute prepared before route 0: output_cap
 
 For the up-GEMM to NVLink gap, measure the start of the first outgoing NVLink payload copy minus the start of that iteration’s GPU up kernel on the same GPU. Identify the kernel through `meon/up/up_call`. The kernel under `meon/setup/up_gemm_warmup` runs during setup. A negative interval means forwarding started first. Compare iteration 0 with 1–4, and compare process start to the first completed forward/backward result to account for the cost of initialization.
 
-In H800 weighted-backward report 7 the last successful `cudaEventQuery` before the first outgoing local copy batch took 332–421 µs across the eight node-0 submission threads in iteration 0. The median for iterations 1–4 was 3.7 µs. To isolate the submission-thread warmup, compare payload libraries from `3351da8` and the updated checkout with the same five-iteration command on both nodes. Capture CUDA and NVTX. On each thread that submits the first `cudaMemcpyBatchAsync`, look for one `meon/setup/nvlink_submit_event_query` range before route 0. This setup range is visible with the original `--nvlink_forward_prepared_nvtx_enabled=false`. Compare the live successful query and the interval from the end of the local staging graph to the first outgoing device copy for each iteration. The latter interval had medians of 495 µs and 50 µs respectively in report 7.
+In H800 weighted-backward report 7 the last successful `cudaEventQuery` before the first outgoing local copy batch took 332–421 µs across the eight node-0 submission threads in iteration 0. The median for iterations 1–4 was 3.7 µs. To isolate the submission-thread warmup, compare payload libraries from `3351da8` and `ba7d247` with the same five-iteration command on both nodes. Capture CUDA and NVTX. On each thread that submits the first `cudaMemcpyBatchAsync`, look for one `meon/setup/nvlink_submit_event_query` range before route 0. This setup range is visible with the original `--nvlink_forward_prepared_nvtx_enabled=false`. Compare the live successful query and the interval from the end of the local staging graph to the first outgoing device copy for each iteration. The latter interval had medians of 495 µs and 50 µs respectively in report 7.
+
+For the scatter upload warm-up, use weighted-backward report 9 (`ba7d247`) as the baseline. With the same five-iteration command and CUDA/NVTX capture, find one `meon/setup/cpu_scatter_upload` on each `rdma-scatter` thread before route 0. The range contains a pinned host-to-device copy and a private event record and synchronization. On that same thread, measure the host duration of the first **live** `cudaMemcpyAsync` and follow its event to the down-GEMM stream. Report 9 took a median 936 µs inside the host call for iteration 0 and 44 µs for iterations 1–4. The GPU up-GEMM end to down-GEMM start gap was 697 µs and 27 µs respectively. Compare both intervals and the time from process start to the first result. The setup range is visible with the original forwarding NVTX flag disabled.
 
 To measure forward RDMA post skew, enable `--nvlink_forward_prepared_nvtx_enabled=true` on both nodes and collect traces with aligned clocks. The `rdma/first_forward_post` NVTX mark records each proxy’s first successful data post. With backward dispatch enabled, forward iterations 0–4 carry payloads 0, 2, 4, 6 and 8. For each forward iteration, subtract the earliest per-proxy timestamp from the latest.
 
@@ -2090,6 +2092,16 @@ cmake --build build/exchange-host -j4
 ctest --test-dir build/exchange-host --output-on-failure
 OMP_NUM_THREADS=1 RME2_ABI_BIN="$PWD/build/exchange-host/test_native_abi" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s benchmarks/router_metadata_exchange2 -q
 ```
+
+The scatter upload change was checked on macOS 15.6.1 arm64 with CPU PyTorch 1.13.1. The Debug build and full native suite used the first two commands above. The native suite passed 49 tests with eight skips, and the Python suite passed 193 with 12 skips. The scatter regression passed ten ThreadSanitizer runs covering repeated reservations, an interrupted upload, shutdown during setup, and the first route waiting for its own publication. The Python regression exercises cleanup when reservation fails before route 0. The additional host commands were
+
+```bash
+cmake --build build/return-maps-tsan --target test_cpu_scatter -j4
+ctest --test-dir build/return-maps-tsan -R '^test_cpu_scatter$' --repeat until-fail:10 --output-on-failure
+OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
+
+On Hopper, build `rdma_cpu_proxy_shared` on both nodes and run `test_cpu_scatter_cuda` from a CUDA-enabled test build. The two-node numerical check and report 9 timing comparison above require the H800 deployment.
 
 ### Checking backward dispatch on Hopper
 

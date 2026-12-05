@@ -59,7 +59,13 @@ struct CpuScatterTestAccess {
         std::lock_guard<std::mutex> lock(buffers.cpu_scatter_worker_mutex_);
         require(buffers.cpu_scatter_worker_thread_.joinable() && buffers.cpu_scatter_worker_ready_);
         require(!buffers.cpu_scatter_worker_epoch_valid_ && !buffers.cpu_scatter_worker_busy_);
+        require(!buffers.cpu_scatter_worker_submitted_);
+        const auto& publication = buffers.router_notification_publication_buffers_;
+        require(publication.cpu_scatter_copy_count == 0 && publication.cpu_scatter_copy_bytes == 0);
         if (!buffers.config_.mock_mode) require(buffers.cpu_scatter_ready_event_ != nullptr);
+    }
+    static void set_warmup_hook(CudaBuffers& buffers, std::function<void()> hook) {
+        buffers.cpu_scatter_warmup_test_hook_ = std::move(hook);
     }
     static void set_hook(CudaBuffers& buffers, std::function<void()> hook) {
         buffers.cpu_scatter_pack_test_hook_ = std::move(hook);
@@ -610,6 +616,37 @@ static void run(bool per_entry, uint64_t tile, bool cuda, int weight_mode,
     destroy_cuda_stream(compute_stream, config.mock_mode);
 }
 
+static void test_interrupted_scatter_warmup(const ProxyConfig& config, bool stop_worker) {
+    PackingGate after_copy;
+    after_copy.arm();
+    unsigned attempts = 0;
+    CudaBuffers buffers(config);
+    buffers.initialize();
+    CpuScatterTestAccess::set_warmup_hook(buffers, [&] {
+        ++attempts;
+        after_copy();
+        if (!stop_worker) throw std::runtime_error("injected scatter upload warmup failure");
+    });
+    auto reserving = std::async(std::launch::async, [&] { buffers.reserve_threaded_cpu_scatter(1); });
+    std::future<void> stopping;
+    ReleasePackingGate release_before_join{after_copy};
+    after_copy.wait_entered();
+    require(reserving.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+    if (stop_worker) {
+        stopping = std::async(std::launch::async, [&] { buffers.stop_cpu_scatter_worker(); });
+        CpuScatterTestAccess::wait_cancelled(buffers);
+    }
+    after_copy.release();
+    std::string error;
+    try { reserving.get(); }
+    catch (const std::runtime_error& e) { error = e.what(); }
+    require(error == (stop_worker ? "CPU scatter worker stopped during startup" :
+                                    "injected scatter upload warmup failure"));
+    if (stopping.valid()) stopping.get();
+    rejects([&] { buffers.reserve_threaded_cpu_scatter(1); });
+    require(attempts == 1);
+}
+
 static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool async_lookup = false) {
     ProxyConfig c;
     c.mock_mode = !cuda;
@@ -627,6 +664,11 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
     if (tile) c.token_dimension = 2 * tile;
     c.expert_gemm_m_tile = 4;  // The largest generation covers two M batches.
     c.dtype = DataType::kBF16;
+
+    if (reserve_at_startup && !async_lookup) {
+        test_interrupted_scatter_warmup(c, false);
+        test_interrupted_scatter_warmup(c, true);
+    }
 
     const auto destroy_stream = [&](void* stream) { destroy_cuda_stream(stream, c.mock_mode); };
     std::unique_ptr<void, decltype(destroy_stream)> consumer_stream(
@@ -648,11 +690,18 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
     PackingGate lookup_gate;
     int64_t counts[2]{}, inverse[8]{};
     std::atomic<unsigned> packing_threads{0};
+    unsigned warmups = 0;
+    std::thread::id warmup_thread;
     CudaBuffers buffers(c);
     ReleasePackingGate release_before_buffers_cleanup{packing_gate};
     ReleasePackingGate release_lookup{lookup_gate};
+    CpuScatterTestAccess::set_warmup_hook(buffers, [&] {
+        ++warmups;
+        warmup_thread = std::this_thread::get_id();
+    });
     CpuScatterTestAccess::set_lookup_hook(buffers, [&] { lookup_gate(); });
     CpuScatterTestAccess::set_hook(buffers, [&] {
+        if (reserve_at_startup) require(std::this_thread::get_id() == warmup_thread);
         // A newly created std::thread can have the same OS ID as its predecessor.
         thread_local bool first_pack = true;
         if (first_pack) {
@@ -665,15 +714,18 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
     const std::size_t reserved_bytes = 8 * (columns * sizeof(int64_t) + sizeof(float));
     void* pinned = nullptr;
     if (reserve_at_startup) {
+        buffers.reserve_threaded_cpu_scatter(1);
         buffers.reserve_threaded_cpu_scatter(columns);
         CpuScatterTestAccess::require_reserved_worker(buffers);
+        require(warmups == 1 && warmup_thread != std::this_thread::get_id());
         const auto& slab = CpuScatterTestAccess::slab(buffers);
         pinned = slab.ptr;
         require(pinned && slab.bytes == reserved_bytes);
     }
-    const std::vector<std::vector<std::vector<int32_t>>> epochs{
+    std::vector<std::vector<std::vector<int32_t>>> epochs{
         {{}, {}}, {{0}, {}}, {{0,1,2,3}, {0,1,2,3}}, {{}, {}}, {{1,2,3}, {}}, {{}, {1}}, {{}, {}},
     };
+    if (async_lookup) epochs.front() = {{2}, {3}};
     // On the mock path also replace a route while the packer holds its old descriptors.
     const bool cancel_busy_pack = !cuda && !reserve_at_startup;
     constexpr std::size_t busy_epoch = 2;
@@ -762,6 +814,8 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
         auto publish = [&] {
             buffers.begin_router_notification_iteration(epoch);
             buffers.synchronize_router_notification_publication(); // Pre-up ready=0 fence.
+            if (epoch == 0)
+                rejects([&] { buffers.wait_cpu_scatter_ready(epoch, stream_address, 1); });
             if (cancel_busy_pack && epoch == busy_epoch) packing_gate.arm();
             for (int source = 0; source < 2; ++source)
                 buffers.process_router_notification_completion(0, source, epoch, 0, c.num_tokens);
@@ -823,6 +877,7 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
     }
     if (packing_threads != 1)
         throw std::runtime_error("expected one scatter worker to pack all dynamic generations");
+    require(warmups == (reserve_at_startup ? 1u : 0u));
 }
 
 static void test_async_scatter_lookup_retirement(bool fail) {

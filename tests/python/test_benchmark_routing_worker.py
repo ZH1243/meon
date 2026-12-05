@@ -138,7 +138,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
                    fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
                    benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False,
-                   first_reserved=False, ready_replay=False):
+                   first_reserved=False, ready_replay=False, fail_scatter_reservation=False):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -147,6 +147,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     test.assertIs(current_stream(0), setup_stream)
                 events.append((name, *args[1:]))
                 if name == "iteration-done" and args[1] == fail_done_epoch:
+                    return -1
+                if name == "reserve_scatter" and fail_scatter_reservation:
                     return -1
                 return 0
             return status_call
@@ -177,6 +179,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             library.rdma_proxy_finish_backward_returns = status("gradient-returns-done")
         if fail_done_epoch is not None:
             library.rdma_proxy_last_error = lambda: b"injected iteration_done failure"
+        if fail_scatter_reservation:
+            library.rdma_proxy_last_error = lambda: b"scatter upload warmup failed"
         if early:
             def arm(handle, epoch, stream, armed):
                 events.append(("early-reset", epoch, stream))
@@ -592,6 +596,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected inter-node combine stream failure"))
             if fail_done_epoch is not None:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected iteration_done failure"))
+            if fail_scatter_reservation:
+                stack.enter_context(self.assertRaisesRegex(RuntimeError, "scatter upload warmup failed"))
             if inter_combine and not split_api:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "requires a rebuilt native proxy"))
             if compute:
@@ -1333,6 +1339,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                             tile_major=tiled, has_reservation_api=has_api)
                 before_route = events[:events.index(("install", 0))]
                 self.assertEqual(before_route, [("init",), ("buffers",), ("provider",), *expected])
+
+    def test_scatter_warmup_failure_stops_before_route_zero(self):
+        events, _ = self.run_worker(compute=True, first_reserved=True, native_returns=True,
+                                    scatter_publication="threaded", fail_scatter_reservation=True)
+        self.assertEqual(events[events.index(("reserve_scatter", 2)):],
+                         [("reserve_scatter", 2), ("shutdown",), ("close", False), ("destroy",)])
 
 
 if __name__ == "__main__":

@@ -74,9 +74,10 @@ RDMA_PROXY_C_API int rdma_proxy_wait_down_wave_schedule(
 /* Optional startup reservation for threaded CPU scatter with dynamic routing.
  * Call on an initialized handle before preparing or installing generation zero.
  * address_columns is 1 for row-major output and 2 for N-tile-major output.
- * The proxy starts the idle scatter worker and owns its pinned storage and
- * readiness event through shutdown. Each nonempty generation binds its
- * current scatter destinations, weights and publication policy. */
+ * The first reservation starts the scatter worker and waits for its private
+ * setup upload to complete. The proxy owns the pinned storage and readiness
+ * event through shutdown. Each nonempty generation binds its current scatter
+ * destinations, weights and publication policy. */
 RDMA_PROXY_C_API int rdma_proxy_reserve_threaded_cpu_scatter(
     RdmaProxyHandle* handle, int32_t address_columns);
 

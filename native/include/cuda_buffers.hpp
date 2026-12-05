@@ -447,8 +447,9 @@ private:
     void prepare_cpu_scatter_batch(const int32_t* ranges);
     void upload_cpu_scatter_slab();
     void commit_cpu_scatter_prefix_locked();
-    void start_cpu_scatter_worker();
-    void cpu_scatter_worker_loop() noexcept;
+    void start_cpu_scatter_worker(bool warm_upload);
+    void cpu_scatter_worker_loop(bool warm_upload) noexcept;
+    void warm_cpu_scatter_upload();
     void quiesce_cpu_scatter_worker();
     void wait_threaded_cpu_scatter_ready(uint64_t iteration, uintptr_t cuda_stream, uint64_t timeout_ms);
     void publish_deferred_cpu_scatter_locked();
@@ -488,7 +489,8 @@ private:
     std::size_t cpu_scatter_worker_staged_rows_{0};
     uint64_t cpu_scatter_worker_ready_publication_count_{0};
     std::exception_ptr cpu_scatter_worker_error_;
-    // Only the friend test fixture installs this, before any epoch is active.
+    // Only the friend test fixture installs these before the worker uses them.
+    std::function<void()> cpu_scatter_warmup_test_hook_;
     std::function<void()> cpu_scatter_pack_test_hook_;
     std::function<void()> cpu_scatter_lookup_test_hook_;
     uintptr_t cpu_route_weights_device_{0};

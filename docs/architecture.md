@@ -61,6 +61,8 @@ A local, already-ready tile warms the up and down projections and the enabled ba
 
 With prepared local forwarding and complete-round scheduling, the NVLink submission thread warms its CUDA event query while the setup thread reserves gather and dispatch buffers. The submitter records a private event on its forwarding stream, waits for completion, queries it and destroys it. Reservation waits for both tasks. For every live route, including route 0, the exchange supplies its own gather event and forwarding waits for that event before it submits the first local batch.
 
+The first threaded CPU scatter reservation starts `rdma-scatter`. On its publication stream, this worker copies up to 64 KiB from the reserved pinned slab into temporary GPU storage and waits on a private completion event before reporting ready. Each nonempty threaded route still uploads its own packed addresses and optional weights after the final gather submission, then records the event that down-GEMM waits on.
+
 When QuACK supports caller-supplied identity indices in a multi-iteration
 dynamic run with down projection, the worker reserves and fills one read-only
 int32 identity vector before compute-stream warmup. Each packed row

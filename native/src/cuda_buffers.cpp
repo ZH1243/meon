@@ -1266,7 +1266,7 @@ void CudaBuffers::reserve_threaded_cpu_scatter(std::size_t address_columns) {
 #if RDMA_PROXY_HAVE_CUDA
     if (!config_.mock_mode) ensure_ready_event(cpu_scatter_ready_event_, "cudaEventCreate CPU scatter ready");
 #endif
-    start_cpu_scatter_worker();
+    start_cpu_scatter_worker(/*warm_upload=*/true);
 }
 
 CudaBuffers::CpuScatterLookupJob CudaBuffers::make_cpu_scatter_lookup_job(
@@ -1420,7 +1420,7 @@ void CudaBuffers::configure_cpu_scatter_threaded_locked(std::size_t bytes) {
         throw std::runtime_error("threaded CPU scatter requires nonempty complete gather geometry");
     configure_cpu_scatter_slab_locked(bytes, true);
     try {
-        start_cpu_scatter_worker();
+        start_cpu_scatter_worker(/*warm_upload=*/false);
     } catch (...) {
         cpu_scatter_active_bytes_ = 0;
         throw;
@@ -1657,17 +1657,50 @@ void CudaBuffers::commit_cpu_scatter_prefix_locked() {
     cpu_scatter_worker_cv_.notify_all();
 }
 
-void CudaBuffers::start_cpu_scatter_worker() {
+void CudaBuffers::warm_cpu_scatter_upload() {
+    ScopedPreparedRange warmup(true, "meon/setup/cpu_scatter_upload");
+    CudaForwardEvent copied(config_.mock_mode);
+    const auto record_and_wait = [&] {
+        if (cpu_scatter_warmup_test_hook_) cpu_scatter_warmup_test_hook_();
+        copied.record(router_notification_publication_stream_);
+        copied.synchronize();
+    };
+    if (config_.mock_mode) {
+        record_and_wait();
+        return;
+    }
+#if RDMA_PROXY_HAVE_CUDA
+    // Reservation holds the scheduler lock until this worker reports ready.
+    // Sample its pinned slab with a bounded bulk copy on the live upload stream.
+    const auto bytes = std::min<std::size_t>(cpu_scatter_host_slab_.bytes, 64 * 1024);
+    const auto stream = reinterpret_cast<cudaStream_t>(router_notification_publication_stream_);
+    void* scratch = nullptr;
+    check_cuda(cudaMalloc(&scratch, bytes), "cudaMalloc CPU scatter warmup destination");
+    std::unique_ptr<void, decltype(&cudaFree)> destination(scratch, cudaFree);
+    try {
+        check_cuda(cudaMemcpyAsync(destination.get(), cpu_scatter_host_slab_.ptr, bytes,
+                                   cudaMemcpyHostToDevice, stream), "cudaMemcpyAsync H2D CPU scatter warmup");
+        record_and_wait();
+    } catch (...) {
+        // The copy may be in flight even if recording its completion failed.
+        (void)cudaStreamSynchronize(stream);
+        throw;
+    }
+#endif
+}
+
+void CudaBuffers::start_cpu_scatter_worker(bool warm_upload) {
     std::unique_lock<std::mutex> lock(cpu_scatter_worker_mutex_);
     if (cpu_scatter_worker_error_) std::rethrow_exception(cpu_scatter_worker_error_);
     if (cpu_scatter_worker_stop_) throw std::runtime_error("CPU scatter worker is stopped");
     if (cpu_scatter_worker_thread_.joinable()) return;
-    cpu_scatter_worker_thread_ = std::thread(&CudaBuffers::cpu_scatter_worker_loop, this);
+    cpu_scatter_worker_thread_ = std::thread(&CudaBuffers::cpu_scatter_worker_loop, this, warm_upload);
     cpu_scatter_worker_cv_.wait(lock, [&] { return cpu_scatter_worker_ready_ || cpu_scatter_worker_error_; });
     if (cpu_scatter_worker_error_) std::rethrow_exception(cpu_scatter_worker_error_);
+    if (cpu_scatter_worker_stop_) throw std::runtime_error("CPU scatter worker stopped during startup");
 }
 
-void CudaBuffers::cpu_scatter_worker_loop() noexcept {
+void CudaBuffers::cpu_scatter_worker_loop(bool warm_upload) noexcept {
     try {
 #if defined(__linux__)
         pthread_setname_np(pthread_self(), "rdma-scatter");
@@ -1675,6 +1708,7 @@ void CudaBuffers::cpu_scatter_worker_loop() noexcept {
         pthread_setname_np("rdma-scatter");
 #endif
         select_cuda_device_for_thread(config_.cuda_device_id, config_.mock_mode);
+        if (warm_upload) warm_cpu_scatter_upload();
         auto& publication = router_notification_publication_buffers_;
         std::unique_lock<std::mutex> lock(cpu_scatter_worker_mutex_);
         cpu_scatter_worker_ready_ = true;
@@ -1820,10 +1854,11 @@ void CudaBuffers::quiesce_cpu_scatter_worker() {
 }
 
 void CudaBuffers::stop_cpu_scatter_worker() {
-    // A parked worker may outlive the most recent threaded route.
-    if (!cpu_scatter_worker_thread_.joinable() && !cpu_scatter_threaded_) return;
     {
         std::lock_guard<std::mutex> lock(cpu_scatter_worker_mutex_);
+        // Startup installs the thread handle under this lock. A reserved worker
+        // can already be running its setup upload before a route is configured.
+        if (!cpu_scatter_worker_thread_.joinable() && !cpu_scatter_threaded_) return;
         cpu_scatter_worker_stop_ = true;
         cpu_scatter_worker_cancelled_ = true;
         cpu_scatter_pending_lookup_.reset();

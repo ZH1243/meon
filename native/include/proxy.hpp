@@ -55,6 +55,7 @@ public:
     void retire_borrowed_benchmark_routing(uint64_t iteration);
     bool benchmark_metadata_reuse_available() const;
     void exchange_benchmark_metadata_reuse(uint64_t iteration);
+    void exchange_benchmark_metadata_ready(uint64_t iteration);
     void run();
     void run_once();
     bool prepare_early_up(uint64_t iteration, uintptr_t stream);
@@ -540,7 +541,7 @@ private:
     } local_publication_binding_;
     std::atomic<uint64_t> completed_routing_iterations_{0};
     bool benchmark_expert_lists_borrowed_{false};
-    uint64_t metadata_reuse_iteration_{0};
+    std::optional<uint64_t> metadata_reuse_iteration_;
     bool routing_failed_{false};
     // A dynamic route cannot be replaced while a forwarding poller still
     // scans the previous generation's vectors, even after its last copy.

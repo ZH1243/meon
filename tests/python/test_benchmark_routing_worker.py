@@ -138,7 +138,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
                    fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
                    benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False,
-                   first_reserved=False):
+                   first_reserved=False, ready_replay=False):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -257,6 +257,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
         class Provider:
             supports_metadata_before_staging = metadata_before_staging
+            uniform_iterations = False
             config = SimpleNamespace(num_tokens=8192)
             _all = staticmethod(lambda value: [value] * 16)
 
@@ -265,6 +266,15 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     test.assertTrue(enabled)
                     events.append(("reserve-first",))
                 return first_reserved
+
+            def begin_prepared_iterations(self, finish_setup):
+                finish_setup()
+                events.append(("startup-done",))
+                self.uniform_iterations = True
+                return True
+
+            def retire_completed(self, epoch):
+                events.append(("retire", epoch))
 
             def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute, weighted, peer_reuse):
                 self.device_indices = object() if native_publication else None
@@ -325,7 +335,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   exchange_staging_elapsed_ns=2000, install_elapsed_ns=3000,
                                   view_collection_elapsed_ns=375, route_view_mode="batched",
                                   r_ready_to_install_elapsed_ns=5000, retire_elapsed_ns=100,
-                                  reuse_barrier_ns=0, reuse_barrier="peer_tcp" if benchmark_peer_reuse and epoch else "gloo",
+                                  reuse_barrier_ns=0,
+                                  reuse_barrier="peer_tcp" if benchmark_peer_reuse and (self.uniform_iterations or epoch) else "gloo",
                                   rme2_stats={"metadata_launch_barrier_ms": 0.025},
                                   release_barrier_ns=0, source_route="receiver",
                                   source_route_storage="borrowed", a_idx_storage="exchange_device")
@@ -473,10 +484,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   return_token_timeout=2, down_output_reset=down_output_reset,
                                   check_return_token_results=need_counts, check_intra_node_combine=False,
                                   check_rdma_return_token_results=False, check_inter_node_combine=False,
-                                  benchmark_ready_up_gemm=False, check_projections=False, trace_down_ready=False)
+                                  benchmark_ready_up_gemm=ready_replay, check_projections=False, trace_down_ready=False)
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.dict(sys.modules, benchmark_metadata_backend=SimpleNamespace(
                 BenchmarkMetadataBackend=Provider)))
+            if ready_replay:
+                stack.enter_context(patch("benchmark_ready_up_gemm.benchmark_ready_up_gemm",
+                                          side_effect=lambda up, rows: events.append(("ready-replay", up.epoch, rows))))
             if backward:
                 def run(epoch, stream, down, coordinator, call, *, validate):
                     events.append(("gradient-ready", epoch))
@@ -605,6 +619,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     down_factory=self.down_factory)
                 self.assertLess(events.index(("reserve-first",)), events.index(("up-warmup",)))
                 self.assertLess(events.index(("up-warmup",)), events.index(("install", 0)))
+                self.assertLess(events.index(("startup-done",)), events.index(("exchange-submitted", 0)))
                 self.assertLess(next(i for i, event in enumerate(events) if event[0] == "bind-publication"),
                                 events.index(("exchange-submitted", 0)))
                 for epoch, count in enumerate(rows):
@@ -612,7 +627,34 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertEqual(events.count(("start-maps", epoch)), 1)
                     self.assertEqual(events.count(("arm-maps", epoch)), 1)
                     self.assertEqual(events.count(("native-request", epoch)), int(bool(count)))
+                    self.assertEqual(events.count(("retire", epoch)), 1)
+                    self.assertLess(events.index(("iteration-done", epoch)), events.index(("retire", epoch)))
+                    if epoch + 1 < len(rows):
+                        self.assertLess(events.index(("retire", epoch)), events.index(("exchange-submitted", epoch + 1)))
                 self.assertEqual(report.count("early_up_launch=1"), sum(bool(count) for count in rows))
+                self.assertEqual(report.count("phase=steady"), len(rows))
+                self.assertEqual(report.count("reuse_barrier=peer_tcp"), len(rows))
+                self.assertEqual(report.count("tail_retire_us="), len(rows))
+
+    def test_prepared_retirement_follows_backward_and_the_optional_final_forward_replay(self):
+        waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
+        for backward in (True, False):
+            with self.subTest(backward=backward), patch(
+                    "down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=waves):
+                events, _ = self.run_worker(
+                    compute=True, rows_per_epoch=(2, 1), first_reserved=True, early=True,
+                    native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
+                    scatter_publication="threaded", native_returns=True, inter_combine=True,
+                    down_output_reset="end-of-iteration", down_factory=self.down_factory,
+                    backward=backward, ready_replay=not backward)
+                for i, count in enumerate((2, 1)):
+                    done = events.index(("iteration-done", i))
+                    retired = events.index(("retire", i))
+                    if backward:
+                        self.assertLess(events.index(("gradient-returns-done", i)), done)
+                    self.assertLess(events.index(("tail-reset", count), done), retired)
+                if not backward:
+                    self.assertLess(events.index(("ready-replay", 1, 1)), events.index(("retire", 1)))
 
     def test_reserved_first_launch_failure_retires_the_polling_kernel(self):
         events, _ = self.run_worker(compute=True, early=True, first_reserved=True, native_publication=True,
@@ -621,6 +663,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         self.assertLess(events.index(("native-request", 0)), events.index(("cancel", 0)))
         self.assertLess(events.index(("cancel", 0)), events.index(("join-stream",)))
         self.assertIn(("close", False), events)
+        self.assertNotIn(("retire", 0), events)
         self.assertNotIn(("install", 1), events)
 
     def test_communication_only_prepares_every_epoch(self):

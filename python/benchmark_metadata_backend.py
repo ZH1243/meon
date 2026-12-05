@@ -146,6 +146,8 @@ class BenchmarkMetadataBackend:
 
     first_compute_supported = False
     first_compute_reserved = False
+    uniform_iterations_supported = False
+    uniform_iterations = False
 
     def __init__(self, library, handle, torch, device_buffers, *, concurrent_compute=False, weighted=False,
                  peer_reuse=True):
@@ -164,6 +166,7 @@ class BenchmarkMetadataBackend:
         self.failed = False
         self.aborted = False
         self.next_iteration = 0
+        self._pending_retirement = None
         self.source_snapshot_view = None
         self.batched_route_view = None
         self.wait_metadata = None
@@ -388,8 +391,8 @@ class BenchmarkMetadataBackend:
                 size.argtypes, size.restype = [], C.c_uint32
                 if size() == C.sizeof(BenchmarkDeviceWeights):
                     level = 2
-        # A legacy worker advertises at most 2. Use the existing collective so
-        # mixed versions never enter a startup collective that an old rank skips.
+        # Level 3 reserves the first route but still uses Gloo for its metadata.
+        # Only level 4 peers can enter the extra setup vote and use a marker at zero.
         first = getattr(self.session.lib, "rme2_supports_initial_local_forwarding", None)
         if (level == (2 if self.weighted else 1) and self.install_before_staging is not None
                 and getattr(self.library, "rdma_proxy_reserve_benchmark_compute", None) is not None
@@ -397,10 +400,13 @@ class BenchmarkMetadataBackend:
             first.argtypes, first.restype = [], C.c_int
             if first():
                 level = 3
+                if getattr(self.library, "rdma_proxy_exchange_benchmark_metadata_ready", None) is not None:
+                    level = 4
         shared_level = min(self._all(level))
         if not shared_level:
             return False
-        self.first_compute_supported = shared_level == 3
+        self.first_compute_supported = shared_level >= 3
+        self.uniform_iterations_supported = shared_level >= 4
         self.direct_weights = self.weighted and shared_level >= 2
         enable = self.session.enable_device_indices_and_weights if self.direct_weights else self.session.enable_device_indices
         self._setup_step("enabling exchange device indices", enable)
@@ -490,6 +496,29 @@ class BenchmarkMetadataBackend:
         votes = self._setup_step("reserving first iteration", reserve_local, gather_status=True)
         self.first_compute_reserved = all(vote == 0 for vote in votes)
         return self.first_compute_reserved
+
+    def begin_prepared_iterations(self, finish_setup):
+        """Join startup on every rank before the first measured generation."""
+        if not (self.first_compute_reserved and self.uniform_iterations_supported):
+            return False
+        self._setup_step("finishing prepared iteration setup", finish_setup)
+        if self.exchange_metadata_reuse is not None:
+            ready = self.library.rdma_proxy_exchange_benchmark_metadata_ready
+            ready.argtypes, ready.restype = [C.c_void_p, C.c_uint64], C.c_int
+            self.exchange_metadata_reuse = ready
+        self.uniform_iterations = True
+        return True
+
+    def retire_completed(self, iteration):
+        """Release this iteration's exchange storage after its final consumer has joined."""
+        if self.closed or self.failed or self._pending_retirement != iteration:
+            raise RuntimeError("benchmark retirement requires this iteration's live route")
+        try:
+            self._check(self.retire_routing(self.handle, iteration), "retiring the completed benchmark routing")
+            self._pending_retirement = None
+        except BaseException:
+            self.failed = True
+            raise
 
     def enable_handoff_trace(self):
         """Enable publication and metadata-wait marks before the first submission."""
@@ -597,6 +626,8 @@ class BenchmarkMetadataBackend:
         """Optionally install metadata before staging completes and expose extents to an early binder."""
         if self.closed or self.failed or iteration != self.next_iteration:
             raise RuntimeError("benchmark metadata requires an active session and consecutive iterations")
+        if self.uniform_iterations and self._pending_retirement is not None:
+            raise RuntimeError("retire the completed benchmark route before generating its successor")
         split = split_staging_wait or on_metadata_installed is not None
         if split and not ((iteration or self.first_compute_reserved) and compute_extents and self.supports_metadata_before_staging):
             raise RuntimeError("early metadata requires a refreshed or pre-reserved direct route and compute extents")
@@ -610,11 +641,11 @@ class BenchmarkMetadataBackend:
             # Drain readers of both the peer records and our outgoing snapshot
             # before this rank or its peers can overwrite either for the next epoch.
             reuse_start = r_ready
-            if iteration and self.retire_routing is not None:
+            if not self.uniform_iterations and iteration and self.retire_routing is not None:
                 self._check(self.retire_routing(self.handle, iteration - 1),
                             "retiring the previous benchmark routing")
                 reuse_start = time.perf_counter_ns()
-            use_peer_reuse = iteration > 0 and self.exchange_metadata_reuse is not None
+            use_peer_reuse = (self.uniform_iterations or iteration > 0) and self.exchange_metadata_reuse is not None
             if use_peer_reuse:
                 self._check(self.exchange_metadata_reuse(self.handle, iteration), "exchanging metadata reuse marker")
             else:
@@ -687,6 +718,8 @@ class BenchmarkMetadataBackend:
                 device_indices=self.device_indices is not None, weight_storage=weight_storage,
                 forwarding_handoff=forwarding_handoff, reuse_barrier="peer_tcp" if use_peer_reuse else "gloo")
             self._last_stats = snapshot if split else snapshot.report
+            if self.uniform_iterations:
+                self._pending_retirement = iteration
             self.next_iteration += 1
             return extents, released - started
         except BaseException:

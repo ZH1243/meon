@@ -19,6 +19,7 @@ class ProviderTests(unittest.TestCase):
         p.aborted = False
         p.native_forwarding_submit = None
         p.next_iteration = 0
+        p._pending_retirement = None
         p.weighted = False
         p.direct_weights = False
         p.generator_weights = ()
@@ -538,6 +539,77 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.next_iteration, 1)
         self.assertEqual(p.last_stats["local_forwarding_handoff"], "exchange_worker")
 
+    def test_prepared_iterations_negotiate_readiness_and_retire_each_own_route(self):
+        for peer_level, peer_tcp, weighted in itertools.product((3, 4), (False, True), (False, True)):
+            with self.subTest(level=peer_level, peer_tcp=peer_tcp, weighted=weighted):
+                p = self.provider()
+                events = []
+                p.weighted = weighted
+                p.rank, p.plan, p.stream, p.session = 0, object(), MagicMock(), MagicMock()
+                p.device_indices = backend.BenchmarkDeviceIndices()
+                p.wait_metadata = p.install_before_staging = p.complete_staging = MagicMock(return_value=0)
+                p.install_device_indices = p.install_before_staging
+                record = backend.BenchmarkWeightedRouting() if weighted else backend.BenchmarkRouting()
+                p._collect_route_views = lambda i: (record, backend.BenchmarkHostRoute())
+                def reserve(handle, flag):
+                    flag._obj.value = 1
+                    return 0
+                p.library = SimpleNamespace(
+                    rdma_proxy_reserve_benchmark_compute=MagicMock(side_effect=reserve),
+                    rdma_proxy_benchmark_device_weights_descriptor_size=MagicMock(
+                        return_value=C.sizeof(backend.BenchmarkDeviceWeights)),
+                    rdma_proxy_exchange_benchmark_metadata_ready=MagicMock(
+                        side_effect=lambda h, i: events.append(("ready", i)) or 0),
+                    rdma_proxy_get_routing_extents=MagicMock(return_value=0))
+                p._all = MagicMock(side_effect=lambda value: [value] * 15 + [peer_level if value == 4 else value])
+                self.assertTrue(p._enable_device_indices())
+                p._all.assert_any_call(4)
+                self.assertTrue(p.reserve_first_compute(True))
+                p._all.reset_mock()
+                p._generate = lambda i: events.append(("generate", i))
+                p._barrier = lambda: events.append("gloo")
+                p.native_forwarding_submit = lambda seq, plan, stream: events.append(("submit", seq))
+                p.retire_routing = lambda h, i: events.append(("retire", i)) or 0
+                if peer_tcp:
+                    p.exchange_metadata_reuse = lambda h, i: events.append(("legacy", i)) or 0
+                uniform = p.begin_prepared_iterations(lambda: events.append("startup"))
+                self.assertEqual(uniform, peer_level == 4)
+                self.assertEqual(p._all.call_count, int(uniform))
+                expected = ["startup"] if uniform else []
+                for i in range(5):
+                    p.prepare(i, split_staging_wait=True)
+                    expected.append(("generate", i))
+                    if i and not uniform:
+                        expected.append(("retire", i - 1))
+                    if peer_tcp and (uniform or i):
+                        expected.append(("ready" if uniform else "legacy", i))
+                    else:
+                        expected.append("gloo")
+                    expected.append(("submit", i + 1))
+                    self.assertEqual(p.last_stats["reuse_barrier"], "peer_tcp" if peer_tcp and (uniform or i) else "gloo")
+                    if uniform:
+                        with self.assertRaisesRegex(RuntimeError, "retire the completed"):
+                            p.prepare(i + 1, split_staging_wait=True)
+                        p.retire_completed(i)
+                        expected.append(("retire", i))
+                        with self.assertRaisesRegex(RuntimeError, "live route"):
+                            p.retire_completed(i)
+                self.assertEqual(events, expected)
+
+    def test_failed_tail_retirement_prevents_next_generation(self):
+        p = self.provider()
+        p.uniform_iterations = True
+        p._pending_retirement, p.next_iteration = 0, 1
+        p.library = SimpleNamespace(rdma_proxy_last_error=lambda: b"reader failed")
+        p.retire_routing = MagicMock(return_value=-1)
+        p._generate = MagicMock()
+        with self.assertRaisesRegex(RuntimeError, "reader failed"):
+            p.retire_completed(0)
+        with self.assertRaisesRegex(RuntimeError, "active session"):
+            p.prepare(1)
+        self.assertEqual(p._pending_retirement, 0)
+        p._generate.assert_not_called()
+
     def test_early_metadata_releases_staging_with_or_without_an_extents_callback(self):
         failures = (None, "metadata", "forward", "views", "install", "staging", "release")
         modes = ("none", "caller", "exchange_worker")
@@ -724,21 +796,26 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue(p.failed)
 
     def test_failed_metadata_reuse_stops_before_graph_submission(self):
-        p = self.provider()
-        p.next_iteration = 1
-        p._generate, p.stream, p._barrier, p.session = MagicMock(), MagicMock(), MagicMock(), MagicMock()
-        p.retire_routing = MagicMock(return_value=0)
-        p.exchange_metadata_reuse = MagicMock(return_value=-1)
-        p.library = SimpleNamespace(rdma_proxy_last_error=lambda: b"unexpected peer marker")
-        with self.assertRaisesRegex(RuntimeError, "unexpected peer marker"):
-            p.prepare(1)
-        p.retire_routing.assert_called_once_with(p.handle, 0)
-        p.exchange_metadata_reuse.assert_called_once_with(p.handle, 1)
-        p._barrier.assert_not_called()
-        p.session.submit.assert_not_called()
-        self.assertEqual(p.next_iteration, 1)
-        with self.assertRaisesRegex(RuntimeError, "active session"):
-            p.prepare(1)
+        for epoch in (0, 1):
+            with self.subTest(epoch=epoch):
+                p = self.provider()
+                p.next_iteration, p.uniform_iterations = epoch, epoch == 0
+                p._generate, p.stream, p._barrier, p.session = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+                p.retire_routing = MagicMock(return_value=0)
+                p.exchange_metadata_reuse = MagicMock(return_value=-1)
+                p.library = SimpleNamespace(rdma_proxy_last_error=lambda: b"unexpected peer marker")
+                with self.assertRaisesRegex(RuntimeError, "unexpected peer marker"):
+                    p.prepare(epoch)
+                if epoch:
+                    p.retire_routing.assert_called_once_with(p.handle, 0)
+                else:
+                    p.retire_routing.assert_not_called()
+                p.exchange_metadata_reuse.assert_called_once_with(p.handle, epoch)
+                p._barrier.assert_not_called()
+                p.session.submit.assert_not_called()
+                self.assertEqual(p.next_iteration, epoch)
+                with self.assertRaisesRegex(RuntimeError, "active session"):
+                    p.prepare(epoch)
 
     def test_failed_install_does_not_query_extents_or_advance_epoch(self):
         p = self.provider()

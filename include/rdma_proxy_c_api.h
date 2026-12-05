@@ -74,13 +74,15 @@ RDMA_PROXY_C_API int rdma_proxy_wait_down_wave_schedule(
 /* Optional startup reservation for threaded CPU scatter with dynamic routing.
  * Call on an initialized handle before preparing or installing generation zero.
  * address_columns is 1 for row-major output and 2 for N-tile-major output.
- * The proxy owns the pinned storage through shutdown. Each nonempty generation
- * still binds its current scatter destinations, weights and publication policy. */
+ * The proxy starts the idle scatter worker and owns its pinned storage and
+ * readiness event through shutdown. Each nonempty generation binds its
+ * current scatter destinations, weights and publication policy. */
 RDMA_PROXY_C_API int rdma_proxy_reserve_threaded_cpu_scatter(
     RdmaProxyHandle* handle, int32_t address_columns);
 
 /* After binding the benchmark allocator's device slots and before route zero,
- * reserve persistent gather storage. Sets reserved to 1 on supported paths,
+ * reserve persistent gather storage, dispatch scratch and the up reset event.
+ * Sets reserved to 1 on supported paths,
  * 0 otherwise. No route, ready prefix, or transport epoch is published. */
 RDMA_PROXY_C_API int rdma_proxy_reserve_benchmark_compute(RdmaProxyHandle* handle, int32_t* reserved);
 
@@ -443,6 +445,12 @@ RDMA_PROXY_C_API int rdma_proxy_retire_borrowed_benchmark_routing(RdmaProxyHandl
  * with payload iteration control and shutdown. A wire error requires teardown. */
 RDMA_PROXY_C_API int rdma_proxy_benchmark_metadata_reuse_available(RdmaProxyHandle* handle, int32_t* available);
 RDMA_PROXY_C_API int rdma_proxy_exchange_benchmark_metadata_reuse(RdmaProxyHandle* handle, uint64_t iteration);
+/* Same peer marker and local graph launch barrier as above. Also accepts
+ * iteration 0 after all ranks reserve compute and finish startup. For every
+ * iteration, call once after route generation and before submitting any
+ * staging or graph work. Retire the route after its last forward, backward
+ * and external readers complete, before any rank can reuse its storage. */
+RDMA_PROXY_C_API int rdma_proxy_exchange_benchmark_metadata_ready(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_get_routing_extents(
     RdmaProxyHandle* handle, uint64_t* indices_per_source, uint64_t* table_rows);
 

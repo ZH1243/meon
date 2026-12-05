@@ -49,6 +49,13 @@ void check_cuda(cudaError_t status, const char* what) {
     }
 }
 
+void ensure_ready_event(void*& storage, const char* operation) {
+    if (storage) return;
+    cudaEvent_t event{};
+    check_cuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), operation);
+    storage = event;
+}
+
 void check_cuda_driver(CUresult status, const char* what) {
     if (status == CUDA_SUCCESS) return;
     const char* name = nullptr;
@@ -788,24 +795,9 @@ void CudaBuffers::install_iteration_expert_metadata(
     ScopedPreparedRange expert_lock_wait(trace_install, "router/route_install/expert_lock_wait", iteration);
     std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
     expert_lock_wait.end();
-    if (metadata_generations_installed_ && config_.nvlink_forward_completion_notifications_enabled) {
-        check_early_up_cancelled();
-        early_up_iteration_.reset();
-        {
-            ScopedPreparedRange down_wait(trace_install && down_wave_.device,
-                                          "router/route_install/down_worker_wait", iteration);
-            quiesce_down_wave_worker();
-        }
-        if (cpu_scatter_threaded_) {
-            ScopedPreparedRange scatter_wait(trace_install, "router/route_install/scatter_worker_wait", iteration);
-            quiesce_cpu_scatter_worker();
-        }
-        if (cpu_scatter_threaded_ || down_wave_.device)
-            select_cuda_device_for_thread(config_.cuda_device_id, config_.mock_mode);
-        // Retire descriptor and scatter DMA before replacing the old route.
-        synchronize_cuda_stream(router_notification_publication_stream_, config_.mock_mode);
-    }
-    if (metadata_generations_installed_) clear_iteration_cpu_scatter();
+    if (config_.nvlink_forward_completion_notifications_enabled) check_early_up_cancelled();
+    if (iteration_publication_active_) retire_iteration_publication_locked(iteration, trace_install);
+    iteration_publication_active_ = true;  // Partial installations must also retire on teardown.
     for (auto& table : tables) {
         const auto slot = static_cast<std::size_t>(table.source_node_rank) *
             config_.num_gpus_per_node + table.source_gpu_index;
@@ -816,15 +808,34 @@ void CudaBuffers::install_iteration_expert_metadata(
     ++metadata_generations_installed_;
 }
 
+void CudaBuffers::retire_iteration_publication_locked(uint64_t iteration, bool trace_install) {
+    if (config_.nvlink_forward_completion_notifications_enabled) {
+        early_up_iteration_.reset();
+        {
+            ScopedPreparedRange down_wait(trace_install && down_wave_.device,
+                                          "router/route_install/down_worker_wait", iteration);
+            quiesce_down_wave_worker();
+        }
+        if (cpu_scatter_threaded_ && cpu_scatter_worker_thread_.joinable()) {
+            ScopedPreparedRange scatter_wait(trace_install, "router/route_install/scatter_worker_wait", iteration);
+            quiesce_cpu_scatter_worker();
+        }
+        if (cpu_scatter_threaded_ || down_wave_.device)
+            select_cuda_device_for_thread(config_.cuda_device_id, config_.mock_mode);
+        // Retire descriptor and scatter DMA before replacing the old route.
+        synchronize_cuda_stream(router_notification_publication_stream_, config_.mock_mode);
+    }
+    clear_iteration_cpu_scatter();
+    iteration_publication_active_ = false;
+}
+
 void CudaBuffers::retire_borrowed_expert_metadata() {
     std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
-    quiesce_down_wave_worker();
-    if (cpu_scatter_threaded_ && cpu_scatter_worker_thread_.joinable())
-        quiesce_cpu_scatter_worker();
+    if (iteration_publication_active_)
+        retire_iteration_publication_locked(router_computation_scheduler_state_.iteration, false);
     // A failed installation can leave index copies or the tail-clear kernel in
     // flight. Fence those writes before the exchange can recycle its slots.
     finish_borrowed_index_writes();
-    early_up_iteration_.reset();
     for (auto& buffer : nvlink_recv_buffers_) {
         if (buffer.expert_metadata.has_borrowed_expert_lists()) {
             buffer.expert_metadata_ready = false;
@@ -896,6 +907,9 @@ void CudaBuffers::reserve_benchmark_compute() {
     if (!config_.router_dynamic_routing_enabled || metadata_generations_installed_)
         throw std::runtime_error("reserve benchmark compute storage before the first route");
     initialize_router_computation_scheduler_locked(nullptr, true);
+#if RDMA_PROXY_HAVE_CUDA
+    if (!config_.mock_mode) ensure_ready_event(early_up_reset_event_, "create early up reset event");
+#endif
 }
 
 void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxyBenchmarkDeviceIndices* device_indices,
@@ -1249,6 +1263,10 @@ void CudaBuffers::reserve_threaded_cpu_scatter(std::size_t address_columns) {
     if (metadata_generations_installed_)
         throw std::runtime_error("reserve threaded CPU scatter before routing installation");
     reserve_threaded_cpu_scatter_locked(address_columns);
+#if RDMA_PROXY_HAVE_CUDA
+    if (!config_.mock_mode) ensure_ready_event(cpu_scatter_ready_event_, "cudaEventCreate CPU scatter ready");
+#endif
+    start_cpu_scatter_worker();
 }
 
 CudaBuffers::CpuScatterLookupJob CudaBuffers::make_cpu_scatter_lookup_job(
@@ -1401,13 +1419,11 @@ void CudaBuffers::configure_cpu_scatter_threaded_locked(std::size_t bytes) {
         !publication.host_table.ptr)
         throw std::runtime_error("threaded CPU scatter requires nonempty complete gather geometry");
     configure_cpu_scatter_slab_locked(bytes, true);
-    if (!cpu_scatter_worker_thread_.joinable()) {
-        try {
-            cpu_scatter_worker_thread_ = std::thread(&CudaBuffers::cpu_scatter_worker_loop, this);
-        } catch (...) {
-            cpu_scatter_active_bytes_ = 0;
-            throw;
-        }
+    try {
+        start_cpu_scatter_worker();
+    } catch (...) {
+        cpu_scatter_active_bytes_ = 0;
+        throw;
     }
     cpu_scatter_threaded_ = true;
 }
@@ -1438,12 +1454,7 @@ void CudaBuffers::configure_cpu_scatter_slab_locked(std::size_t bytes, bool thre
         std::memset(slab + layout.scatter_bytes, 0, layout.weight_offset - layout.scatter_bytes);
     }
 #if RDMA_PROXY_HAVE_CUDA
-    if (!config_.mock_mode && !cpu_scatter_ready_event_) {
-        cudaEvent_t event = nullptr;
-        check_cuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming),
-                   "cudaEventCreate CPU scatter ready");
-        cpu_scatter_ready_event_ = event;
-    }
+    if (!config_.mock_mode) ensure_ready_event(cpu_scatter_ready_event_, "cudaEventCreate CPU scatter ready");
 #endif
     cpu_scatter_weight_offset_ = layout.weight_offset;
     cpu_scatter_active_bytes_ = bytes;
@@ -1646,6 +1657,16 @@ void CudaBuffers::commit_cpu_scatter_prefix_locked() {
     cpu_scatter_worker_cv_.notify_all();
 }
 
+void CudaBuffers::start_cpu_scatter_worker() {
+    std::unique_lock<std::mutex> lock(cpu_scatter_worker_mutex_);
+    if (cpu_scatter_worker_error_) std::rethrow_exception(cpu_scatter_worker_error_);
+    if (cpu_scatter_worker_stop_) throw std::runtime_error("CPU scatter worker is stopped");
+    if (cpu_scatter_worker_thread_.joinable()) return;
+    cpu_scatter_worker_thread_ = std::thread(&CudaBuffers::cpu_scatter_worker_loop, this);
+    cpu_scatter_worker_cv_.wait(lock, [&] { return cpu_scatter_worker_ready_ || cpu_scatter_worker_error_; });
+    if (cpu_scatter_worker_error_) std::rethrow_exception(cpu_scatter_worker_error_);
+}
+
 void CudaBuffers::cpu_scatter_worker_loop() noexcept {
     try {
 #if defined(__linux__)
@@ -1656,6 +1677,8 @@ void CudaBuffers::cpu_scatter_worker_loop() noexcept {
         select_cuda_device_for_thread(config_.cuda_device_id, config_.mock_mode);
         auto& publication = router_notification_publication_buffers_;
         std::unique_lock<std::mutex> lock(cpu_scatter_worker_mutex_);
+        cpu_scatter_worker_ready_ = true;
+        cpu_scatter_worker_cv_.notify_all();
         for (;;) {
             cpu_scatter_worker_cv_.wait(lock, [&] {
                 return cpu_scatter_worker_stop_ || cpu_scatter_pending_lookup_ ||
@@ -2157,11 +2180,7 @@ bool CudaBuffers::prepare_early_up(uint64_t iteration, uintptr_t compute_stream)
     write_gather_ready_rows(0);
 #if RDMA_PROXY_HAVE_CUDA
     if (!config_.mock_mode) {
-        if (!early_up_reset_event_) {
-            cudaEvent_t event{};
-            check_cuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "create early up reset event");
-            early_up_reset_event_ = event;
-        }
+        ensure_ready_event(early_up_reset_event_, "create early up reset event");
         const auto event = reinterpret_cast<cudaEvent_t>(early_up_reset_event_);
         check_cuda(cudaEventRecord(event, reinterpret_cast<cudaStream_t>(router_notification_publication_stream_)),
                    "record early up reset");

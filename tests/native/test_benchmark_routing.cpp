@@ -30,6 +30,13 @@ template<class F> void expect_error(F operation) {
 
 namespace rdma_proxy {
 struct BenchmarkRoutingTestAccess {
+    static bool split_storage_reserved(const Proxy& proxy) {
+        const auto tokens = proxy.config_.num_tokens;
+        return proxy.split_benchmark_receive_.indices.capacity() >= tokens &&
+               proxy.split_benchmark_receive_.next_masks.capacity() >= tokens &&
+               proxy.peers_.at(0).router_x4.capacity() >= tokens &&
+               proxy.local_router_next_destination_token_.capacity() >= proxy.forwarding_destinations_.size();
+    }
     static void use_mock_staging_event(Proxy& proxy) {
         proxy.benchmark_staging_event_ready_ = [](void* handle, bool) {
             auto& event = *static_cast<MockStagingEvent*>(handle);
@@ -1154,7 +1161,8 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             const auto allocations = rank.allocations.size();
             rank.proxy->reserve_benchmark_compute();
             const auto& pub = rank.proxy->router_notification_publication_buffers();
-            if (rank.allocations.size() != allocations || pub.a_idx_capacity || pub.table_rows ||
+            if (!BenchmarkRoutingTestAccess::split_storage_reserved(*rank.proxy) ||
+                rank.allocations.size() != allocations || pub.a_idx_capacity || pub.table_rows ||
                 !pub.device_pooled_table.ptr || !rank.device_indices[0] ||
                 rank.proxy->router_computation_scheduler_state().initialized)
                 throw std::runtime_error("reservation installed a route or lost persistent storage");

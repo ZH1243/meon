@@ -55,6 +55,12 @@ struct CpuScatterTestAccess {
     static const CpuPinnedBuffer& slab(const CudaBuffers& buffers) {
         return buffers.cpu_scatter_host_slab_;
     }
+    static void require_reserved_worker(CudaBuffers& buffers) {
+        std::lock_guard<std::mutex> lock(buffers.cpu_scatter_worker_mutex_);
+        require(buffers.cpu_scatter_worker_thread_.joinable() && buffers.cpu_scatter_worker_ready_);
+        require(!buffers.cpu_scatter_worker_epoch_valid_ && !buffers.cpu_scatter_worker_busy_);
+        if (!buffers.config_.mock_mode) require(buffers.cpu_scatter_ready_event_ != nullptr);
+    }
     static void set_hook(CudaBuffers& buffers, std::function<void()> hook) {
         buffers.cpu_scatter_pack_test_hook_ = std::move(hook);
     }
@@ -660,6 +666,7 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
     void* pinned = nullptr;
     if (reserve_at_startup) {
         buffers.reserve_threaded_cpu_scatter(columns);
+        CpuScatterTestAccess::require_reserved_worker(buffers);
         const auto& slab = CpuScatterTestAccess::slab(buffers);
         pinned = slab.ptr;
         require(pinned && slab.bytes == reserved_bytes);

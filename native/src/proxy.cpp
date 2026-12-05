@@ -833,11 +833,23 @@ bool Proxy::benchmark_metadata_reuse_available() const {
 }
 
 void Proxy::exchange_benchmark_metadata_reuse(uint64_t iteration) {
+    if (!iteration && benchmark_metadata_reuse_available())
+        throw std::runtime_error("metadata reuse requires a completed previous iteration with its borrowed route retired");
+    exchange_benchmark_metadata_ready(iteration);
+}
+
+void Proxy::exchange_benchmark_metadata_ready(uint64_t iteration) {
     if (!benchmark_metadata_reuse_available())
         throw std::runtime_error("benchmark metadata reuse requires a persistent peer channel");
-    if (!iteration || !routing_install_required(iteration) || routing_iteration_ != iteration - 1 ||
-        benchmark_expert_lists_borrowed_)
+    const bool ready_to_install = routing_install_required(iteration) && !benchmark_expert_lists_borrowed_;
+    if (iteration == 0) {
+        if (!benchmark_compute_reserved_ || routing_iteration_ || !ready_to_install)
+            throw std::runtime_error("the first metadata marker requires reserved compute storage before route submission");
+    } else if (!ready_to_install || routing_iteration_ != iteration - 1) {
         throw std::runtime_error("metadata reuse requires a completed previous iteration with its borrowed route retired");
+    }
+    if (prepared_forwarding_ && prepared_forwarding_->staging.epoch == forward_epoch(iteration) + 1)
+        throw std::runtime_error("metadata readiness must precede local staging release");
     if (metadata_reuse_iteration_ == iteration)
         throw std::runtime_error("metadata reuse already exchanged for iteration " + std::to_string(iteration));
     try {
@@ -1424,6 +1436,17 @@ bool Proxy::reserve_benchmark_compute() {
     if (!benchmark_compute_reserved_) {
         try {
             cuda_buffers_.reserve_benchmark_compute();
+            std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+            split_benchmark_receive_.indices.reserve(config_.num_tokens);
+            split_benchmark_receive_.next_masks.reserve(config_.num_tokens);
+            local_router_next_destination_token_.reserve(forwarding_destinations_.size());
+            const auto chunks = config_.num_tokens / config_.tokens_per_chunk +
+                                (config_.num_tokens % config_.tokens_per_chunk != 0);
+            for (auto& peer : peers_) {
+                // The split installer swaps this storage with next_masks each iteration.
+                peer.router_x4.reserve(config_.num_tokens);
+                for (auto& worker : peer.workers) worker->reserve_expected_chunks(chunks);
+            }
             benchmark_compute_reserved_ = true;
         } catch (...) {
             routing_failed_ = true;
@@ -1879,7 +1902,7 @@ void Proxy::shutdown() {
     local_publication_binding_ = {};
     benchmark_compute_reserved_ = false;
     completed_routing_iterations_ = 0;
-    metadata_reuse_iteration_ = 0;
+    metadata_reuse_iteration_.reset();
     dynamic_payload_active_.store(false);
     routing_failed_ = false;
     release_local_iteration_sync();

@@ -360,10 +360,12 @@ private:
     void free_pinned_buffer(CpuPinnedBuffer& buffer);
     void validate_expert_metadata(const RouterExpertMetadata& metadata, bool validate_indices) const;
     void assign_expert_metadata(NvlinkReceiveBuffer& buffer, RouterExpertMetadata metadata);
+    void retire_iteration_publication_locked(uint64_t iteration, bool trace_install);
     void clear_iteration_cpu_scatter();
     void initialize_router_computation_scheduler_locked(const RdmaProxyBenchmarkDeviceIndices* device_indices = nullptr,
                                                        bool reserve_only = false);
     uint64_t metadata_generations_installed_{0};
+    bool iteration_publication_active_{false};
     void finish_borrowed_index_writes();
     bool borrowed_index_writes_pending_{false};
     bool is_router_computation_input(const NvlinkReceiveBuffer& buffer) const;
@@ -445,6 +447,7 @@ private:
     void prepare_cpu_scatter_batch(const int32_t* ranges);
     void upload_cpu_scatter_slab();
     void commit_cpu_scatter_prefix_locked();
+    void start_cpu_scatter_worker();
     void cpu_scatter_worker_loop() noexcept;
     void quiesce_cpu_scatter_worker();
     void wait_threaded_cpu_scatter_ready(uint64_t iteration, uintptr_t cuda_stream, uint64_t timeout_ms);
@@ -471,6 +474,7 @@ private:
     // Final consumers sleep separately from per-prefix work/progress waiters.
     std::condition_variable cpu_scatter_worker_ready_cv_;
     bool cpu_scatter_worker_busy_{false};
+    bool cpu_scatter_worker_ready_{false};
     // Installed source indices are immutable until the worker is quiesced.
     // The job owns its output bases and borrows only the host result arrays.
     std::optional<CpuScatterLookupJob> cpu_scatter_pending_lookup_;

@@ -27,11 +27,12 @@ struct IterationBarrierTestAccess {
         if (start) proxy.synchronize_iteration_start(iteration);
         else proxy.synchronize_iteration(iteration);
     }
-    static void retired_previous_route(Proxy& proxy, uint64_t iteration) {
+    static void before_metadata(Proxy& proxy, uint64_t iteration) {
         proxy.initialized_ = true;
-        proxy.routing_iteration_ = iteration - 1;
+        if (iteration) proxy.routing_iteration_ = iteration - 1;
         proxy.completed_routing_iterations_ = iteration;
     }
+    static void reserve_first(Proxy& proxy) { proxy.benchmark_compute_reserved_ = true; }
 };
 
 } // namespace rdma_proxy
@@ -151,12 +152,12 @@ void check_metadata_launch_with_late_peer(uint16_t port) {
         config.router_dynamic_routing_enabled = config.router_benchmark_metadata_enabled = true;
         config.num_iterations = 3;
         ranks[rank] = std::make_unique<Proxy>(config);
-        launch_arrivals[rank].store(1);  // Iteration zero used Gloo. The graph sequence starts at one.
+        launch_arrivals[rank].store(0);
     }
     for (int gpu = 0; gpu < gpus; ++gpu) negotiate(*ranks[gpu], *ranks[gpus + gpu]);
 
-    for (uint64_t iteration : {1u, 2u}) {
-        const int late = iteration == 1 ? world - 1 : 0;
+    for (uint64_t iteration = 0; iteration < 3; ++iteration) {
+        const int late = iteration % 2 == 0 ? world - 1 : 0;
         const auto sequence = iteration + 1;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         auto pause = [&] {
@@ -164,8 +165,18 @@ void check_metadata_launch_with_late_peer(uint16_t port) {
             std::this_thread::yield();
         };
         auto submit = [&](int rank) {
-            Access::retired_previous_route(*ranks[rank], iteration);
-            ranks[rank]->exchange_benchmark_metadata_reuse(iteration);
+            auto& proxy = *ranks[rank];
+            Access::before_metadata(proxy, iteration);
+            if (iteration == 0) {
+                bool rejected = false;
+                try { proxy.exchange_benchmark_metadata_ready(0); }
+                catch (const std::runtime_error& e) {
+                    rejected = std::string(e.what()).find("reserved compute") != std::string::npos;
+                }
+                require(rejected, "accepted first metadata marker without compute reservation");
+                Access::reserve_first(proxy);
+            }
+            proxy.exchange_benchmark_metadata_ready(iteration);
             // The metadata worker publishes this sequence before its graph can write.
             launch_arrivals[rank].store(sequence);
             const int base = rank / gpus * gpus;
@@ -184,6 +195,10 @@ void check_metadata_launch_with_late_peer(uint16_t port) {
                         "a node launched metadata while the opposite node still held a route");
         submit(late);
         for (auto& launch : launches) if (launch.valid()) launch.get();
+        bool duplicate = false;
+        try { ranks.front()->exchange_benchmark_metadata_ready(iteration); }
+        catch (const std::runtime_error& e) { duplicate = std::string(e.what()).find("already exchanged") != std::string::npos; }
+        require(duplicate, "accepted a duplicate metadata marker");
     }
 }
 

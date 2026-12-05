@@ -667,15 +667,24 @@ extern "C" int rdma_proxy_benchmark_metadata_reuse_available(RdmaProxyHandle* ha
     return 0;
 }
 
-extern "C" int rdma_proxy_exchange_benchmark_metadata_reuse(RdmaProxyHandle* handle, uint64_t iteration) {
+static int exchange_benchmark_metadata_marker(RdmaProxyHandle* handle, uint64_t iteration,
+                                              void (rdma_proxy::Proxy::*exchange)(uint64_t)) {
     clear_error();
     try {
         if (!handle || !handle->initialized || handle->shut_down || handle->finished ||
             iteration != handle->next_iteration)
             throw std::runtime_error("metadata reuse requires the next unfinished proxy iteration");
-        handle->proxy.exchange_benchmark_metadata_reuse(iteration);
+        (handle->proxy.*exchange)(iteration);
         return 0;
     } catch (...) { return record_current_exception(); }
+}
+
+extern "C" int rdma_proxy_exchange_benchmark_metadata_reuse(RdmaProxyHandle* handle, uint64_t iteration) {
+    return exchange_benchmark_metadata_marker(handle, iteration, &rdma_proxy::Proxy::exchange_benchmark_metadata_reuse);
+}
+
+extern "C" int rdma_proxy_exchange_benchmark_metadata_ready(RdmaProxyHandle* handle, uint64_t iteration) {
+    return exchange_benchmark_metadata_marker(handle, iteration, &rdma_proxy::Proxy::exchange_benchmark_metadata_ready);
 }
 
 extern "C" int rdma_proxy_prepare_routing(RdmaProxyHandle* handle, uint64_t iteration) {

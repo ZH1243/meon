@@ -2275,13 +2275,16 @@ def print_benchmark_routing(node, gpu, iteration, elapsed_ns, stats, up_submitte
     native_stats = stats.get("rme2_stats", {})
     if "metadata_launch_barrier_ms" in native_stats:
         metadata_wait += f" metadata_launch_barrier_us={native_stats['metadata_launch_barrier_ms'] * 1000:.3f}"
+    tail_retire = (f" tail_retire_us={stats['tail_retire_ns'] / 1000:.3f}"
+                   if "tail_retire_ns" in stats else "")
+    phase = "steady" if iteration > 0 or "tail_retire_ns" in stats else "first"
     print(f"  benchmark_metadata node={node} gpu={gpu} iteration={iteration} "
-          f"phase={'first' if iteration == 0 else 'steady'} "
+          f"phase={phase} "
           f"generation_us={stats['generation_elapsed_ns'] / 1000:.3f} "
           f"exchange_staging_us={stats['exchange_staging_elapsed_ns'] / 1000:.3f} "
           f"install_us={stats['install_elapsed_ns'] / 1000:.3f} "
           f"r_ready_to_install_us={stats['r_ready_to_install_elapsed_ns'] / 1000:.3f} "
-          f"retire_us={stats['retire_elapsed_ns'] / 1000:.3f} "
+          f"retire_us={stats['retire_elapsed_ns'] / 1000:.3f}{tail_retire} "
           f"reuse_barrier_us={stats['reuse_barrier_ns'] / 1000:.3f} "
           f"reuse_barrier={stats.get('reuse_barrier', 'gloo')} "
           f"release_barrier_us={stats['release_barrier_ns'] / 1000:.3f}{submit} "
@@ -2820,6 +2823,17 @@ def run_proxy_with_concurrent_kernel(
             flush=True,
         )
 
+        uniform_iterations = False
+        if first_reserved and early_metadata:
+            def initialize_coordinator():
+                # Start the coordinator and initialize its CUDA context before route generation.
+                with torch.cuda.device(cuda_device_id), torch.cuda.stream(setup_stream):
+                    kernel_finished.record(kernel_stream)
+                    torch.cuda.synchronize(cuda_device_id)
+
+            uniform_iterations = benchmark_metadata.begin_prepared_iterations(
+                lambda: coordinator.submit(initialize_coordinator).result())
+
         for iteration in range(num_iterations.value):
             pipeline_started_ns = time.perf_counter_ns()
             reference_setup_ns = 0
@@ -2833,9 +2847,9 @@ def run_proxy_with_concurrent_kernel(
             native_requested = grew_slab = False
             refresh_route = dynamic and (iteration != 0 or first_reserved)
             if refresh_route:
-                # All GPU and peer readers of the previous generation have retired.
-                # Finish Python's optional checks before the native thread reuses A_idx.
-                torch.cuda.synchronize(cuda_device_id)
+                if not uniform_iterations:
+                    # The prepared path joins GPU readers at their own iteration's end.
+                    torch.cuda.synchronize(cuda_device_id)
                 with ExitStack() as compute_scope:
                     if early_metadata:
                         if stream_during_exchange:
@@ -3047,7 +3061,6 @@ def run_proxy_with_concurrent_kernel(
                 with torch.cuda.stream(kernel_stream):
                     down.finish_iteration()
                 pipeline_ms += (time.perf_counter_ns() - reset_started_ns) / 1e6
-            pipeline_timings.append((iteration, pipeline_ms))
             if up_trace is not None:
                 live_extents = extents if dynamic else (
                     grouped_gemm.a_idx[0].numel(), grouped_gemm.work_table.shape[0])
@@ -3061,7 +3074,6 @@ def run_proxy_with_concurrent_kernel(
                     stats["up_gemm_bind_thread"] = "coordinator" if binding_job is not None else "submission"
                 if return_exchange is not None:
                     stats["completion_wait_ns"] = return_exchange.completion_wait_ns.copy()
-                benchmark_timings.append((stats, up_submitted_ns))
             elapsed_ms = ctypes.c_float()
             require_proxy_success(
                 library,
@@ -3102,14 +3114,26 @@ def run_proxy_with_concurrent_kernel(
                       f"iteration={iteration} routes={down.routes} gemm_ms={dx_gemm_ms:.3f} "
                       f"gemm_through_combine_ms={dx_combine_ms:.3f}", flush=True)
 
+            if (down_options.benchmark_ready_up_gemm and iteration + 1 == num_iterations.value
+                    and computation_tokens.value):
+                # This optional replay is the final reader of the last route's device indices.
+                from benchmark_ready_up_gemm import benchmark_ready_up_gemm
+                kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
+                with torch.cuda.stream(kernel_stream):
+                    benchmark_ready_up_gemm(grouped_gemm, int(computation_tokens.value))
+            if uniform_iterations:
+                retire_started_ns = time.perf_counter_ns()
+                torch.cuda.synchronize(cuda_device_id)
+                benchmark_metadata.retire_completed(iteration)
+                stats["tail_retire_ns"] = time.perf_counter_ns() - retire_started_ns
+                pipeline_ms += stats["tail_retire_ns"] / 1e6
+            pipeline_timings.append((iteration, pipeline_ms))
+            if benchmark_metadata is not None:
+                benchmark_timings.append((stats, up_submitted_ns))
+
         coordinator.shutdown(wait=True)
         coordinator = None
         require_proxy_success(library, library.rdma_proxy_finish(handle), "proxy finish")
-        if down_options.benchmark_ready_up_gemm and computation_tokens.value:
-            from benchmark_ready_up_gemm import benchmark_ready_up_gemm
-            kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
-            with torch.cuda.stream(kernel_stream):
-                benchmark_ready_up_gemm(grouped_gemm, int(computation_tokens.value))
         route_count_label = "" if dynamic else f"useful_routes={computation_tokens.value}, "
         print(
             "GroupedGEMM effective throughput by iteration "
@@ -3246,7 +3270,7 @@ def main() -> int:
     parser.add_argument("--benchmark-metadata-exchange", action=argparse.BooleanOptionalAction, default=None,
                         help="use the CuTe benchmark metadata exchange and staging backend for dynamic routing")
     parser.add_argument("--benchmark-peer-reuse", action=argparse.BooleanOptionalAction, default=True,
-                        help="use the persistent same-index TCP marker before steady metadata graph launches "
+                        help="use the persistent same-index TCP marker before metadata graph launches "
                              "when available on every rank (disable to use Gloo)")
     parser.add_argument("--benchmark-native-forwarding", action=argparse.BooleanOptionalAction, default=True,
                         help="request local NVLink forwarding from the benchmark metadata exchange worker when supported")

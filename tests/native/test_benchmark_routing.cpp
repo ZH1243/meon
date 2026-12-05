@@ -1116,7 +1116,8 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
     config.router_benchmark_metadata_enabled = config.router_local_input_staging_enabled = true;
     config.router_benchmark_metadata_validation_enabled = validate;
     config.router_benchmark_early_forward_rdma_enabled = early_rdma;
-    config.nvlink_forward_prepared_nvtx_enabled = prepared;
+    // The reserved first-iteration workload traces staging release with detailed forwarding NVTX off.
+    config.nvlink_forward_prepared_nvtx_enabled = prepared && !first_reserved;
     config.router_benchmark_staging_release_nvtx_enabled = split_transport;
     config.num_qps_per_peer = prepared ? 2 : 1;
     config.router_local_input_early_ready_enabled = split_transport;

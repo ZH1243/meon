@@ -569,8 +569,22 @@ void Proxy::initialize() {
     if (config_.router_benchmark_metadata_enabled && config_.router_benchmark_early_forward_rdma_enabled &&
         config_.router_local_input_early_ready_enabled && config_.local_forwarding_rdma_overlap_enabled &&
         config_.nvlink_forward_local_staging_prepared_enabled && !config_.fill_test_data &&
-        peers_.size() == 1 && (peers_.front().iteration_control || config_.mock_mode))
-        early_forward_thread_ = std::thread(&Proxy::early_forward_loop, this);
+        peers_.size() == 1 && (peers_.front().iteration_control || config_.mock_mode)) {
+        if (config_.router_benchmark_staging_release_nvtx_enabled || config_.nvlink_forward_prepared_nvtx_enabled) {
+            // The first NVTX push on this thread can allocate profiler TLS while the route lock is held.
+            std::packaged_task<void()> warm_trace([] {
+                ScopedPreparedRange setup(true, "meon/setup/early_forward_trace", 0);
+            });
+            auto trace_ready = warm_trace.get_future();
+            early_forward_thread_ = std::thread([this, warm = std::move(warm_trace)]() mutable {
+                warm();
+                early_forward_loop();
+            });
+            trace_ready.get();
+        } else {
+            early_forward_thread_ = std::thread(&Proxy::early_forward_loop, this);
+        }
+    }
     initialized_ = true;
 }
 

@@ -1,0 +1,245 @@
+"""Collective, rank-local API for the two-node Hopper MoE pipeline."""
+
+import threading
+
+import rdma_proxy_worker as worker
+from .config import resolve_config
+
+
+def _version(tensor):
+    # Inference tensors can still be supplied under the ordinary no-mutation contract.
+    return None if tensor.is_inference() else tensor._version
+
+
+def _aligned_contiguous(tensor):
+    dense = tensor.detach().contiguous()
+    # A contiguous slice may begin inside an allocation at a non-TMA-aligned offset.
+    return dense.clone() if dense.data_ptr() % 16 else dense
+
+
+class ForwardContext:
+    """One live routing generation. Pass it back to the session that produced it."""
+
+    def __init__(self, proxy, h, weights):
+        self._proxy = proxy
+        self._h = h
+        self._weights = tuple((w, _version(w)) for w in weights)
+
+    @property
+    def saved_h(self):
+        """Take an owned copy of the live packed SwiGLU preactivation before backward."""
+        with self._proxy._lock:
+            if self._h is None:
+                raise RuntimeError("this forward context has retired")
+            with self._proxy._torch.inference_mode(False), self._proxy._torch.no_grad():
+                result = self._h.clone()
+                self._proxy._torch.cuda.current_stream(result.device).synchronize()
+                return result
+
+    def _retire(self):
+        self._h = self._weights = None
+
+
+class Proxy:
+    """One collective session, with at most one outstanding forward on each rank."""
+
+    close_request = object()
+
+    def __init__(self, torch, device, warmup_weights):
+        self._torch = torch
+        self.device = torch.device("cuda", device)
+        self._warmup_weights = warmup_weights
+        self._lock = threading.Lock()
+        self._engine = self._context = self._metadata = self._send = None
+        self.first_gradients = None
+        self._iteration = 0
+
+    def bind_runtime(self, metadata, local_experts, intermediate_size, num_iterations):
+        self._metadata = metadata
+        self._send = metadata.staging.source
+        self.num_tokens, self.token_dimension = self._send.shape
+        self.dtype = self._send.dtype
+        self.local_experts = local_experts
+        self.intermediate_size = intermediate_size
+        self.num_iterations = num_iterations
+        self.first_gradients = self._allocate_gradients()
+        weights, self._warmup_weights = self._warmup_weights, None
+        if weights is not None:
+            return self._weight_views(*weights)
+        # Warm with the already required dW workspaces. The first real route binds
+        # the caller's parameters before it can publish a gather descriptor.
+        return tuple(w.zero_() for w in self.first_gradients[1:3])
+
+    def _allocate_gradients(self):
+        e, d, h = self.local_experts, self.token_dimension, self.intermediate_size
+        return (self._torch.empty_like(self._send), self._send.new_empty((e, 2 * h, d)).mT,
+                self._send.new_empty((e, h, d)), self._metadata.r.new_empty(
+                    self._metadata.r.shape, dtype=self._torch.float32))
+
+    def _check_tensor(self, name, tensor, shape, dtypes):
+        if (not isinstance(tensor, self._torch.Tensor) or tensor.device != self.device
+                or tensor.layout != self._torch.strided or tensor.dtype not in dtypes or tuple(tensor.shape) != tuple(shape)):
+            raise ValueError(f"{name} requires shape {tuple(shape)}, dtype {dtypes} on {self.device}")
+
+    def _weight_views(self, w1, w2):
+        e, d, h = self.local_experts, self.token_dimension, self.intermediate_size
+        self._check_tensor("w1", w1, (e, d, 2 * h), (self.dtype,))
+        self._check_tensor("w2", w2, (e, h, d), (self.dtype,))
+        return _aligned_contiguous(w1.mT).mT, _aligned_contiguous(w2)
+
+    def _stage_forward(self, x, expert_ids, scores, w1, w2):
+        if self._context is not None:
+            raise RuntimeError("complete backward before starting another forward on this proxy")
+        torch, metadata = self._torch, self._metadata
+        self._check_tensor("x", x, self._send.shape, (self.dtype,))
+        self._check_tensor("expert_ids", expert_ids, metadata.r.shape, (torch.int32, torch.int64))
+        self._check_tensor("scores", scores, metadata.r.shape, (torch.float32,))
+        weights = self._weight_views(w1, w2)
+        ordered = expert_ids.sort(dim=1).values
+        invalid = ((ordered[:, 0] < 0).any() | (ordered[:, -1] >= 128).any()
+                   | (ordered[:, 1:] == ordered[:, :-1]).any())
+        if invalid.item():
+            raise ValueError("every token must select eight distinct global expert IDs in [0, 128)")
+        if not (torch.isfinite(scores) & (scores >= 0)).all().item():
+            raise ValueError("scores must be finite and nonnegative")
+        output = torch.empty_like(self._send)
+        self._send.copy_(x)
+        metadata.r.copy_(expert_ids)
+        metadata.session.weights[0].copy_(scores)
+        # The native installer can post a NIC read before local staging completes.
+        # Finish caller-stream copies and weight layout conversion before releasing either reader.
+        torch.cuda.current_stream(self.device).synchronize()
+        return (*weights, output)
+
+    def _validate_backward(self, grad_output, ctx):
+        if ctx is not self._context or ctx is None:
+            raise RuntimeError("backward requires this proxy's current forward context")
+        if any(_version(w) != version for w, version in ctx._weights):
+            raise RuntimeError("expert weights changed between forward and backward")
+        self._check_tensor("grad_output", grad_output, self._send.shape, (self.dtype,))
+        outputs = self.first_gradients if self.first_gradients is not None else self._allocate_gradients()
+        return grad_output, outputs
+
+    def _agree(self, phase, prepare):
+        # Fail before any rank enters a peer marker or the graph's eight-rank barrier.
+        if self._engine is None:
+            raise RuntimeError("proxy is closed")
+        result = error = None
+        try:
+            result = prepare()
+        except Exception as exc:
+            error = f"rank {self._metadata.rank}: {exc}"
+        try:
+            votes = self._metadata._all((phase, self._iteration, error))
+        except BaseException:
+            # The control group can no longer agree on a clean IPC disconnect.
+            # Unwind through the worker's failed-shutdown path while it owns every buffer.
+            try:
+                self._engine.close()
+            finally:
+                self._release()
+            raise
+        if any(submitted == "close" for submitted, _, _ in votes):
+            # Every rank is still at a joined boundary. An application exception
+            # on one rank can close cleanly while its peers enter their next call.
+            self._resume(self.close_request)
+            if phase != "close":
+                raise RuntimeError(f"a peer closed the proxy before {phase}")
+            return None
+        if any(vote[:2] != (phase, self._iteration) for vote in votes):
+            raise RuntimeError(f"ranks submitted different meon calls: {votes}")
+        errors = [message for _, _, message in votes if message]
+        if errors:
+            raise ValueError(" | ".join(errors))
+        return result
+
+    def _resume(self, value):
+        try:
+            return self._engine.send(value)
+        except StopIteration as done:
+            self._release()
+            return done.value
+        except BaseException:
+            self._release()
+            raise
+
+    def _release(self):
+        if self._context is not None:
+            self._context._retire()
+        self._engine = self._context = self._metadata = self._send = self.first_gradients = None
+        self._warmup_weights = None
+
+    def forward_pass(self, x, expert_ids, scores, w1, w2):
+        """Use caller tensors on the current stream and return owned O and a live context."""
+        return self._forward(x, expert_ids, scores, w1, w2, True)
+
+    def _forward(self, x, expert_ids, scores, w1, w2, can_backward):
+        def prepare():
+            if not can_backward:
+                raise ValueError("moe requires autograd enabled and a differentiable input on every rank")
+            return self._stage_forward(x, expert_ids, scores, w1, w2)
+
+        torch = self._torch
+        with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
+            inputs = self._agree("forward", prepare)
+            with torch.autocast("cuda", enabled=False):
+                output, h = self._resume(inputs)
+            self._context = ForwardContext(self, h, (w1, w2))
+            return output, self._context
+
+    def backward_pass(self, grad_output, ctx):
+        """Return owned dX, dW1, dW2 and FP32 dScores in the original top-k slot order."""
+        torch = self._torch
+        with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
+            inputs = self._agree("backward", lambda: self._validate_backward(grad_output, ctx))
+            self.first_gradients = None
+            with torch.autocast("cuda", enabled=False):
+                outputs = self._resume(inputs)
+            ctx._retire()
+            self._context = None
+            self._iteration += 1
+            return outputs
+
+    def moe(self, x, expert_ids, scores, w1, w2):
+        """Apply the layer to a PyTorch autograd graph."""
+        from .autograd import MoE
+        torch = self._torch
+        can_backward = (torch.is_grad_enabled() and not torch.is_inference_mode_enabled()
+                        and any(getattr(t, "requires_grad", False) for t in (x, scores, w1, w2)))
+        return MoE.apply(self, can_backward, x, expert_ids, scores, w1, w2)
+
+    def close(self):
+        """Collectively close, including when all ranks abandon the same forward."""
+        with self._lock:
+            if self._engine is None:
+                return
+            with self._torch.cuda.device(self.device):
+                self._agree("close", lambda: None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+
+def initialize_proxy(config=None, *, warmup_weights=None, **options):
+    """Collectively initialize the H800 training profile in the calling torchrun process."""
+    args, native_args, rank = resolve_config(config, options)
+    device = int(rank["cuda_device_id"])
+    torch = worker.import_torch_for_proxy(device)
+    library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)
+    proxy = Proxy(torch, device, warmup_weights)
+    proxy._engine = worker.proxy_iterations(library, native_args, device, training=proxy,
+                                            **worker.compute_options(args, rank))
+    with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
+        proxy._resume(None)
+    return proxy
+
+
+def forward_pass(proxy, x, expert_ids, scores, w1, w2):
+    return proxy.forward_pass(x, expert_ids, scores, w1, w2)
+
+
+def backward_pass(grad_output, ctx):
+    return ctx._proxy.backward_pass(grad_output, ctx)

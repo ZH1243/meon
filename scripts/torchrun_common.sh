@@ -26,3 +26,8 @@ site_args=("--gemm-arch=${gemm_arch}")
 if [[ -n "${PEER_HOST:-}" ]]; then site_args+=("--peer_host=${PEER_HOST}"); fi
 if [[ -n "${RDMA_GID_INDEX:-}" ]]; then site_args+=("--gid_index=${RDMA_GID_INDEX}"); fi
 if [[ -n "${RDMA_PORT:-}" ]]; then site_args+=("--rdma_port=${RDMA_PORT}"); fi
+
+two_node_args=()
+while IFS= read -r arg; do
+    two_node_args+=("${arg}")
+done < "${project_dir}/config/two_node_torchrun.args"

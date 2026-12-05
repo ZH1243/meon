@@ -4,6 +4,8 @@ meon is a CPU-driven RDMA and NVLink runtime for routed mixture-of-experts workl
 
 The executable and the Python worker use the same native implementation. Use the executable for transport and mock tests. Use the torchrun launchers for the Python-owned buffers and concurrent GEMM pipeline.
 
+Training programs can install meon in editable mode and call the two-node Hopper layer with their own tokens, expert parameters, router scores and output gradients. The [Python library guide](docs/python-library.md) covers installation, the explicit and autograd APIs, and a two-node numerical check.
+
 ## First run on a Mac or Linux CPU
 
 From this checkout, with CMake 3.18+ and a C++17 compiler:

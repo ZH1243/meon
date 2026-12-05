@@ -25,13 +25,23 @@ def bind_input_gradient(down, dh, weights):
 
 
 class InputGradient:
-    def __init__(self, torch, w1, source):
+    def __init__(self, torch, w1, source, output=None):
         self.torch = torch
-        # Expert weights are fixed for this benchmark, including across route changes.
-        self.weights = interleaved_input_weights(w1)
-        self.output = torch.empty_like(source)
+        if output is None:
+            self.weights = interleaved_input_weights(w1)
+        else:
+            experts, hidden, channels = w1.shape
+            self.weights = w1.new_empty((experts, channels, hidden))
+            self.refresh_weights(w1)
+        self.output = torch.empty_like(source) if output is None else output
         self.start = torch.cuda.Event(enable_timing=True)
         self.gemm_done = torch.cuda.Event(enable_timing=True)
+
+    def refresh_weights(self, w1):
+        """Refresh the fixed-address backward layout, including in-place optimizer updates."""
+        experts, hidden, channels = w1.shape
+        pairs = self.weights.view(experts, channels // 2, 2, hidden)
+        pairs.copy_(w1.mT.unflatten(1, (2, channels // 2)).transpose(1, 2))
 
     def run(self, iteration, stream, down, dh, native_call):
         combine = down.intra_node_combine

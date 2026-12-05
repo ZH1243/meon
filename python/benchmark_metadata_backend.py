@@ -13,8 +13,9 @@ import sys
 import time
 import uuid
 
+from meon._resources import data_root
 
-_ROOT = Path(__file__).resolve().parents[1]
+_ROOT = data_root()
 _BENCH = _ROOT / "benchmarks" / "router_metadata_exchange2"
 _I32P = C.POINTER(C.c_int32)
 _U8P = C.POINTER(C.c_uint8)
@@ -148,6 +149,7 @@ class BenchmarkMetadataBackend:
     first_compute_reserved = False
     uniform_iterations_supported = False
     uniform_iterations = False
+    caller_inputs = False
 
     def __init__(self, library, handle, torch, device_buffers, *, concurrent_compute=False, weighted=False,
                  peer_reuse=True):
@@ -155,6 +157,7 @@ class BenchmarkMetadataBackend:
         self.handle = handle
         self.torch = torch
         self.device_buffers = device_buffers
+        self.caller_inputs = getattr(device_buffers, "caller_inputs", False)
         self.weighted = weighted
         self.session = None
         self.dist = None
@@ -550,15 +553,17 @@ class BenchmarkMetadataBackend:
                 raise RuntimeError("weighted benchmark routing requires the batched host route handoff")
             self.staging = module.LocalStagingPlan(self.plan, *self.device_buffers.benchmark_staging_buffers(),
                                                   node_rank=self.node)
-            self.r_argument = from_dlpack(self.r)
-            self.cu_stream = cuda.CUstream(self.stream.cuda_stream)
-            self.seed_type = cutlass.Uint64
-            self.generator_weights = (from_dlpack(self.session.weights[0]),) if self.weighted else ()
-            self.generator = cute.compile(module.RouteGenerator(self.node, self.local), self.r_argument,
-                                          self.seed_type(self.config.router_seed), self.cu_stream, *self.generator_weights)
-            # Prime the same operations as the benchmark, against the actual
-            # payload allocation. The first measured gather overwrites its prefix.
-            self._generate(0)
+            if self.caller_inputs:
+                if self.weighted:
+                    self.session.weights[0].fill_(1 / 8)
+            else:
+                self.r_argument = from_dlpack(self.r)
+                self.cu_stream = cuda.CUstream(self.stream.cuda_stream)
+                self.seed_type = cutlass.Uint64
+                self.generator_weights = (from_dlpack(self.session.weights[0]),) if self.weighted else ()
+                self.generator = cute.compile(module.RouteGenerator(self.node, self.local), self.r_argument,
+                                              self.seed_type(self.config.router_seed), self.cu_stream, *self.generator_weights)
+                self._generate(0)
             self.plan.launch(self.stream)
             self.staging.launch(self.stream)
             self.stream.synchronize()
@@ -635,7 +640,8 @@ class BenchmarkMetadataBackend:
         caller_forwarding = split and native_submit is None and self.wait_local_staging is not None
         try:
             started = time.perf_counter_ns()
-            self._generate(iteration)
+            if not self.caller_inputs:
+                self._generate(iteration)
             self.stream.synchronize()
             r_ready = time.perf_counter_ns()
             # Drain readers of both the peer records and our outgoing snapshot

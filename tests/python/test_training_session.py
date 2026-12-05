@@ -1,0 +1,253 @@
+import contextlib
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "python"))
+
+import meon
+from meon.config import resolve_config
+
+try:
+    import torch
+except ImportError:
+    torch = None
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_h800_profile_and_overrides_on_both_nodes(self):
+        for rank in (0, 15):
+            env = dict(RANK=str(rank), GROUP_RANK=str(rank // 8), LOCAL_RANK=str(rank % 8),
+                       WORLD_SIZE="16", LOCAL_WORLD_SIZE="8", PEER_HOST="peer.example")
+            with patch.dict(os.environ, env):
+                args, native, topology = resolve_config({"num_tokens": 64}, {"num_tokens": 128,
+                    "down_sm_count": 120, "trace_up_launch": False, "benchmark_metadata_validation": True})
+            self.assertEqual(topology["node_rank"], rank // 8)
+            self.assertEqual(topology["cuda_device_id"], rank % 8)
+            self.assertIn(f"node{rank // 8}_config.json", native[native.index("--config") + 1])
+            values = dict(arg[2:].split("=", 1) for arg in native if arg.startswith("--") and "=" in arg)
+            self.assertEqual(values["num_tokens"], "128")
+            self.assertEqual(values["peer_host"], "peer.example")
+            self.assertEqual(values["nvlink_forward_prepared_batch_chunks"], "32")
+            self.assertEqual(values["router_benchmark_metadata_validation_enabled"], "true")
+            self.assertEqual((args.expert_gemm_dimension, args.down_sm_count, args.trace_up_launch),
+                             (2048, 120, False))
+
+
+@unittest.skipIf(torch is None, "requires PyTorch")
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        # Exercise public ownership and admission with real tensors and a CPU phase driver.
+        for name, value in (("device", lambda *args: contextlib.nullcontext()),
+                            ("current_stream", lambda *args: Mock())):
+            binding = patch.object(torch.cuda, name, value)
+            binding.start()
+            self.addCleanup(binding.stop)
+        self.ep = meon.Proxy(torch, 0, None)
+        self.ep.device = torch.device("cpu")
+        self.meta = SimpleNamespace(rank=0, _all=lambda value: [value], r=torch.empty(3, 8, dtype=torch.int32),
+            staging=SimpleNamespace(source=torch.zeros(3, 4)), session=SimpleNamespace(weights=(torch.empty(3, 8),)))
+        self.w1, self.w2 = self.ep.bind_runtime(self.meta, 8, 3, 2)
+        self.assertEqual(self.w1.data_ptr(), self.ep.first_gradients[1].data_ptr())
+        self.w1, self.w2 = torch.randn_like(self.w1), torch.randn_like(self.w2)
+        self.ids = torch.arange(8).expand(3, -1)
+        self.s = torch.rand(3, 8)
+        self.x = torch.randn(3, 4)
+        self.closed = []
+
+        def engine():
+            result = None
+            try:
+                for _ in range(2):
+                    inputs = yield result
+                    if inputs is self.ep.close_request:
+                        return
+                    w1, _, out = inputs
+                    self.assertEqual(w1.stride(1), 1)
+                    out.copy_(self.meta.staging.source)
+                    incoming = yield out, self.meta.staging.source
+                    if incoming is self.ep.close_request:
+                        return
+                    _, result = incoming
+                    for i, value in enumerate(result):
+                        value.fill_(i + 1)
+                return result
+            finally:
+                self.closed.append(True)
+
+        self.ep._engine = engine()
+        self.ep._resume(None)
+        self.addCleanup(self.ep.close)
+
+    def test_lifetime_retry_and_early_close(self):
+        bad = self.ids.clone()
+        bad[0, -1] = 0
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            self.ep.forward_pass(self.x, bad, self.s, self.w1, self.w2)
+        with self.assertRaisesRegex(ValueError, "finite"):
+            self.ep.forward_pass(self.x, self.ids, self.s * float("nan"), self.w1, self.w2)
+        out, ctx = meon.forward_pass(self.ep, self.x, self.ids, self.s, self.w1, self.w2)
+        torch.testing.assert_close(self.meta.r, self.ids.int())
+        torch.testing.assert_close(self.meta.session.weights[0], self.s)
+        h = ctx.saved_h
+        with self.assertRaisesRegex(ValueError, "complete backward"):
+            self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        with self.assertRaisesRegex(ValueError, "grad_output"):
+            self.ep.backward_pass(out[:, :1], ctx)
+        outputs = meon.backward_pass(self.x, ctx)
+        with self.assertRaisesRegex(RuntimeError, "retired"):
+            _ = ctx.saved_h
+        out2, ctx2 = self.ep.forward_pass(self.x + 1, self.ids, self.s, self.w1, self.w2)
+        torch.testing.assert_close(h, self.x)
+        torch.testing.assert_close(out, self.x)
+        torch.testing.assert_close(out2, self.x + 1)
+        with self.assertRaisesRegex(ValueError, "current forward"):
+            self.ep.backward_pass(out, ctx)
+        self.w1.add_(1)
+        with self.assertRaisesRegex(ValueError, "weights changed"):
+            self.ep.backward_pass(out, ctx2)
+        self.ep.close()
+        self.ep.close()
+        self.assertEqual(self.closed, [True])
+        self.assertTrue((outputs[1] == 2).all())
+
+    def test_autograd_and_final_gradient_ownership(self):
+        with self.assertRaisesRegex(ValueError, "autograd enabled"):
+            self.ep.moe(self.x, self.ids, self.s, self.w1, self.w2)
+        self.x.requires_grad_()
+        self.w1.requires_grad_()
+        self.w2.requires_grad_()
+        self.s.requires_grad_()
+        with torch.no_grad(), self.assertRaisesRegex(ValueError, "autograd enabled"):
+            self.ep.moe(self.x, self.ids, self.s, self.w1, self.w2)
+        first = self.ep.moe(self.x, self.ids, self.s, self.w1, self.w2)
+        grads = torch.autograd.grad(first.sum(), (self.x, self.w1, self.w2, self.s))
+        for i, value in enumerate(grads):
+            self.assertTrue((value == i + 1).all())
+        out, ctx = self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        next_grads = self.ep.backward_pass(torch.ones_like(out), ctx)
+        for previous, current in zip(grads, next_grads):
+            self.assertNotEqual(previous.data_ptr(), current.data_ptr())
+        self.assertEqual(self.closed, [True])
+
+    def test_sliced_weights_and_optimizer_updates_reach_prepared_gemms(self):
+        from backward_input import InputGradient, interleaved_input_weights
+        from rdma_proxy_worker import GroupedGemmRunner
+
+        offset = torch.rand(self.w2.numel() + 1)[1:].view_as(self.w2)
+        w1, w2 = self.ep._weight_views(self.w1, offset)
+        self.assertEqual(w2.data_ptr() % 16, 0)
+        torch.testing.assert_close(w2, offset)
+        runner = GroupedGemmRunner.__new__(GroupedGemmRunner)
+        runner.weights = w1
+        runner._prepared_launch = first_plan = object()
+        runner.bind_weights(w1.detach())
+        self.assertIs(runner._prepared_launch, first_plan)
+        replacement = torch.randn_like(w1)
+        runner.bind_weights(replacement)
+        self.assertIsNone(runner._prepared_launch)
+        self.assertEqual(runner.transposed_weights.data_ptr(), replacement.data_ptr())
+
+        dx = InputGradient.__new__(InputGradient)
+        dx.weights = torch.empty_like(interleaved_input_weights(w1))
+        original = dx.weights.data_ptr()
+        for weight in (w1, replacement):
+            for _ in range(2):
+                weight.add_(1)
+                dx.refresh_weights(weight)
+                torch.testing.assert_close(dx.weights, interleaved_input_weights(weight))
+                self.assertEqual(original, dx.weights.data_ptr())
+
+    def test_peer_close_releases_the_live_route(self):
+        out, ctx = self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        self.meta._all = lambda call: [call, ("close", 0, None)]
+        with self.assertRaisesRegex(RuntimeError, "peer closed"):
+            self.ep.backward_pass(out, ctx)
+        self.assertEqual(self.closed, [True])
+        with self.assertRaisesRegex(RuntimeError, "retired"):
+            _ = ctx.saved_h
+
+    def test_broken_control_group_unwinds_the_generator(self):
+        self.meta._all = Mock(side_effect=RuntimeError("disconnected"))
+        with self.assertRaisesRegex(RuntimeError, "disconnected"):
+            self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        self.assertEqual(self.closed, [True])
+
+@unittest.skipIf(torch is None, "requires PyTorch")
+class ScoreGradientTests(unittest.TestCase):
+    def test_unweighted_dot_matches_autograd_at_zero_gate_and_empty_experts(self):
+        from meon.score_gradients import expert_score_gradients
+        w = torch.randn(3, 5, 4)
+        activation = torch.randn(4, 5)
+        incoming = torch.randn(5, 4)
+        indices = torch.tensor([2, 1, 2, 3], dtype=torch.int32)
+        scores = torch.tensor([0., .5, 1., .25], requires_grad=True)
+        outputs = torch.stack([a @ w[e] for a, e in zip(activation, (0, 0, 2, 2))])
+        loss = (scores[:, None] * outputs * incoming[indices.long()]).sum()
+        expected, = torch.autograd.grad(loss, scores)
+        actual = expert_score_gradients(incoming, indices, w, activation, [0, 2, 2, 4])
+        torch.testing.assert_close(actual, expected)
+
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
+    def test_scores_return_to_original_slots_across_gloo(self):
+        import torch.distributed as dist
+        from meon.score_gradients import compute_score_gradients
+        dist.init_process_group("gloo")
+        self.addCleanup(dist.destroy_process_group)
+        rank = dist.get_rank()
+        g = torch.Generator().manual_seed(39)
+        t, h, d = 4, 5, 7
+        a = torch.randn(2, t, 4, h, generator=g)
+        w = torch.randn(4, h, d, generator=g)
+        dy = torch.randn(2, t, d, generator=g)
+        mixed = torch.tensor([[[3, 2], [1, 0], [2, 0], [1, 3]],
+                              [[0, 1], [3, 0], [2, 1], [3, 2]]])
+        for ids in (mixed, torch.tensor([1, 0]).expand_as(mixed)):
+            # Different x3 orders on the two nodes, with repeated tokens across domains.
+            x3 = [[[], []], [[], []]]
+            for source in range(2):
+                for node in range(2):
+                    order = [3, 1, 2, 0] if node == source else [2, 0, 3, 1]
+                    x3[source][node] = [i for i in order if (ids[source, i] // 2 == node).any()]
+            source_order = [1, 0]
+            cursors = [0, 0]
+            table, packed_indices, activations, offsets = [], [], [], [0]
+            pool = torch.zeros(2 * t, d)
+            for i, source in enumerate(source_order):
+                selected = x3[source][rank]
+                pool[i*t:i*t+len(selected)] = dy[source, selected]
+            for expert in range(rank * 2, rank * 2 + 2):
+                for i in (expert % 2, 1 - expert % 2):
+                    source = source_order[i]
+                    start = cursors.copy()
+                    for position, token in enumerate(x3[source][rank]):
+                        if (ids[source, token] == expert).any():
+                            packed_indices.append(i * t + position)
+                            activations.append(a[source, token, expert])
+                            cursors[i] += 1
+                    if cursors != start:
+                        table.append([expert % 2, 0, start[0], cursors[0], start[1], cursors[1]])
+                offsets.append(len(activations))
+            received = torch.empty_like(ids[rank], dtype=torch.float32)
+            plan = SimpleNamespace(x3=torch.tensor(x3[rank][0] + x3[rank][1], dtype=torch.int32),
+                node_offsets=torch.tensor([0, len(x3[rank][0]), sum(map(len, x3[rank]))]),
+                expert_offsets=torch.cat((torch.zeros(1, dtype=torch.int64),
+                    ids[rank].flatten().bincount(minlength=4).cumsum(0))))
+            meta = SimpleNamespace(r=ids[rank], plan=plan, dist=dist, group=dist.group.WORLD,
+                                   config=SimpleNamespace(num_gpus_per_node=1))
+            up = SimpleNamespace(x_pool=pool, pooled_a_idx=torch.tensor(packed_indices, dtype=torch.int32),
+                work_table=torch.tensor(table, dtype=torch.int32).reshape(-1, 6),
+                source_pairs=[(s, 0) for s in source_order])
+            down = SimpleNamespace(routes=offsets[-1], weights=w[2*rank:2*rank+2], combine_n_groups=1,
+                                   inputs=SimpleNamespace(cu_seqlens_m=torch.tensor(offsets)))
+            compute_score_gradients(meta, up, down, torch.stack(activations) if activations else a.new_empty((0, h)),
+                                    received)
+            scores = torch.randn(t, 2, generator=g, requires_grad=True)
+            token = torch.arange(t)[:, None]
+            y = torch.einsum("tkh,tkhd->tkd", a[rank, token, ids[rank]], w[ids[rank]])
+            expected, = torch.autograd.grad((y * scores[:, :, None] * dy[rank, :, None]).sum(), scores)
+            torch.testing.assert_close(received, expected)

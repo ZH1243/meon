@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meon"
+version = "0.1.0"
+description = "CPU-driven RDMA and NVLink expert parallelism for Hopper MoE layers"
+requires-python = ">=3.9"
+dependencies = ["torch"]
+
+[tool.setuptools]
+packages = ["meon"]
+package-dir = {"" = "python"}
+py-modules = [
+    "rdma_proxy_worker", "benchmark_metadata_backend", "backward_activation", "backward_input",
+    "backward_weights", "down_wave_schedule", "empty_down", "inter_node_combine", "intra_node_combine",
+    "intra_node_combine_kernel", "projection_validation", "rdma_network_return", "rdma_return_exchange",
+    "return_maps", "up_launch_timing", "benchmark_ready_up_gemm",
+]
+
+[tool.setuptools.data-files]
+"share/meon/config" = ["config/node0_config.json", "config/node1_config.json", "config/two_node_torchrun.args", "config/h800_training.args"]
+"share/meon/metadata" = ["metadata/metadata_cute.py"]
+"share/meon/benchmarks/router_metadata_exchange2" = ["benchmarks/router_metadata_exchange2/native.py"]

@@ -2,13 +2,12 @@
 
 
 class WeightGradients:
-    def __init__(self, torch, w1, w2):
+    def __init__(self, torch, w1, w2, outputs=None):
         from quack.gemm_interface import gemm
 
         self.gemm = gemm
         self.nvtx = torch.cuda.nvtx
-        self.dw1 = torch.empty_like(w1)
-        self.dw2 = torch.empty_like(w2)
+        self.dw1, self.dw2 = outputs if outputs is not None else (torch.empty_like(w1), torch.empty_like(w2))
         self.start = torch.cuda.Event(enable_timing=True)
         self.down_done = torch.cuda.Event(enable_timing=True)
         self.up_done = torch.cuda.Event(enable_timing=True)

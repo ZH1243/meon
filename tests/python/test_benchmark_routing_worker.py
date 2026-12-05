@@ -138,7 +138,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
                    fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
                    benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False,
-                   first_reserved=False, ready_replay=False, fail_scatter_reservation=False):
+                   first_reserved=False, ready_replay=False, fail_scatter_reservation=False, training_driver=None):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -264,6 +264,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             uniform_iterations = False
             config = SimpleNamespace(num_tokens=8192)
             _all = staticmethod(lambda value: [value] * 16)
+            _setup_step = staticmethod(lambda description, work: work())
 
             def reserve_first_compute(self, enabled):
                 if first_reserved:
@@ -364,6 +365,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         class Up:
             x_buffers = (SimpleNamespace(shape=(1, 8)),)
             gemm_dimension = 4
+            saved_h = ("h0", "h1")
+
+            def bind_weights(self, weight):
+                events.append(("weights", weight))
+                self.weights = weight
 
             def __init__(self, *args, routing_extents, **kwargs):
                 self.cached_extents = set()
@@ -481,7 +487,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   down_projection2=scatter_publication is not None,
                                   cpu_scatter_preparation=scatter_publication is not None,
                                   cpu_scatter_publication=scatter_publication, down_n_tile_major_output=tile_major,
-                                  down_pingpong=None, down_gather_table_wave_barrier=True,
+                                  down_pingpong=None, down_tile_m=192, down_tile_n=128, down_max_swizzle_size=4,
+                                  down_gather_table_wave_barrier=True,
                                   down_gather_table=True, down_gather_table_expert_waves=True,
                                   down_gather_table_publish_ready=True, return_token_results=native_returns,
                                   intra_node_combine=native_returns, inter_node_combine=inter_combine,
@@ -496,7 +503,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 stack.enter_context(patch("benchmark_ready_up_gemm.benchmark_ready_up_gemm",
                                           side_effect=lambda up, rows: events.append(("ready-replay", up.epoch, rows))))
             if backward:
-                def run(epoch, stream, down, coordinator, call, *, validate):
+                def run(epoch, stream, down, coordinator, call, *, validate, grad_output=None, outputs=None):
+                    if training_driver:
+                        events.append(("grad-input", grad_output, outputs))
                     events.append(("gradient-ready", epoch))
                     call("prepare_backward", epoch)
                     coordinator.submit(call, "run_backward_payload", epoch).result()
@@ -538,8 +547,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 intra.finish.side_effect = lambda: events.append(("local-finish",))
                 if inter_combine:
                     inter = Mock()
-                    def run_inter(*, local_finished):
+                    def run_inter(*, local_finished, output=None):
                         self.assertIs(local_finished, intra.finished)
+                        if training_driver:
+                            events.append(("forward-output", output))
                         events.append(("inter-run",))
                         if events.count(("inter-run",)) - 1 == fail_inter_epoch:
                             raise RuntimeError("injected inter-node combine stream failure")
@@ -601,17 +612,78 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             if inter_combine and not split_api:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "requires a rebuilt native proxy"))
             if compute:
-                worker.run_proxy_with_concurrent_kernel(
-                    library, ["worker"], 0, node_rank=0, local_gpu_index=0, world_size=16, num_experts=128,
+                compute_options = dict(node_rank=0, local_gpu_index=0, world_size=16, num_experts=128,
                     expert_gemm_dimension=4, activation="swiglu" if first_reserved else None,
                     expert_gemm_m_tile=128, expert_gemm_n_tile=128,
                     expert_gemm_k_tile=None, expert_gemm_cluster_m=2, expert_gemm_max_swizzle_size=1,
                     quack_root=Path("."), down_options=options, trace_up_launch=trace_up_launch,
                     up_gemm_bind_thread=up_gemm_bind_thread)
+                if training_driver:
+                    training = Mock(close_request=object(), first_gradients=(1, 2, 3, 4))
+                    training.bind_runtime.return_value = ("warm-w1", "warm-w2")
+                    with contextlib.closing(worker.proxy_iterations(
+                            library, ["worker"], 0, training=training, **compute_options)) as engine:
+                        training_driver(engine, training, events)
+                else:
+                    worker.run_proxy_with_concurrent_kernel(library, ["worker"], 0, **compute_options)
             else:
                 worker.run_proxy(library, ["worker"], 0, node_rank=0, local_gpu_index=0,
                                  benchmark_peer_reuse=benchmark_peer_reuse)
         return events, output.getvalue()
+
+    def test_training_driver_waits_for_caller_and_retires_before_next_forward(self):
+        def drive(engine, training, events):
+            self.assertIsNone(next(engine))
+            self.assertIn(("startup-done",), events)
+            self.assertNotIn(("install", 0), events)
+            first_outputs = None
+            for epoch, rows in enumerate((2, 0)):
+                destination = object()
+                output, h = engine.send((f"w1-{epoch}", f"w2-{epoch}", destination))
+                self.assertIs(output, destination)
+                self.assertIn(("forward-output", output), events)
+                self.assertEqual(h, ("h0", "h1")[:rows])
+                self.assertIn(("forward-done", epoch), events)
+                self.assertNotIn(("backward-start", epoch), events)
+                self.assertLess(events.index(("weights", f"w1-{epoch}")), events.index(("install", epoch)))
+                gradients = tuple(object() for _ in range(4))
+                if epoch == 0:
+                    first_outputs = engine.send(("dO0", gradients))
+                    self.assertIs(first_outputs, gradients)
+                    self.assertIn(("grad-input", "dO0", first_outputs), events)
+                    self.assertIn(("retire", epoch), events)
+                    self.assertNotIn(("install", 1), events)
+                else:
+                    with self.assertRaises(StopIteration) as end:
+                        engine.send(("dO1", gradients))
+                    self.assertIs(end.exception.value, gradients)
+                    self.assertIn(("grad-input", "dO1", end.exception.value), events)
+                    self.assertNotEqual(first_outputs, end.exception.value)
+                    self.assertIn(("retire", epoch), events)
+                    self.assertIn(("destroy",), events)
+
+        def close_early(engine, training, events, *, after_forward):
+            next(engine)
+            if after_forward:
+                engine.send(("w1", "w2", object()))
+                self.assertIn(("forward-done", 0), events)
+            with self.assertRaises(StopIteration):
+                engine.send(training.close_request)
+            self.assertNotIn(("backward-start", 0), events)
+            self.assertNotIn(("install", 1), events)
+            self.assertLess(events.index(("shutdown",)), events.index(("close", True)))
+            self.assertLess(events.index(("close", True)), events.index(("destroy",)))
+
+        from functools import partial
+        waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
+        for driver in (drive, partial(close_early, after_forward=False), partial(close_early, after_forward=True)):
+            with self.subTest(driver=driver), patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported",
+                                                    return_value=waves):
+                self.run_worker(compute=True, rows_per_epoch=(2, 0), first_reserved=True, early=True,
+                                native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
+                                scatter_publication="threaded", native_returns=True, inter_combine=True,
+                                weighted_routes=True, down_output_reset="end-of-iteration", down_factory=self.down_factory,
+                                backward=True, training_driver=driver)
 
     def test_reserved_first_route_uses_normal_exchange_and_return_maps(self):
         waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)

@@ -126,12 +126,14 @@ class TorchDeviceBuffers:
         node_rank: int,
         local_gpu_index: int,
         num_gpus_per_node: int | None = None,
+        caller_inputs: bool = False,
     ) -> None:
         self.torch = torch_module
         self.cuda_device_id = cuda_device_id
         self.node_rank = node_rank
         self.local_gpu_index = local_gpu_index
         self.num_gpus_per_node = num_gpus_per_node
+        self.caller_inputs = caller_inputs
         self.tensors: dict[tuple[int, int, int, int], object] = {}
         self.benchmark_index_views = {}
         self.allocation_error: BaseException | None = None
@@ -260,7 +262,10 @@ class TorchDeviceBuffers:
             # shared RDMA send tensor finite floating-point payloads now so it
             # is also suitable as the future communication/GEMM input source.
             if request.kind == DEVICE_BUFFER_RDMA_SEND:
-                tensor.normal_(mean=0.0, std=0.02)
+                if self.caller_inputs:
+                    tensor.zero_()  # The startup staging graph reads this before the first forward.
+                else:
+                    tensor.normal_(mean=0.0, std=0.02)
 
             if key in self.tensors:
                 raise RuntimeError(f"duplicate C++ device-buffer request for key {key}")
@@ -354,6 +359,7 @@ class GroupedGemmRunner:
         prepared_up_gemm: bool | None = None,
         save_preact: bool = False,
         initial_assignment_rows: int | None = None,
+        weights=None,
     ) -> None:
         validate_up_sm_count(sm_count, cluster_m)
         self.torch = torch_module
@@ -471,14 +477,12 @@ class GroupedGemmRunner:
             (local_experts, self.gemm_dimension, hidden_dimension)
             if self.gated else (local_experts, hidden_dimension, self.gemm_dimension)
         )
-        self.weights = torch_module.randn(
-            weight_shape,
-            dtype=first_x.dtype,
-            device=first_x.device,
-        )
-        if self.gated:
-            self.weights = self.weights.transpose(1, 2)
-        self.weights.mul_(1.0 / math.sqrt(hidden_dimension))
+        if weights is None:
+            weights = torch_module.randn(weight_shape, dtype=first_x.dtype, device=first_x.device)
+            if self.gated:
+                weights = weights.transpose(1, 2)
+            weights.mul_(1.0 / math.sqrt(hidden_dimension))
+        self.weights = weights
         if initial_assignment_rows is not None:
             # A single M tile for compute-only warmup. No exchange slot is read.
             routing_extents = (1, clusters_n // group_size)
@@ -624,6 +628,13 @@ class GroupedGemmRunner:
         self.ready_rows.fill_(groups)
         self.launch()
         return rows
+
+    def bind_weights(self, weights):
+        """A prepared QuACK plan captures the weight storage and its transposed view."""
+        if self.weights.data_ptr() != weights.data_ptr():
+            self._prepared_plan = self._prepared_launch = self._prepared_binding = None
+        self.weights = weights
+        self.transposed_weights = weights.transpose(1, 2)
 
     def bind_routing(self, source_index_rows, table_rows, *, timed=None):
         """Bind QuACK to live prefixes. Padding is storage, never scheduler work."""
@@ -1227,7 +1238,7 @@ class DownProjectionRunner:
 
     def __init__(self, torch, up, counts, options, trace_configure=None, previous=None, *,
                  defer_wave_schedule=False, external_wave_schedule=None, async_scatter=None, kernel_options=None,
-                 registered_scatter=None, reuse_identity_indices=False):
+                 registered_scatter=None, reuse_identity_indices=False, weights=None):
         # GroupedGemmRunner has already inserted the selected QuACK checkout.
         from run import hopper_pregather_gemm as pregather
 
@@ -1271,7 +1282,9 @@ class DownProjectionRunner:
                 # Externally allocated source buffers have independent capacities.
                 validation_args.multi_buffer_scatter = False
             pregather.validate_args(validation_args, prepacked=True)
-        if previous is None:
+        if weights is not None:
+            self.weights = weights
+        elif previous is None:
             self.weights = torch.randn(
                 (len(counts), hidden, output_dim), dtype=up.output.dtype, device=up.output.device)
             self.weights.mul_(1 / math.sqrt(hidden))
@@ -2050,6 +2063,7 @@ def install_python_device_buffers(
     *,
     node_rank: int,
     local_gpu_index: int,
+    caller_inputs: bool = False,
 ) -> TorchDeviceBuffers:
     buffers = TorchDeviceBuffers(
         torch_module,
@@ -2058,6 +2072,7 @@ def install_python_device_buffers(
         local_gpu_index=local_gpu_index,
         num_gpus_per_node=(environment_integer("LOCAL_WORLD_SIZE") if "LOCAL_WORLD_SIZE" in os.environ
                            else None),
+        caller_inputs=caller_inputs,
     )
     require_proxy_success(
         library,
@@ -2346,7 +2361,19 @@ def prepare_routing(library, handle, iteration):
     return (indices.value, rows.value), elapsed_ns
 
 
-def run_proxy_with_concurrent_kernel(
+def run_proxy_with_concurrent_kernel(*args, **kwargs):
+    """Drive the benchmark through the same iteration implementation as the Python API."""
+    engine = proxy_iterations(*args, **kwargs)
+    try:
+        next(engine)
+    except StopIteration as done:
+        return done.value
+    finally:
+        engine.close()
+    raise RuntimeError("benchmark unexpectedly requested application inputs")
+
+
+def proxy_iterations(
     library: ctypes.CDLL,
     proxy_argv: list[str],
     cuda_device_id: int,
@@ -2368,14 +2395,16 @@ def run_proxy_with_concurrent_kernel(
     trace_up_launch: bool = False,
     prepared_up_gemm: bool | None = None,
     up_gemm_bind_thread: str = "coordinator",
-) -> int:
-    """Launch readiness-gated QuACK GroupedGEMM with each proxy iteration."""
+    training=None,
+):
+    """Suspend only at joined phase boundaries, outside all private CUDA stream contexts."""
 
     # Validate before native initialization can allocate buffers or contact peers.
     # Like down GEMM, oversized budgets are accepted and capped by QuACK's
     # hardware-aware cluster capacity; this is not physical SM reservation.
     validate_up_sm_count(up_sm_count, expert_gemm_cluster_m)
     backward_enabled = getattr(down_options, "benchmark_backward", False)
+    report_timings = training is None or trace_up_launch or down_options.trace_down_ready
     if backward_enabled and not all(hasattr(library, "rdma_proxy_" + name) for name in
                                     ("prepare_backward", "run_backward_payload", "complete_forward",
                                      "start_backward_returns", "finish_backward_returns")):
@@ -2429,6 +2458,7 @@ def run_proxy_with_concurrent_kernel(
             cuda_device_id,
             node_rank=node_rank,
             local_gpu_index=local_gpu_index,
+            **({"caller_inputs": True} if training is not None else {}),
         )
         initialize_status = library.rdma_proxy_initialize(handle)
         if initialize_status != 0 and device_buffers.allocation_error is not None:
@@ -2477,6 +2507,19 @@ def run_proxy_with_concurrent_kernel(
                   and down_options.cpu_scatter_publication == "threaded"
                   and down_options.down_gather_table_publish_ready))))
         refresh_compute = dynamic and (num_iterations.value > 1 or first_reserved)
+        initial_weights = None
+        if training is not None:
+            if not first_reserved:
+                raise RuntimeError("the training session requires pooled Hopper compute reservation before route 0")
+            # The exchange setup already checked the token shape and dtype across peers.
+            geometry = (num_iterations.value, num_experts, expert_gemm_dimension, expert_gemm_m_tile,
+                        expert_gemm_n_tile, down_options.down_tile_m, down_options.down_tile_n,
+                        down_options.down_max_swizzle_size)
+            if len(set(benchmark_metadata._all(geometry))) != 1:
+                raise ValueError("training ranks disagree on iteration count or layer geometry")
+            initial_weights = benchmark_metadata._setup_step(
+                "preparing training tensors", lambda: training.bind_runtime(
+                    benchmark_metadata, num_experts // world_size, expert_gemm_dimension, num_iterations.value))
         if dynamic:
             if (down_options.down_projection2 and down_options.cpu_scatter_preparation
                     and down_options.cpu_scatter_publication == "threaded"):
@@ -2508,12 +2551,14 @@ def run_proxy_with_concurrent_kernel(
             routing_extents=extents,
             initial_assignment_rows=benchmark_metadata.config.num_tokens * 8 if first_reserved else None,
             prepared_up_gemm=prepared_up_gemm,
+            **({"weights": initial_weights[0]} if initial_weights is not None else {}),
             **({"save_preact": True} if backward_enabled else {}),
         )
         backward = None
         if backward_enabled:
             from backward_activation import BackwardActivation
-            backward = BackwardActivation(torch, benchmark_metadata, grouped_gemm)
+            backward = BackwardActivation(torch, benchmark_metadata, grouped_gemm,
+                                          **({"outputs": training.first_gradients} if training is not None else {}))
 
         def backward_call(name, iteration, *args):
             fn = getattr(library, "rdma_proxy_" + name)
@@ -2545,6 +2590,7 @@ def run_proxy_with_concurrent_kernel(
             down = DownProjectionRunner(
                 torch, grouped_gemm, counts, down_options,
                 trace_configure=trace.configure if trace is not None else None,
+                **({"weights": initial_weights[1]} if initial_weights is not None else {}),
                 reuse_identity_indices=refresh_compute)
             if refresh_compute:
                 from down_wave_schedule import DownWaveSchedule
@@ -2834,7 +2880,20 @@ def run_proxy_with_concurrent_kernel(
             uniform_iterations = benchmark_metadata.begin_prepared_iterations(
                 lambda: coordinator.submit(initialize_coordinator).result())
 
+        initial_weights = None
+        gradients = None
+        if training is not None and not uniform_iterations:
+            benchmark_metadata._barrier()
         for iteration in range(num_iterations.value):
+            if training is not None:
+                inputs = yield gradients
+                gradients = None
+                if inputs is training.close_request:
+                    success = True
+                    return
+                w1, down.weights, output = inputs
+                grouped_gemm.bind_weights(w1)
+                del w1, inputs
             pipeline_started_ns = time.perf_counter_ns()
             reference_setup_ns = 0
             wave_views = None
@@ -2864,7 +2923,8 @@ def run_proxy_with_concurrent_kernel(
                         extents, elapsed = prepare_epoch(iteration, on_exchange_submitted=queue_coordinator_setup)
                     else:
                         extents, elapsed = prepare_epoch(iteration)
-                    routing_times_ns.append(elapsed)
+                    if report_timings:
+                        routing_times_ns.append(elapsed)
                     if can_launch_early and extents[1]:
                         if use_native_publication:
                             state = query_launch_state(iteration)
@@ -3011,7 +3071,10 @@ def run_proxy_with_concurrent_kernel(
                 if complete_iteration is not None:
                     # payload.result() covers reverse-RDMA completion and visibility.
                     # Down has recorded the local combine event for this iteration.
-                    combine.inter_node_combine.run(local_finished=combine.finished)
+                    if training is None:
+                        combine.inter_node_combine.run(local_finished=combine.finished)
+                    else:
+                        combine.inter_node_combine.run(local_finished=combine.finished, output=output)
             finally:
                 kernel_finished.synchronize()
                 early_up_iteration = None
@@ -3023,7 +3086,7 @@ def run_proxy_with_concurrent_kernel(
                 else:
                     require_proxy_success(library, complete_iteration(handle, iteration),
                                           f"post-combine iteration_done for iteration {iteration}")
-            if trace is not None:
+            if trace is not None and report_timings:
                 down_traces.append((iteration, trace.read(iteration)))
             if return_exchange is not None and return_exchange.needs_return_counts:
                 return_exchange.finish_iteration(iteration)
@@ -3065,7 +3128,7 @@ def run_proxy_with_concurrent_kernel(
                 live_extents = extents if dynamic else (
                     grouped_gemm.a_idx[0].numel(), grouped_gemm.work_table.shape[0])
                 up_trace.finish_iteration(live_extents)
-            if benchmark_metadata is not None:
+            if report_timings and benchmark_metadata is not None:
                 stats = dict(routing_stats, early_up_launch=start_barrier is None,
                              concurrent_local_publication=prepared is not None,
                              native_local_publication=native_requested, native_local_publication_growth=grew_slab,
@@ -3074,25 +3137,18 @@ def run_proxy_with_concurrent_kernel(
                     stats["up_gemm_bind_thread"] = "coordinator" if binding_job is not None else "submission"
                 if return_exchange is not None:
                     stats["completion_wait_ns"] = return_exchange.completion_wait_ns.copy()
-            elapsed_ms = ctypes.c_float()
-            require_proxy_success(
-                library,
-                library.rdma_proxy_get_computation_elapsed_ms(
-                    handle, iteration, ctypes.byref(elapsed_ms)
-                ),
-                f"querying GroupedGEMM timing for iteration {iteration}",
-            )
-            if elapsed_ms.value <= 0.0 and computation_tokens.value:
-                raise RuntimeError(
-                    f"GroupedGEMM iteration {iteration} reported invalid "
-                    f"elapsed time {elapsed_ms.value} ms"
+            if report_timings:
+                elapsed_ms = ctypes.c_float()
+                require_proxy_success(
+                    library, library.rdma_proxy_get_computation_elapsed_ms(handle, iteration, ctypes.byref(elapsed_ms)),
+                    f"querying GroupedGEMM timing for iteration {iteration}",
                 )
-            useful_flops = 2 * computation_tokens.value * hidden_dimension * grouped_gemm.gemm_dimension
-            effective_tflops = useful_flops / (max(elapsed_ms.value, 1e-9) * 1.0e9)
-            iteration_throughputs.append(
-                (iteration, computation_tokens.value, float(elapsed_ms.value), effective_tflops)
-            )
-            if down is not None:
+                if elapsed_ms.value <= 0.0 and computation_tokens.value:
+                    raise RuntimeError(f"GroupedGEMM iteration {iteration} reported invalid elapsed time {elapsed_ms.value} ms")
+                useful_flops = 2 * computation_tokens.value * hidden_dimension * grouped_gemm.gemm_dimension
+                effective_tflops = useful_flops / (max(elapsed_ms.value, 1e-9) * 1.0e9)
+                iteration_throughputs.append((iteration, computation_tokens.value, float(elapsed_ms.value), effective_tflops))
+            if report_timings and down is not None:
                 reset_ms = down.reset_start.elapsed_time(down.reset_end)
                 mapping_ms = down.mapping_start.elapsed_time(down.gemm_start)
                 down_ms = down.gemm_start.elapsed_time(down.end)
@@ -3102,17 +3158,30 @@ def run_proxy_with_concurrent_kernel(
                                      elapsed_ms.value + tail_ms))
 
             if backward is not None:
+                backward_inputs = {}
+                if training is not None:
+                    inputs = yield output, grouped_gemm.saved_h[:down.routes]
+                    del output
+                    if inputs is training.close_request:
+                        success = True
+                        return
+                    grad_output, gradients = inputs
+                    del inputs
+                    backward_inputs = {"grad_output": grad_output, "outputs": gradients}
                 backward_ms, dw2_ms, dw1_ms, dx_gemm_ms, dx_combine_ms = backward.run(
                     iteration, kernel_stream, down, coordinator, backward_call,
-                    validate=down_options.check_projections)
-                print(f"Backward dispatch + Down-proj act grad: node={node_rank} gpu={local_gpu_index} "
-                      f"iteration={iteration} routes={down.routes} elapsed_ms={backward_ms:.3f}", flush=True)
-                print(f"Backward weight gradients: node={node_rank} gpu={local_gpu_index} "
-                      f"iteration={iteration} routes={down.routes} "
-                      f"down_weight_ms={dw2_ms:.3f} up_weight_ms={dw1_ms:.3f}", flush=True)
-                print(f"Backward up-proj act grad + combine: node={node_rank} gpu={local_gpu_index} "
-                      f"iteration={iteration} routes={down.routes} gemm_ms={dx_gemm_ms:.3f} "
-                      f"gemm_through_combine_ms={dx_combine_ms:.3f}", flush=True)
+                    validate=down_options.check_projections, **backward_inputs)
+                if training is not None:
+                    del grad_output, backward_inputs
+                if report_timings:
+                    print(f"Backward dispatch + Down-proj act grad: node={node_rank} gpu={local_gpu_index} "
+                          f"iteration={iteration} routes={down.routes} elapsed_ms={backward_ms:.3f}", flush=True)
+                    print(f"Backward weight gradients: node={node_rank} gpu={local_gpu_index} "
+                          f"iteration={iteration} routes={down.routes} "
+                          f"down_weight_ms={dw2_ms:.3f} up_weight_ms={dw1_ms:.3f}", flush=True)
+                    print(f"Backward up-proj act grad + combine: node={node_rank} gpu={local_gpu_index} "
+                          f"iteration={iteration} routes={down.routes} gemm_ms={dx_gemm_ms:.3f} "
+                          f"gemm_through_combine_ms={dx_combine_ms:.3f}", flush=True)
 
             if (down_options.benchmark_ready_up_gemm and iteration + 1 == num_iterations.value
                     and computation_tokens.value):
@@ -3125,15 +3194,20 @@ def run_proxy_with_concurrent_kernel(
                 retire_started_ns = time.perf_counter_ns()
                 torch.cuda.synchronize(cuda_device_id)
                 benchmark_metadata.retire_completed(iteration)
-                stats["tail_retire_ns"] = time.perf_counter_ns() - retire_started_ns
-                pipeline_ms += stats["tail_retire_ns"] / 1e6
-            pipeline_timings.append((iteration, pipeline_ms))
-            if benchmark_metadata is not None:
-                benchmark_timings.append((stats, up_submitted_ns))
+                if report_timings:
+                    stats["tail_retire_ns"] = time.perf_counter_ns() - retire_started_ns
+                    pipeline_ms += stats["tail_retire_ns"] / 1e6
+            if report_timings:
+                pipeline_timings.append((iteration, pipeline_ms))
+                if benchmark_metadata is not None:
+                    benchmark_timings.append((stats, up_submitted_ns))
 
         coordinator.shutdown(wait=True)
         coordinator = None
         require_proxy_success(library, library.rdma_proxy_finish(handle), "proxy finish")
+        if not report_timings:
+            success = True
+            return gradients
         route_count_label = "" if dynamic else f"useful_routes={computation_tokens.value}, "
         print(
             "GroupedGEMM effective throughput by iteration "
@@ -3194,7 +3268,7 @@ def run_proxy_with_concurrent_kernel(
                           f"detected_us={elapsed_us:.3f}", flush=True)
                     previous = ready
         success = True
-        return 0
+        return gradients if training is not None else 0
     finally:
         if bind_request is not None:
             bind_request.cancel()
@@ -3223,8 +3297,8 @@ def run_proxy_with_concurrent_kernel(
                                 benchmark_metadata)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
+def worker_parser(parser_class=argparse.ArgumentParser):
+    parser = parser_class(
         description="Run one librdma_cpu_proxy.so instance in a torchrun worker",
         allow_abbrev=False,
     )
@@ -3328,7 +3402,11 @@ def main() -> int:
         help="print the derived C++ argv without loading the shared library",
     )
     add_down_arguments(parser)
-    args, proxy_args = parser.parse_known_args()
+    return parser
+
+
+def parse_worker_options(argv, parser):
+    args, proxy_args = parser.parse_known_args(argv)
     if any(arg.startswith(("--down-", "--no-down-")) for arg in proxy_args):
         parser.error("unsupported --down-* option")
     if args.communication_only:
@@ -3380,7 +3458,7 @@ def main() -> int:
     except ValueError as error:
         parser.error(str(error))
     if not args.communication_only and not args.down_projection2 and any(
-        arg.startswith(("--down-", "--no-down-")) for arg in sys.argv[1:]
+        arg.startswith(("--down-", "--no-down-")) for arg in argv
     ):
         parser.error("--down-* options require --down-projection2")
     if args.grouped_gemm_activation != "none" and not args.concurrent_kernel:
@@ -3404,6 +3482,33 @@ def main() -> int:
             "--nvlink_return_ready_gpu_publication_enabled=false",
         ])
         print("communication-only mode: GEMM, result returns, and combine disabled", flush=True)
+    return args, proxy_argv, metadata
+
+
+def compute_options(args, metadata):
+    return dict(
+        node_rank=int(metadata["node_rank"]),
+        local_gpu_index=int(metadata["local_rank"]),
+        world_size=int(metadata["world_size"]),
+        num_experts=args.num_experts,
+        expert_gemm_dimension=args.expert_gemm_dimension,
+        activation=args.grouped_gemm_activation,
+        expert_gemm_m_tile=args.expert_gemm_m_tile,
+        expert_gemm_n_tile=args.expert_gemm_n_tile,
+        expert_gemm_k_tile=args.expert_gemm_k_tile,
+        expert_gemm_cluster_m=args.expert_gemm_cluster_m,
+        expert_gemm_max_swizzle_size=args.expert_gemm_max_swizzle_size,
+        quack_root=args.quack_root,
+        down_options=args,
+        up_sm_count=args.up_sm_count,
+        trace_up_launch=args.trace_up_launch,
+        prepared_up_gemm=args.prepared_up_gemm,
+        up_gemm_bind_thread=args.up_gemm_bind_thread,
+    )
+
+
+def main() -> int:
+    args, proxy_argv, metadata = parse_worker_options(sys.argv[1:], worker_parser())
     print(
         "starting embedded RDMA CPU proxy "
         f"rank={metadata['rank']} node_rank={metadata['node_rank']} "
@@ -3432,27 +3537,7 @@ def main() -> int:
         if args.num_experts is None:
             raise RuntimeError("--concurrent-kernel requires --num-experts")
         return run_proxy_with_concurrent_kernel(
-            library,
-            proxy_argv,
-            int(metadata["cuda_device_id"]),
-            node_rank=int(metadata["node_rank"]),
-            local_gpu_index=int(metadata["local_rank"]),
-            world_size=int(metadata["world_size"]),
-            num_experts=args.num_experts,
-            expert_gemm_dimension=args.expert_gemm_dimension,
-            activation=args.grouped_gemm_activation,
-            expert_gemm_m_tile=args.expert_gemm_m_tile,
-            expert_gemm_n_tile=args.expert_gemm_n_tile,
-            expert_gemm_k_tile=args.expert_gemm_k_tile,
-            expert_gemm_cluster_m=args.expert_gemm_cluster_m,
-            expert_gemm_max_swizzle_size=args.expert_gemm_max_swizzle_size,
-            quack_root=args.quack_root,
-            down_options=args,
-            up_sm_count=args.up_sm_count,
-            trace_up_launch=args.trace_up_launch,
-            prepared_up_gemm=args.prepared_up_gemm,
-            up_gemm_bind_thread=args.up_gemm_bind_thread,
-        )
+            library, proxy_argv, int(metadata["cuda_device_id"]), **compute_options(args, metadata))
     return run_proxy(
         library,
         proxy_argv,

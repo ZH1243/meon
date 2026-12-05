@@ -123,6 +123,9 @@ set_target_properties(rdma_cpu_proxy_shared PROPERTIES
 )
 target_include_directories(rdma_cpu_proxy_shared PUBLIC include)
 target_link_libraries(rdma_cpu_proxy_shared PRIVATE rdma_cpu_proxy_lib)
+include(GNUInstallDirs)
+install(TARGETS rdma_cpu_proxy_shared LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES include/rdma_proxy_c_api.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND RDMA_PROXY_HAVE_CUDA AND RDMA_PROXY_HAVE_VERBS)
   add_library(router_metadata_exchange2 SHARED
@@ -132,6 +135,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND RDMA_PROXY_HAVE_CUDA AND RDMA_PROXY_HA
   target_include_directories(router_metadata_exchange2 PRIVATE ${IBVERBS_INCLUDE_DIR})
   target_link_libraries(router_metadata_exchange2 PRIVATE rdma_cpu_proxy_lib ${IBVERBS_LIBRARY} rt)
   add_dependencies(rdma_cpu_proxy_shared router_metadata_exchange2)
+  install(TARGETS router_metadata_exchange2 LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endif()
 
 if(RDMA_PROXY_BUILD_TESTS)

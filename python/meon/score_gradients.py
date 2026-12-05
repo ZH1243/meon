@@ -20,20 +20,6 @@ def outgoing_slots(ids, x3, node_offsets, experts_per_node):
     return torch.cat(assignments)[order]
 
 
-def expert_score_gradients(pool, indices, weights, activations, offsets):
-    """Dot each unweighted forward activation with dO @ W2.T in FP32."""
-    values = activations.new_empty(len(activations), dtype=torch.float32)
-    for expert, (start, end) in enumerate(zip(offsets, offsets[1:])):
-        if start == end:
-            continue
-        weight = weights[expert].float().T
-        for first in range(start, end, 512):
-            rows = slice(first, min(first + 512, end))
-            grad = pool.index_select(0, indices[rows]).float() @ weight
-            values[rows] = (grad * activations[rows].float()).sum(dim=1)
-    return values
-
-
 def return_score_gradients(dist, group, values, source_ranks, positions, expert_offsets,
                            original_slots, output):
     """Exchange FP32 expert-list prefixes on the existing CPU control group."""
@@ -51,10 +37,10 @@ def return_score_gradients(dist, group, values, source_ranks, positions, expert_
     output.view(-1).index_copy_(0, original_slots, recv.to(output.device))
 
 
-def compute_score_gradients(metadata, up, down, activations, output):
+def compute_score_gradients(metadata, up, down, partials, output):
+    """Fold the activation-backward N tiles and return each scalar to its router slot."""
     rows = down.routes
-    offsets = down.inputs.cu_seqlens_m.tolist() if rows else [0] * (len(down.weights) + 1)
-    values = expert_score_gradients(up.x_pool, up.pooled_a_idx[:rows], down.weights, activations, offsets)
+    values = partials.sum(dim=1)
     sources, positions = local_route_positions(torch, up.work_table, len(up.source_pairs),
                                               rows, down.combine_n_groups)
     local_size = metadata.config.num_gpus_per_node

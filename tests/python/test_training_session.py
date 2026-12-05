@@ -179,18 +179,34 @@ class SessionTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class ScoreGradientTests(unittest.TestCase):
-    def test_unweighted_dot_matches_autograd_at_zero_gate_and_empty_experts(self):
-        from meon.score_gradients import expert_score_gradients
-        w = torch.randn(3, 5, 4)
-        activation = torch.randn(4, 5)
-        incoming = torch.randn(5, 4)
-        indices = torch.tensor([2, 1, 2, 3], dtype=torch.int32)
-        scores = torch.tensor([0., .5, 1., .25], requires_grad=True)
-        outputs = torch.stack([a @ w[e] for a, e in zip(activation, (0, 0, 2, 2))])
-        loss = (scores[:, None] * outputs * incoming[indices.long()]).sum()
+    def test_tile_partials_return_autograd_scores_at_zero_weight_and_empty_expert(self):
+        from meon.score_gradients import compute_score_gradients
+
+        gen = torch.Generator().manual_seed(71)
+        w = torch.randn(3, 5, 4, generator=gen)
+        a = torch.randn(2, 3, 5, generator=gen)
+        dy = torch.randn(2, 4, generator=gen)
+        ids = torch.tensor([[2, 0], [0, 2]])
+        scores = torch.tensor([[0., .5], [1., .25]], requires_grad=True)
+        outputs = torch.einsum("tsh,tshd->tsd", a[torch.arange(2)[:, None], ids], w[ids])
+        loss = (scores[:, :, None] * outputs * dy[:, None]).sum()
         expected, = torch.autograd.grad(loss, scores)
-        actual = expert_score_gradients(incoming, indices, w, activation, [0, 2, 2, 4])
+        # Packed by expert, then the source's x3 order (token 1 precedes token 0).
+        tokens, experts = torch.tensor([1, 0, 1, 0]), torch.tensor([0, 0, 2, 2])
+        products = a[tokens, experts] * torch.einsum("rd,rhd->rh", dy[tokens], w[experts])
+        partials = torch.stack([tile.sum(1) for tile in products.split(2, dim=1)], dim=1)
+        dist = Mock()
+        dist.get_world_size.return_value = 1
+        dist.all_to_all_single.side_effect = lambda recv, send, **kwargs: recv.copy_(send)
+        plan = SimpleNamespace(x3=torch.tensor([1, 0]), node_offsets=torch.tensor([0, 2]),
+                               expert_offsets=torch.tensor([0, 2, 2, 4]))
+        meta = SimpleNamespace(r=ids, plan=plan, dist=dist, group=None, config=SimpleNamespace(num_gpus_per_node=1))
+        up = SimpleNamespace(work_table=torch.tensor([[2, 0, 2, 4], [0, 0, 0, 2]]), source_pairs=[(0, 0)])
+        down = SimpleNamespace(routes=4, weights=w, combine_n_groups=1)
+        actual = torch.empty_like(scores)
+        compute_score_gradients(meta, up, down, partials, actual)
         torch.testing.assert_close(actual, expected)
+        self.assertNotEqual(actual[0, 0].item(), 0.)
 
     @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
     def test_scores_return_to_original_slots_across_gloo(self):
@@ -206,7 +222,7 @@ class ScoreGradientTests(unittest.TestCase):
         dy = torch.randn(2, t, d, generator=g)
         mixed = torch.tensor([[[3, 2], [1, 0], [2, 0], [1, 3]],
                               [[0, 1], [3, 0], [2, 1], [3, 2]]])
-        for ids in (mixed, torch.tensor([1, 0]).expand_as(mixed)):
+        for ids in (mixed, torch.tensor([1, 0]).expand_as(mixed), mixed):
             # Different x3 orders on the two nodes, with repeated tokens across domains.
             x3 = [[[], []], [[], []]]
             for source in range(2):
@@ -215,23 +231,18 @@ class ScoreGradientTests(unittest.TestCase):
                     x3[source][node] = [i for i in order if (ids[source, i] // 2 == node).any()]
             source_order = [1, 0]
             cursors = [0, 0]
-            table, packed_indices, activations, offsets = [], [], [], [0]
-            pool = torch.zeros(2 * t, d)
-            for i, source in enumerate(source_order):
-                selected = x3[source][rank]
-                pool[i*t:i*t+len(selected)] = dy[source, selected]
+            table, partials = [], []
             for expert in range(rank * 2, rank * 2 + 2):
                 for i in (expert % 2, 1 - expert % 2):
                     source = source_order[i]
                     start = cursors.copy()
-                    for position, token in enumerate(x3[source][rank]):
+                    for token in x3[source][rank]:
                         if (ids[source, token] == expert).any():
-                            packed_indices.append(i * t + position)
-                            activations.append(a[source, token, expert])
+                            product = a[source, token, expert] * (w[expert] @ dy[source, token])
+                            partials.append(torch.stack([cols.sum() for cols in product.split(2)]))
                             cursors[i] += 1
                     if cursors != start:
                         table.append([expert % 2, 0, start[0], cursors[0], start[1], cursors[1]])
-                offsets.append(len(activations))
             received = torch.empty_like(ids[rank], dtype=torch.float32)
             plan = SimpleNamespace(x3=torch.tensor(x3[rank][0] + x3[rank][1], dtype=torch.int32),
                 node_offsets=torch.tensor([0, len(x3[rank][0]), sum(map(len, x3[rank]))]),
@@ -239,14 +250,14 @@ class ScoreGradientTests(unittest.TestCase):
                     ids[rank].flatten().bincount(minlength=4).cumsum(0))))
             meta = SimpleNamespace(r=ids[rank], plan=plan, dist=dist, group=dist.group.WORLD,
                                    config=SimpleNamespace(num_gpus_per_node=1))
-            up = SimpleNamespace(x_pool=pool, pooled_a_idx=torch.tensor(packed_indices, dtype=torch.int32),
-                work_table=torch.tensor(table, dtype=torch.int32).reshape(-1, 6),
-                source_pairs=[(s, 0) for s in source_order])
-            down = SimpleNamespace(routes=offsets[-1], weights=w[2*rank:2*rank+2], combine_n_groups=1,
-                                   inputs=SimpleNamespace(cu_seqlens_m=torch.tensor(offsets)))
-            compute_score_gradients(meta, up, down, torch.stack(activations) if activations else a.new_empty((0, h)),
-                                    received)
-            scores = torch.randn(t, 2, generator=g, requires_grad=True)
+            up = SimpleNamespace(work_table=torch.tensor(table, dtype=torch.int32).reshape(-1, 6),
+                                 source_pairs=[(s, 0) for s in source_order])
+            down = SimpleNamespace(routes=len(partials), weights=w[2*rank:2*rank+2], combine_n_groups=1)
+            packed = torch.stack(partials) if partials else a.new_empty((0, (h + 1) // 2))
+            compute_score_gradients(meta, up, down, packed, received)
+            scores = torch.rand(t, 2, generator=g)
+            scores[0, 0] = 0.
+            scores.requires_grad_()
             token = torch.arange(t)[:, None]
             y = torch.einsum("tkh,tkhd->tkd", a[rank, token, ids[rank]], w[ids[rank]])
             expected, = torch.autograd.grad((y * scores[:, :, None] * dy[rank, :, None]).sum(), scores)

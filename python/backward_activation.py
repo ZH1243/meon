@@ -96,8 +96,13 @@ class BackwardActivation:
         self.torch = torch
         self.metadata = metadata
         self.up = up
-        self.mod = dgated_mod("swiglu", has_scale=up.weight_storage is not None, has_reduce=False)
         self.send = metadata.staging.source
+        self.mod = dgated_mod("swiglu", has_scale=up.weight_storage is not None, has_reduce=outputs is not None)
+        self.score_partials = None
+        if outputs is not None:
+            # One FP32 partial per packed route and activation-gradient N tile, before score scaling.
+            n_tiles = math.ceil(up.output.shape[1] / up.tile_n)
+            self.score_partials = self.send.new_empty((0, n_tiles), dtype=torch.float32)
         self.original = self.send.clone() if outputs is None else None
         self.generator = torch.Generator(device=self.send.device) if outputs is None else None
         self._initial_outputs = outputs
@@ -116,8 +121,15 @@ class BackwardActivation:
         self._initial_outputs = None
 
     def _workspace(self, rows):
-        return (self.up.saved_h.new_empty((rows, self.up.gemm_dimension)),
-                self.send.new_empty((rows, self.send.shape[1])))
+        dh = self.up.saved_h.new_empty((rows, self.up.gemm_dimension))
+        packed_x = self.send.new_empty((rows, self.send.shape[1]))
+        self._reserve_score_partials(rows)
+        return dh, packed_x
+
+    def _reserve_score_partials(self, rows):
+        partials = self.score_partials
+        if partials is not None and len(partials) < rows:
+            self.score_partials = partials.new_empty((rows, partials.shape[1]))
 
     def _pack_input(self, rows):
         pool, indices = self.up.x_pool, self.up.pooled_a_idx[:rows]
@@ -160,6 +172,9 @@ class BackwardActivation:
         if not down.routes:
             return 0, None
         args = {"mAuxOut": self.weighted_a}
+        if self.score_partials is not None:
+            self._reserve_score_partials(down.routes)
+            args["mColVecReduce"] = self.score_partials[:down.routes]
         if down.route_weights is not None:
             args["mColVecBroadcast"] = down.route_weights[:down.routes]
 
@@ -201,8 +216,6 @@ class BackwardActivation:
             else:
                 self.input_grad.output, self.weight_grads.dw1, self.weight_grads.dw2, ds = outputs
                 self.input_grad.refresh_weights(self.up.weights)
-                # The fused backward writes p*A over the forward activation, including p=0.
-                activation = self.up.output[:down.routes].clone()
                 self.send.copy_(grad_output)
             self.metadata.staging.launch(stream)
             stream.synchronize()
@@ -215,7 +228,7 @@ class BackwardActivation:
                 if grad_output is not None:
                     from meon.score_gradients import compute_score_gradients
                     with torch.inference_mode(False), torch.no_grad(), torch.cuda.nvtx.range("meon/backward/score_grad"):
-                        compute_score_gradients(self.metadata, self.up, down, activation, ds)
+                        compute_score_gradients(self.metadata, self.up, down, self.score_partials[:down.routes], ds)
                 if validate:
                     source_orders = check_gradient_payload(torch, self.metadata, self.up, self.send)
                     if down.routes:

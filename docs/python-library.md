@@ -4,7 +4,7 @@ Each torchrun rank owns one GPU, one proxy and eight local experts. The training
 
 ## Install on both hosts
 
-Activate the conda environment that runs the existing Hopper benchmark. Use its CUDA-enabled PyTorch, matching CUDA toolkit, rdma-core and compatible communication-overlap QuACK checkout. From the meon checkout on each host, with `CUDA_HOME` and `QUACK_ROOT` exported, run
+Activate the conda environment that runs the existing Hopper benchmark. Use its CUDA-enabled PyTorch, matching CUDA toolkit and rdma-core. On both hosts, point `QUACK_ROOT` at the updated communication-overlap checkout with additive `ColVecReduce` support for the SM90 four-column pooled gather table. From the meon checkout on each host, with `CUDA_HOME` and `QUACK_ROOT` exported, run
 
 ```bash
 export RDMA_PROXY_BUILD_DIR="$PWD/build-hopper"
@@ -81,7 +81,9 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 The example compares `O`, `dX`, both local weight gradients and `dScores` with an independent dense PyTorch autograd computation. The three-step check includes zero scores, a route that leaves half the expert ranks empty, in-place parameter updates and replacement parameter storage. Use `examples/run_meon.py` without the trailing flags to run the original five-step dimensions. [Runnable example](../examples/run_meon.py)
 
-The current implementation copies tokens and route data into fixed registered or graph-captured buffers. Each forward and backward checks collective agreement before entering the native phase. Backward refreshes its interleaved W1 storage each step so optimizer updates take effect. The score gradient uses an extra expert-local matrix multiplication, then a variable-size CPU Gloo all-to-all of FP32 scalars. The forward, activation backward, weight gradients and input-gradient return use the existing Hopper kernels and transport. The benchmark trace predates these additional training operations. Measure the library on the target machines to get its latency and peak memory.
+The current implementation copies tokens and route data into fixed registered or graph-captured buffers. Each forward and backward checks collective agreement before entering the native phase. Backward refreshes its interleaved W1 storage each step so optimizer updates take effect.
+
+The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilogue reuses that accumulator and the unweighted SwiGLU activation recomputed from saved `H` to write one FP32 dot-product partial per packed route and N tile. With intermediate width 2,048 and tile width 256, each route has eight partials. The `meon/backward/score_grad` range sums those partials and returns one FP32 scalar per route through the CPU Gloo all-to-all, in the caller's original token and top-k slot order. A zero route weight still receives its score derivative. Recomputing from model-dtype `H` can give slightly different rounding from using the stored forward activation.
 
 ## Verification
 
@@ -101,4 +103,14 @@ GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python \
   --module unittest -v test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
 ```
 
-The Python suite passed 202 tests and skipped 13. The separate two-rank Gloo invocation passed on both ranks. The native suite passed 49 tests and skipped eight hardware checks. All 11 exchange tests and four metadata tests passed. The two-node H800 numerical check above and a five-step timing and memory profile of the library remain hardware validation steps.
+The Python suite passed 202 tests and skipped 13. The separate two-rank Gloo invocation passed on both ranks, including the transition from an empty expert rank back to mixed routing. The native suite passed 49 tests and skipped eight hardware checks. All 11 exchange tests and four metadata tests passed. On this CPU host, `/Users/zhuhao/opt/anaconda3/bin/python3 -m pytest --noconftest -p no:cacheprovider -q tests/test_hopper_backward_gather.py` in the QuACK checkout collected and skipped all five GPU cases.
+
+On a Hopper GPU, run the following from the meon checkout. The QuACK regression checks individual FP32 partials for reordered descriptors, ragged M and N tiles, N swizzling and zero route weights. The meon regression exercises streamed publication with eight partials per route and checks the resulting score and projection gradients.
+
+```bash
+(cd "$QUACK_ROOT" && python -m pytest -q tests/test_hopper_backward_gather.py -k dgated)
+PYTHONPATH=tests/python python -m unittest -v \
+  test_backward_activation.HopperBackwardTests.test_prepared_forward_streams_activation_backward_and_runs_both_weight_gradients
+```
+
+The two-node H800 numerical check above and a new five-step Nsight Systems profile remain hardware validation steps. To compare the eight-tile score gradient against dense autograd across both nodes, use `--grouped-gemm-output-dimension=2048` in the three-step command. In a profile of the default run, the per-expert cuBLAS GEMMs previously launched inside `meon/backward/score_grad` should disappear. Compare full backward and iteration times as well as that NVTX range, since the down-projection epilogue now performs the dot product.

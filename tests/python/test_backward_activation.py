@@ -171,18 +171,19 @@ class BackwardActivationTests(unittest.TestCase):
                 self.assertEqual(gradients.dw2.count_nonzero().item(), 0)
 
     def test_backward_binding_uses_live_extents_and_overwrites_forward_a(self):
-        run_plan = Mock()
-        model = BackwardActivation.__new__(BackwardActivation)
-        model.dh_storage = None
-        model.mod = Mock()
-        up = model.up = SimpleNamespace(
+        run_plan, dgated_mod = Mock(), Mock()
+        up = SimpleNamespace(
             saved_h=torch.empty(23, 64), output=torch.empty(23, 32), gemm_dimension=64,
             x_pool=torch.empty(42, 128), ready_rows=torch.zeros(1, dtype=torch.int32),
             pooled_a_idx=torch.arange(23, dtype=torch.int32), work_table=torch.zeros(8, 6, dtype=torch.int32),
             pooled_table_storage=torch.zeros(12, 4, dtype=torch.int32), tile_m=128, tile_n=16, tile_k=None,
-            cluster_m=2, max_swizzle_size=1, sm_count=12)
+            cluster_m=2, max_swizzle_size=1, sm_count=12, weight_storage=torch.ones(23))
+        meta = SimpleNamespace(staging=SimpleNamespace(source=up.x_pool))
         down = SimpleNamespace(routes=17, weights=torch.empty(2, 32, 128), route_weights=torch.ones(17))
-        with patch.dict(sys.modules, {"quack.gemm_runtime.host": SimpleNamespace(run_gemm_epi_plan=run_plan)}):
+        with patch.dict(sys.modules, {"quack.epilogue.library": SimpleNamespace(dgated_mod=dgated_mod),
+                                      "quack.gemm_runtime.host": SimpleNamespace(run_gemm_epi_plan=run_plan)}):
+            model = BackwardActivation(torch, meta, up)
+            dgated_mod.assert_called_once_with("swiglu", has_scale=True, has_reduce=False)
             rows, launch = model.bind(down)
             self.assertEqual(rows, 4)  # Two M clusters, two gradient N groups each.
             launch()
@@ -194,6 +195,7 @@ class BackwardActivationTests(unittest.TestCase):
             self.assertEqual(dh.shape, (17, 64))
             self.assertEqual(aux["mAuxOut"].data_ptr(), up.output.data_ptr())
             self.assertEqual(aux["mColVecBroadcast"].data_ptr(), down.route_weights.data_ptr())
+            self.assertNotIn("mColVecReduce", aux)
             self.assertEqual(run_plan.call_args.kwargs["A_idx"].numel(), 17)
             self.assertEqual(run_plan.call_args.kwargs["gather_table"].shape, (4, 4))
             self.assertIs(run_plan.call_args.kwargs["gather_table_ready"], up.ready_rows)
@@ -205,6 +207,28 @@ class BackwardActivationTests(unittest.TestCase):
             self.assertEqual(model.dh.data_ptr(), dh.data_ptr())
             self.assertEqual(model.dh.shape, (3, 64))
             self.assertNotIn("mColVecBroadcast", run_plan.call_args.args[-1])
+
+            # Two N tiles in one swizzle group still need two FP32 partials per route.
+            up.max_swizzle_size = 2
+            down.route_weights = up.weight_storage
+            model = BackwardActivation(torch, meta, up, outputs=(None,) * 4)
+            dgated_mod.assert_called_with("swiglu", has_scale=True, has_reduce=True)
+            model.dh_storage, model.packed_x_storage = model._workspace(17)
+            reserved = model.score_partials
+            for routes in (17, 3, 0, 23):
+                down.routes = routes
+                rows, launch = model.bind(down)
+                if not routes:
+                    self.assertEqual((rows, launch), (0, None))
+                    self.assertEqual(model.score_partials[:0].shape, (0, 2))
+                    continue
+                launch()
+                partials = run_plan.call_args.args[-1]["mColVecReduce"]
+                self.assertEqual(partials.shape, (routes, 2))
+                self.assertEqual(partials.dtype, torch.float32)
+                self.assertTrue(partials.is_contiguous())
+                self.assertEqual(partials.data_ptr(), model.score_partials.data_ptr())
+                self.assertEqual(model.score_partials is reserved, routes <= len(reserved))
 
     def test_coordinator_and_gradient_poll_concurrently_and_restore_input(self):
         send = torch.arange(12).float().reshape(4, 3)
@@ -442,28 +466,30 @@ class HopperBackwardTests(unittest.TestCase):
         generator = torch.Generator(device=device).manual_seed(713)
         def tensor(*shape):
             return torch.randn(shape, generator=generator, device=device, dtype=dtype)
-        m, k, n = 159, 384, 256
+        m, k, n, tile_n = 159, 384, 2048, 256
+        forward_groups, backward_groups = 2 * n // tile_n, n // tile_n
         x, dy = tensor(311, k), tensor(311, k)
         index = torch.empty(m, device=device, dtype=torch.int32)
         w1 = (tensor(3, 2*n, k) / k**0.5).mT
         w2 = tensor(3, n, k) / k**0.5
         p = torch.rand(m, device=device, generator=generator)
+        p[::17] = 0
         tiles = [(2, 19, m), (0, 0, 19)]
-        table = torch.empty((2 * len(tiles), 4), dtype=torch.int32, device=device)
+        table = torch.empty((forward_groups * len(tiles), 4), dtype=torch.int32, device=device)
         ready = torch.zeros(1, dtype=torch.int32, device=device)
         h, a = tensor(m, 2*n), tensor(m, n)
-        config = GemmConfig(tile_m=128, tile_n=256, tile_k=64, cluster_m=2, cluster_n=1,
+        config = GemmConfig(tile_m=128, tile_n=tile_n, tile_k=64, cluster_m=2, cluster_n=1,
                             cluster_k=1, pingpong=False, is_dynamic_persistent=False, max_swizzle_size=1,
                             device_capacity=9, use_tma_gather=False)
         fwd = HopperSwiGLUGatherPlan.from_pooled(x, w1, A_idx=index, gather_work_table=table,
                    gather_work_table_ready=ready, postact_out=a, preact_out=h, config=config)
-        sample = SimpleNamespace(torch=torch, x_pool=x, pooled_a_idx=index[:16], pooled_work_table=table[:2],
-                                 output=a[:16], cta_tile_m=128, gemm_dimension=2*n, tile_n=256, ready_rows=ready,
-                                 launch=fwd.bind_launch(16, 2).launch)
+        sample = SimpleNamespace(torch=torch, x_pool=x, pooled_a_idx=index[:16], pooled_work_table=table[:forward_groups],
+                                 output=a[:16], cta_tile_m=128, gemm_dimension=2*n, tile_n=tile_n, ready_rows=ready,
+                                 launch=fwd.bind_launch(16, forward_groups).launch)
         GroupedGemmRunner.warmup_pooled(sample)
         ready.zero_()
         index.random_(len(x), generator=generator)
-        table.copy_(torch.tensor([[e, lo, hi, g] for e, lo, hi in tiles for g in (0, 1)],
+        table.copy_(torch.tensor([[e, lo, hi, g] for e, lo, hi in tiles for g in range(forward_groups)],
                                  dtype=table.dtype, device=device))
         ready.fill_(len(table))
         marks = []
@@ -477,22 +503,25 @@ class HopperBackwardTests(unittest.TestCase):
             torch.testing.assert_close(a[lo:hi].float(), torch.nn.functional.silu(gate)*other, atol=.01, rtol=.012)
         up = SimpleNamespace(x_pool=x, pooled_a_idx=index, pooled_table_storage=table, work_table=table,
                              saved_h=h, output=a, weight_storage=True, gemm_dimension=2*n, tile_m=128,
-                             tile_n=256, tile_k=64, cluster_m=2, max_swizzle_size=1, ready_rows=ready, sm_count=None)
-        model = BackwardActivation(torch, SimpleNamespace(staging=SimpleNamespace(source=dy)), up)
+                             tile_n=tile_n, tile_k=64, cluster_m=2, max_swizzle_size=1, ready_rows=ready, sm_count=None)
+        outputs = (torch.empty_like(dy), torch.empty_like(w1), torch.empty_like(w2), torch.empty_like(p))
+        model = BackwardActivation(torch, SimpleNamespace(staging=SimpleNamespace(source=dy)), up, outputs)
         offsets = torch.tensor([0, 19, 19, m], dtype=torch.int32, device=device)
         down = SimpleNamespace(routes=m, weights=w2, route_weights=p,
                                inputs=SimpleNamespace(cu_seqlens_m=offsets))
         packed_x = x.index_select(0, index)
         rows, launch = model.bind(down)
-        self.assertEqual(rows, 2)
+        self.assertEqual(rows, len(tiles) * backward_groups)
+        self.assertEqual(model.score_partials.shape, (m, backward_groups))
         ready.zero_()
-        table[:rows].copy_(torch.tensor([[e, lo, hi, 0] for e, lo, hi in tiles], device=device, dtype=torch.int32))
+        table[:rows].copy_(torch.tensor([[e, lo, hi, g] for e, lo, hi in tiles for g in range(backward_groups)],
+                                        device=device, dtype=torch.int32))
         # Copies and independent prefix writes must be runnable while all compute SMs poll.
         publication = torch.cuda.Stream()
         compute = torch.cuda.Stream()
         publication.wait_stream(torch.cuda.current_stream())
         compute.wait_stream(torch.cuda.current_stream())
-        host_counts = torch.tensor([1, 2], dtype=torch.int32, pin_memory=True)
+        host_counts = torch.arange(1, rows + 1, dtype=torch.int32, pin_memory=True)
         indices = index.cpu().long()
         # Stage each original gradient once, before publishing any tile that can reference it.
         # This test deliberately shares source tokens between the two experts.
@@ -509,7 +538,7 @@ class HopperBackwardTests(unittest.TestCase):
                 ready.copy_(host_counts[g:g+1], non_blocking=True)
         compute.synchronize()
         publication.synchronize()
-        gradients = WeightGradients(torch, w1, w2)
+        gradients = WeightGradients(torch, w1, w2, outputs[1:3])
         gradients.launch(up, down, packed_x, model.dh, model.weighted_a)
         from projection_validation import _assert_values
         self.assertEqual(gradients.dw1[1].count_nonzero().item(), 0)
@@ -518,7 +547,10 @@ class HopperBackwardTests(unittest.TestCase):
             hh = h[lo:hi].detach().float()
             gate, other = hh[:, ::2], hh[:, 1::2]
             sig, scale = gate.sigmoid(), p[lo:hi, None]
-            da = (dy[indices[lo:hi].to(device)].float() @ w2[expert].float().T) * scale
+            unscaled_da = dy[indices[lo:hi].to(device)].float() @ w2[expert].float().T
+            da = unscaled_da * scale
+            expected_ds = (gate * sig * other * unscaled_da).sum(dim=1)
+            torch.testing.assert_close(model.score_partials[lo:hi].sum(dim=1), expected_ds, atol=.002, rtol=.002)
             torch.testing.assert_close(model.dh[lo:hi, ::2].float(), da*other*sig*(1 + gate*(1-sig)), atol=.012, rtol=.018)
             torch.testing.assert_close(model.dh[lo:hi, 1::2].float(), da*gate*sig, atol=.012, rtol=.018)
             torch.testing.assert_close(model.weighted_a[lo:hi].float(), scale*gate*sig*other, atol=.012, rtol=.018)

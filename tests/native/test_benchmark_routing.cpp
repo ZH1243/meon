@@ -21,7 +21,10 @@ using namespace rdma_proxy;
 namespace {
 struct MockStagingEvent {
     std::atomic<bool> queried{false}, ready{true};
+    bool expect_warmup{false};
 };
+std::atomic<unsigned> setup_queries{0};
+enum class FirstIteration { Eager, Reserved, FailQuery };
 template<class F> void expect_error(F operation) {
     try { operation(); } catch (const std::runtime_error&) { return; }
     throw std::runtime_error("accepted invalid benchmark routing operation");
@@ -37,9 +40,24 @@ struct BenchmarkRoutingTestAccess {
                proxy.peers_.at(0).router_x4.capacity() >= tokens &&
                proxy.local_router_next_destination_token_.capacity() >= proxy.forwarding_destinations_.size();
     }
-    static void use_mock_staging_event(Proxy& proxy) {
-        proxy.benchmark_staging_event_ready_ = [](void* handle, bool) {
+    static void use_mock_staging_event(Proxy& proxy, bool fail_setup) {
+        if (fail_setup) {
+            proxy.benchmark_staging_event_ready_ = [](void*, bool) { return false; };
+            return;
+        }
+        proxy.benchmark_staging_event_ready_ = [](void* handle, bool mock) {
+            static thread_local bool warmed = false;
+            // The private CudaForwardEvent has a null native handle in mock mode.
+            // Every live handoff supplies its own non-null MockStagingEvent.
+            if (mock && !handle) {
+                if (warmed) throw std::runtime_error("submission thread warmed twice");
+                warmed = true;
+                ++setup_queries;
+                return true;
+            }
             auto& event = *static_cast<MockStagingEvent*>(handle);
+            if (warmed != event.expect_warmup)
+                throw std::runtime_error("live event queried on a thread with the wrong setup");
             event.queried.store(true);
             return event.ready.load();
         };
@@ -1082,7 +1100,8 @@ void check_cancelled_publication(Rank& rank, int gpu, bool publish_local, bool g
 
 void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = false, bool batch_sync = false,
          bool early_rdma = true, bool pooled = false, bool weighted = false, bool event_forwarding = false,
-         bool backward = false, bool first_reserved = false) {
+         bool backward = false, FirstIteration first = FirstIteration::Eager) {
+    const bool first_reserved = first == FirstIteration::Reserved;
     ProxyConfig config;
     config.num_nodes = nodes;
     config.num_gpus_per_node = gpus;
@@ -1131,6 +1150,10 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         rank.weighted = weighted;
         config.cuda_device_id = config.local_gpu_index = gpu;
         rank.proxy = std::make_unique<Proxy>(config);
+        if (event_forwarding) {
+            rank.staging_event.expect_warmup = first_reserved;
+            BenchmarkRoutingTestAccess::use_mock_staging_event(*rank.proxy, first == FirstIteration::FailQuery && gpu == 0);
+        }
         rank.proxy->set_external_device_buffer_allocator([&rank, gpu](const DeviceBufferAllocationRequest& r) {
             const auto source = r.source_node_rank*gpus + r.source_gpu_index;
             if (rank.pool && r.kind == DeviceBufferKind::kRdmaReceive)
@@ -1153,16 +1176,34 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         });
     }
     on_all_gpus([&](int gpu) { ranks[gpu].proxy->initialize(); });
+    if (first == FirstIteration::FailQuery) {
+        auto& proxy = *ranks[0].proxy;
+        try {
+            proxy.reserve_benchmark_compute();
+            throw std::logic_error("accepted a failed NVLink setup query");
+        } catch (const std::runtime_error& error) {
+            if (std::string(error.what()).find("completed NVLink setup event reported not ready") == std::string::npos)
+                throw;
+        }
+        expect_error([&] { proxy.reserve_benchmark_compute(); });
+        on_all_gpus([&](int gpu) { ranks[gpu].proxy->shutdown(); });
+        return;
+    }
     if (first_reserved) {
         const std::array<int32_t, nodes> domains{1, 0};
         for (int gpu = 0; gpu < gpus; ++gpu) {
             auto& rank = ranks[gpu];
+            const auto before = setup_queries.load();
             if (!rank.proxy->reserve_benchmark_compute()) throw std::runtime_error("missing initial reservation");
+            if (setup_queries.load() != before + 1 || BenchmarkRoutingTestAccess::completed_local_iterations(*rank.proxy) ||
+                BenchmarkRoutingTestAccess::forward_completions(*rank.proxy) != std::pair<uint64_t, uint64_t>{})
+                throw std::runtime_error("reservation did not finish exactly one query before dispatch");
             const auto allocations = rank.allocations.size();
             rank.proxy->reserve_benchmark_compute();
             const auto& pub = rank.proxy->router_notification_publication_buffers();
             if (!BenchmarkRoutingTestAccess::split_storage_reserved(*rank.proxy) ||
-                rank.allocations.size() != allocations || pub.a_idx_capacity || pub.table_rows ||
+                setup_queries.load() != before + 1 || rank.allocations.size() != allocations ||
+                pub.a_idx_capacity || pub.table_rows ||
                 !pub.device_pooled_table.ptr || !rank.device_indices[0] ||
                 rank.proxy->router_computation_scheduler_state().initialized)
                 throw std::runtime_error("reservation installed a route or lost persistent storage");
@@ -1174,11 +1215,11 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             else rank.proxy->bind_native_local_publication(1, nullptr, 0);
         }
     }
-    if (event_forwarding)
-        for (auto& rank : ranks) BenchmarkRoutingTestAccess::use_mock_staging_event(*rank.proxy);
     std::function<void()> check_previous_peer_tables;
     for (int epoch = 0; epoch < 3; ++epoch) {
         std::atomic<int> finished_consumers{0};
+        const bool hold_first_gather = first_reserved && epoch == 0;
+        if (hold_first_gather) ranks.back().staging_event.ready.store(false);
         const bool hold_remote = !backward && prepared && split_transport && epoch == 2;
         const bool send_before_staging = hold_remote && early_rdma && atomic_ring && !batch_sync;
         std::array<std::pair<uint64_t, uint64_t>, gpus> before;
@@ -1251,6 +1292,20 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         }
         on_all_gpus([&](int gpu) {
             std::function<void()> after_install, before_staging;
+            if (hold_first_gather && gpu == gpus - 1) {
+                before_staging = [&] {
+                    auto& last = ranks.back();
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (!last.staging_event.queried.load()) {
+                        if (std::chrono::steady_clock::now() >= deadline)
+                            throw std::runtime_error("warmed submitter skipped the first live gather event");
+                        std::this_thread::yield();
+                    }
+                    if (BenchmarkRoutingTestAccess::completed_local_iterations(*last.proxy))
+                        throw std::runtime_error("setup event released the first live batch");
+                    last.staging_event.ready.store(true);
+                };
+            }
             if (gpu == 0 && prepared && split_transport && !early_rdma && epoch > 0) {
                 before_staging = [&] {
                     if (epoch == 1)
@@ -1503,5 +1558,7 @@ int main() {
     run(true, false, true, true, true, true, /*pooled=*/true, /*weighted=*/true,
         /*event_forwarding=*/true, /*backward=*/true);
     run(true, false, true, true, true, true, /*pooled=*/true, /*weighted=*/true,
-        /*event_forwarding=*/true, /*backward=*/true, /*first_reserved=*/true);
+        /*event_forwarding=*/true, /*backward=*/true, FirstIteration::Reserved);
+    run(true, false, true, false, true, true, /*pooled=*/true, /*weighted=*/true,
+        /*event_forwarding=*/true, /*backward=*/false, FirstIteration::FailQuery);
 }

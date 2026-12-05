@@ -295,6 +295,8 @@ private:
     void request_benchmark_local_input(uint64_t iteration);
     void release_benchmark_local_forwarding(uint64_t iteration);
     bool wait_for_local_staging_receivers(uint64_t iteration);
+    bool uses_benchmark_staging_event() const;
+    std::future<void> start_benchmark_staging_query_warmup();
     void prepared_forwarding_ready_loop();
     void prepared_forwarding_loop();
     void submit_forwarding_loop();

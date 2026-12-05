@@ -539,6 +539,22 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.next_iteration, 1)
         self.assertEqual(p.last_stats["local_forwarding_handoff"], "exchange_worker")
 
+    def test_remote_submitter_warmup_failure_stops_first_iteration_setup(self):
+        p = self.provider()
+        p.first_compute_supported = True
+        p.device_indices = p.wait_metadata = p.install_before_staging = object()
+
+        def reserve(handle, flag):
+            flag._obj.value = 1
+            return 0
+
+        p.library = SimpleNamespace(rdma_proxy_reserve_benchmark_compute=MagicMock(side_effect=reserve))
+        p._all = MagicMock(side_effect=[[True] * 16, [0] * 15 + ["rank 15: NVLink setup query failed"]])
+        with self.assertRaisesRegex(RuntimeError, "rank 15: NVLink setup query failed"):
+            p.reserve_first_compute(True)
+        self.assertFalse(p.first_compute_reserved)
+        self.assertEqual(p.next_iteration, 0)
+
     def test_prepared_iterations_negotiate_readiness_and_retire_each_own_route(self):
         for peer_level, peer_tcp, weighted in itertools.product((3, 4), (False, True), (False, True)):
             with self.subTest(level=peer_level, peer_tcp=peer_tcp, weighted=weighted):

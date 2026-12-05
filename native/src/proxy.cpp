@@ -239,6 +239,8 @@ struct Proxy::PreparedForwardingState {
     alignas(64) std::atomic<std::size_t> retired{0};
     std::mutex mutex;
     std::condition_variable changed;
+    // Only used before the first local or remote forwarding release.
+    std::packaged_task<void()> submitter_warmup;
     std::vector<PreparedForwardingBatch> slots;
     // Producer alone fills slots[produced % capacity]; consumer retains its
     // slot until completion and notification handoff, then advances consumed.
@@ -1427,6 +1429,31 @@ void Proxy::reserve_threaded_cpu_scatter(std::size_t address_columns) {
     cuda_buffers_.reserve_threaded_cpu_scatter(address_columns);
 }
 
+bool Proxy::uses_benchmark_staging_event() const {
+    return native_local_publication_supported() && config_.nvlink_forward_local_staging_prepared_enabled &&
+           forwarding_rounds_ != nullptr;
+}
+
+std::future<void> Proxy::start_benchmark_staging_query_warmup() {
+    if (!uses_benchmark_staging_event()) return {};
+    std::packaged_task<void()> query([this] {
+        ScopedPreparedRange warmup(true, "meon/setup/nvlink_submit_event_query");
+        CudaForwardEvent event(config_.mock_mode);
+        event.record(forwarding_stream_);
+        event.synchronize();
+        if (!benchmark_staging_event_ready_(event.native_handle(), config_.mock_mode))
+            throw std::runtime_error("completed NVLink setup event reported not ready");
+    });
+    auto done = query.get_future();
+    auto& state = *prepared_forwarding_;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.submitter_warmup = std::move(query);
+    }
+    state.changed.notify_all();
+    return done;
+}
+
 bool Proxy::reserve_benchmark_compute() {
     if (!initialized_ || routing_iteration_ || routing_failed_ || iteration_prepared_)
         throw std::runtime_error("reserve benchmark compute before the first route");
@@ -1435,6 +1462,7 @@ bool Proxy::reserve_benchmark_compute() {
         return false;
     if (!benchmark_compute_reserved_) {
         try {
+            auto warmup = start_benchmark_staging_query_warmup();
             cuda_buffers_.reserve_benchmark_compute();
             std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
             split_benchmark_receive_.indices.reserve(config_.num_tokens);
@@ -1446,6 +1474,19 @@ bool Proxy::reserve_benchmark_compute() {
                 // The split installer swaps this storage with next_masks each iteration.
                 peer.router_x4.reserve(config_.num_tokens);
                 for (auto& worker : peer.workers) worker->reserve_expected_chunks(chunks);
+            }
+            lock.unlock();
+            if (warmup.valid()) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.completion_timeout_ms);
+                for (;;) {
+                    const auto status = warmup.wait_for(std::chrono::milliseconds(1));
+                    check_forwarding_error();
+                    if (forwarding_stop_.load()) throw std::runtime_error("NVLink submission stopped during setup");
+                    if (status == std::future_status::ready) break;
+                    if (std::chrono::steady_clock::now() >= deadline)
+                        throw std::runtime_error("NVLink submission setup timed out");
+                }
+                warmup.get();
             }
             benchmark_compute_reserved_ = true;
         } catch (...) {
@@ -6879,10 +6920,26 @@ void Proxy::prepared_forwarding_loop() {
 void Proxy::submit_forwarding_loop() {
     select_cuda_device_for_thread(config_.cuda_device_id, config_.mock_mode);
     auto& state = *prepared_forwarding_;
+    const auto cancelled = [&] { return forwarding_stop_.load() || state.failed.load(); };
+    if (uses_benchmark_staging_event()) {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        // A caller that skips reservation releases its ordinary first route.
+        while (!state.submitter_warmup.valid() && !state.local_iteration.load() && !state.active_iteration.load() &&
+               !cancelled()) {
+            state.changed.wait_for(lock, std::chrono::milliseconds(1));
+            if (config_.nvlink_return_completion_notifications_enabled) {
+                lock.unlock();
+                drain_return_notifications();
+                lock.lock();
+            }
+        }
+        auto warmup = std::move(state.submitter_warmup);
+        lock.unlock();
+        if (warmup.valid() && !cancelled()) warmup();
+    }
     uint64_t current_iteration = std::numeric_limits<uint64_t>::max();
     uint64_t round = 0;
     std::size_t submitted = 0;
-    const auto cancelled = [&] { return forwarding_stop_.load() || state.failed.load(); };
     while (!cancelled()) {
         if (config_.nvlink_return_completion_notifications_enabled) drain_return_notifications();
         PreparedForwardingBatch* batch;

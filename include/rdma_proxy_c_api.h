@@ -82,7 +82,8 @@ RDMA_PROXY_C_API int rdma_proxy_reserve_threaded_cpu_scatter(
 
 /* After binding the benchmark allocator's device slots and before route zero,
  * reserve persistent gather storage, dispatch scratch and the up reset event.
- * Sets reserved to 1 on supported paths,
+ * On the prepared local forwarding path, also wait for the NVLink submitter
+ * to query a completed private event. Sets reserved to 1 on supported paths,
  * 0 otherwise. No route, ready prefix, or transport epoch is published. */
 RDMA_PROXY_C_API int rdma_proxy_reserve_benchmark_compute(RdmaProxyHandle* handle, int32_t* reserved);
 

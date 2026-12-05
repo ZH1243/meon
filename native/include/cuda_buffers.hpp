@@ -549,6 +549,8 @@ public:
     void record(void* stream);
     bool ready() const;
     void synchronize() const;
+    // Borrowed while the owner retains this recording.
+    void* native_handle() const noexcept { return event_; }
 
 private:
     friend class CudaForwardEventPool;

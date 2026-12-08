@@ -1267,17 +1267,28 @@ extern "C" int rme2_source_snapshot_view(Rme2Proxy* p, uint64_t iteration, const
         *r = snapshot.r;
     });
 }
-extern "C" int rme2_benchmark_route_views(Rme2Proxy* p, uint64_t iteration,
+static int benchmark_route_views(Rme2Proxy* p, uint64_t iteration,
         RdmaProxyBenchmarkSource* sources, int source_capacity, RdmaProxyBenchmarkRouting* routing,
-        RdmaProxyBenchmarkHostRoute* host_route) {
+        RdmaProxyBenchmarkHostRoute* host_route, bool score_slots) {
     return api([&] {
         require(p && p->nodes == rme2::two::nodes, "benchmark route views require a two-node proxy");
         std::unique_lock<std::mutex> lock(p->mutex);
+        require(!score_slots || p->expert_slots, "score views require an exchange created with score slots");
         if (p->local_forwarding.request && p->sequence == iteration && p->source_waited_epoch == iteration)
             p->local_forwarding.wait(lock, p->changed, p->stopping, p->failure);
         const auto& snapshot = p->waited_source_snapshot(iteration);
         rme2::collect_benchmark_route_views(iteration, p->tokens, p->installed, p->installed_x3_x4,
-                                           snapshot, sources, source_capacity, routing, host_route);
+                                           snapshot, sources, source_capacity, routing, host_route, score_slots);
     });
+}
+extern "C" int rme2_benchmark_route_views(Rme2Proxy* p, uint64_t iteration,
+        RdmaProxyBenchmarkSource* sources, int source_capacity, RdmaProxyBenchmarkRouting* routing,
+        RdmaProxyBenchmarkHostRoute* host_route) {
+    return benchmark_route_views(p, iteration, sources, source_capacity, routing, host_route, false);
+}
+extern "C" int rme2_benchmark_score_route_views(Rme2Proxy* p, uint64_t iteration,
+        RdmaProxyBenchmarkSource* sources, int source_capacity, RdmaProxyBenchmarkRouting* routing,
+        RdmaProxyBenchmarkHostRoute* host_route) {
+    return benchmark_route_views(p, iteration, sources, source_capacity, routing, host_route, true);
 }
 extern "C" void rme2_destroy(Rme2Proxy* p) { delete p; }

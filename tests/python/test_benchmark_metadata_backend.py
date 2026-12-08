@@ -51,14 +51,21 @@ class ProviderTests(unittest.TestCase):
                 self.check_capture(weighted)
 
     def test_caller_routes_capture_graphs_without_a_synthetic_generator(self):
-        self.check_capture(weighted=True, caller_inputs=True)
+        for payload, exchange in ((True, True), (False, True), (True, False)):
+            with self.subTest(payload=payload, exchange=exchange):
+                self.check_capture(weighted=True, caller_inputs=True, score_payload=payload, score_exchange=exchange)
 
-    def check_capture(self, weighted, caller_inputs=False):
+    def check_capture(self, weighted, caller_inputs=False, score_payload=False, score_exchange=False):
         p = self.provider()
         p.weighted = weighted
         p.caller_inputs = caller_inputs
         p.node, p.local, p.rank = 1, 3, 11
         p.torch, p.session, p.device_buffers = MagicMock(), MagicMock(), MagicMock()
+        p.library = SimpleNamespace()
+        if score_payload:
+            p.library.rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes = MagicMock()
+        if not score_exchange:
+            del p.session.lib.rme2_benchmark_score_route_views
         p.session.expert_slots = MagicMock() if caller_inputs else None
         p.session.weights = (MagicMock(), MagicMock()) if weighted else None
         p.install_host_routing = MagicMock()
@@ -74,8 +81,14 @@ class ProviderTests(unittest.TestCase):
             p._capture()
         cute_metadata.MetadataPlan.assert_called_once_with(
             p.r, 3, rdma_x3_x4_payload=2**40, remote_output_node=0, weights=p.session.weights, expert_slots=p.session.expert_slots)
-        self.assertIsInstance(p.route_view_buffers[1],
-                              backend.BenchmarkWeightedRouting if weighted else backend.BenchmarkRouting)
+        score_views = caller_inputs and score_payload and score_exchange
+        record_type = backend.BenchmarkScoreRouting if score_views else (
+            backend.BenchmarkWeightedRouting if weighted else backend.BenchmarkRouting)
+        self.assertIs(type(p.route_view_buffers[1]), record_type)
+        self.assertEqual(p.route_view_buffers[1].struct_size, C.sizeof(record_type))
+        self.assertEqual(p.has_score_slot_views, score_views)
+        self.assertIs(p.batched_route_view, p.session.lib.rme2_benchmark_score_route_views if score_views
+                      else p.session.lib.rme2_benchmark_route_views)
         cute_metadata.LocalStagingPlan.assert_called_once_with(
             p.plan, source, destination, node_rank=1)
         p.session.capture_metadata.assert_called_once_with(p.plan, p.stream, launch_barrier=True)

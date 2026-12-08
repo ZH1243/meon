@@ -80,6 +80,15 @@ RDMA_PROXY_C_API int rdma_proxy_wait_down_wave_schedule(
  * destinations, weights and publication policy. */
 RDMA_PROXY_C_API int rdma_proxy_reserve_threaded_cpu_scatter(
     RdmaProxyHandle* handle, int32_t address_columns);
+/* Opt in before route zero to packed dS metadata for threaded scatter.
+ * Supply RdmaProxyBenchmarkScoreRouting for each route. The threaded device
+ * slab has an additional uint16_t[routes] at the next 16-byte boundary after
+ * the FP32 weights. Word i is (source_index << 3) | original_topk_slot in
+ * packed GEMM row order. source_index indexes source_pairs and output_bases.
+ * The same scatter-ready event covers the whole slab. Retain the device slab
+ * through the final backward reader before replacing the route or shutting down. */
+RDMA_PROXY_C_API int rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes(
+    RdmaProxyHandle* handle, int32_t address_columns);
 
 /* After binding the benchmark allocator's device slots and before route zero,
  * reserve persistent gather storage, dispatch scratch and the up reset event.
@@ -299,6 +308,16 @@ typedef struct RdmaProxyBenchmarkWeightedRouting {
     const float* source_weights[16];
     const float* local_weights;
 } RdmaProxyBenchmarkWeightedRouting;
+
+/* Optional extension of the two-node weighted handoff. Set routing.struct_size
+ * to sizeof(RdmaProxyBenchmarkScoreRouting). Each source_slots[i] points to
+ * sources[i].count original uint8 top-k slots in the same list order as its
+ * weights and indices. NULL is valid for an empty source. The installer's
+ * copy or borrow contract for incoming expert lists covers these slots too. */
+typedef struct RdmaProxyBenchmarkScoreRouting {
+    RdmaProxyBenchmarkWeightedRouting weighted;
+    const uint8_t* source_slots[16];
+} RdmaProxyBenchmarkScoreRouting;
 
 /* Current source GPU's outgoing route, in host memory. Counts are in elements.
  * node_offsets has num_nodes + 1 entries and ends at packed_count. x3 and x4

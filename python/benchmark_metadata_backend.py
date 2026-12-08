@@ -47,6 +47,10 @@ class BenchmarkWeightedRouting(BenchmarkRouting):
     _fields_ = [("source_weights", C.POINTER(C.c_float) * 16), ("local_weights", C.POINTER(C.c_float))]
 
 
+class BenchmarkScoreRouting(BenchmarkWeightedRouting):
+    _fields_ = [("source_slots", _U8P * 16)]
+
+
 class BenchmarkHostRoute(C.Structure):
     _fields_ = [
         ("struct_size", C.c_uint64), ("node_offset_count", C.c_uint64),
@@ -150,6 +154,7 @@ class BenchmarkMetadataBackend:
     uniform_iterations_supported = False
     uniform_iterations = False
     caller_inputs = False
+    has_score_slot_views = False
 
     def __init__(self, library, handle, torch, device_buffers, *, concurrent_compute=False, weighted=False,
                  peer_reuse=True):
@@ -451,13 +456,19 @@ class BenchmarkMetadataBackend:
         self.session.check(enable(self.session.handle, self.r.data_ptr()))
         self.source_snapshot_view = view
         batch = getattr(self.session.lib, "rme2_benchmark_route_views", None)
+        record_type = BenchmarkWeightedRouting if self.weighted else BenchmarkRouting
+        if self.caller_inputs and self.weighted:
+            score_batch = getattr(self.session.lib, "rme2_benchmark_score_route_views", None)
+            if score_batch is not None and hasattr(
+                    self.library, "rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes"):
+                batch, record_type = score_batch, BenchmarkScoreRouting
+                self.has_score_slot_views = True
         if batch is not None:
             batch.argtypes = [C.c_void_p, C.c_uint64, C.POINTER(BenchmarkSource), C.c_int,
                               C.POINTER(BenchmarkRouting), C.POINTER(BenchmarkHostRoute)]
             batch.restype = C.c_int
             # Each install consumes the descriptors synchronously. The pointed-to
             # records remain owned by the exchange through retirement.
-            record_type = BenchmarkWeightedRouting if self.weighted else BenchmarkRouting
             self.route_view_buffers = ((BenchmarkSource * 16)(),
                                        record_type(struct_size=C.sizeof(record_type)),
                                        BenchmarkHostRoute(struct_size=C.sizeof(BenchmarkHostRoute)))

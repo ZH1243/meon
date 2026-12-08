@@ -1,6 +1,7 @@
 #include "cuda_buffers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <iostream>
 #include <chrono>
@@ -711,11 +712,13 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
         packing_gate();
     });
     buffers.initialize();
-    const std::size_t reserved_bytes = 8 * (columns * sizeof(int64_t) + sizeof(float));
+    const bool score_codes = async_lookup && reserve_at_startup;
+    const std::size_t reserved_bytes = 8 * (columns * sizeof(int64_t) + sizeof(float) +
+                                            (score_codes ? sizeof(uint16_t) : 0));
     void* pinned = nullptr;
     if (reserve_at_startup) {
         buffers.reserve_threaded_cpu_scatter(1);
-        buffers.reserve_threaded_cpu_scatter(columns);
+        buffers.reserve_threaded_cpu_scatter(columns, score_codes);
         CpuScatterTestAccess::require_reserved_worker(buffers);
         require(warmups == 1 && warmup_thread != std::this_thread::get_id());
         const auto& slab = CpuScatterTestAccess::slab(buffers);
@@ -742,6 +745,7 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
             m.num_gpus_per_node = m.num_experts = 2;
             m.num_tokens = c.num_tokens;
             m.expert_token_indices = lists[source];
+            if (score_codes) m.expert_score_slots.assign(lists[source].size(), 0);  // top-1 fixture
             m.expert_offsets = {0, static_cast<int32_t>(lists[source].size())};
             m.weighted_contributions = true;
             for (const auto row : lists[source]) {
@@ -778,7 +782,10 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
         }
         const auto scatter_bytes = routes * columns * sizeof(int64_t);
         const auto weight_offset = (scatter_bytes + 15) & ~std::size_t{15};
-        const auto active_bytes = weight_offset + routes * sizeof(float);
+        const auto weight_end = weight_offset + routes * sizeof(float);
+        const auto code_offset = (weight_end + 15) & ~std::size_t{15};
+        const bool pack_codes = score_codes && !per_batch;
+        const auto active_bytes = pack_codes ? code_offset + routes * sizeof(uint16_t) : weight_end;
         int32_t pairs[]{0, 0, 0, 1};
         uint64_t bases[]{0x1000, 0x2000};
         RdmaProxyCpuScatterConfig setup{sizeof(setup), 2, routes, c.num_tokens, c.token_dimension, tile, 2,
@@ -862,6 +869,10 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
                 const uint64_t address = (source + 1) * 0x1000 + row * row_bytes;
                 const auto* entry = destination + packed * columns * sizeof(address);
                 require(std::memcmp(entry, &address, sizeof(address)) == 0);
+                if (pack_codes) {
+                    const uint16_t code = static_cast<uint16_t>(source << 3);
+                    require(std::memcmp(destination + code_offset + packed * sizeof(code), &code, sizeof(code)) == 0);
+                }
                 if (tile) {
                     const uint64_t stride = lists[source].size() * row_bytes;
                     require(std::memcmp(entry + sizeof(address), &stride, sizeof(stride)) == 0);
@@ -869,6 +880,8 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
             }
         }
         require(std::memcmp(destination + weight_offset, expected_weights.data(), routes * sizeof(float)) == 0);
+        if (pack_codes) require(std::all_of(destination + weight_end, destination + code_offset,
+                                            [](unsigned char value) { return value == 0; }));
         const unsigned char expected_padding = per_batch ? 0xa5 : 0;
         require(std::all_of(destination + scatter_bytes, destination + weight_offset,
                             [&](unsigned char value) { return value == expected_padding; }));
@@ -878,6 +891,121 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
     if (packing_threads != 1)
         throw std::runtime_error("expected one scatter worker to pack all dynamic generations");
     require(warmups == (reserve_at_startup ? 1u : 0u));
+}
+
+static void test_packed_score_codes() {
+    // One mock expert GPU with 64 source buffers. Only sources 31 and 63
+    // contribute. Two experts select the same compact row on each source.
+    ProxyConfig c;
+    c.mock_mode = c.router_routing_enabled = c.router_dynamic_routing_enabled = true;
+    c.router_weighted_contributions_enabled = c.nvlink_forwarding_enabled = true;
+    c.nvlink_forward_completion_notifications_enabled = true;
+    c.num_nodes = c.num_gpus_per_node = c.router_top_k = 8;
+    for (int node = 1; node < c.num_nodes; ++node) c.peers.push_back({node, "", 0});
+    constexpr int sources = 64;
+    c.router_num_experts = 2 * sources;
+    c.num_tokens = c.expert_gemm_m_tile = c.expert_gemm_dimension = 2;
+    c.token_dimension = 4;
+    c.expert_gemm_n_tile = c.expert_gemm_max_swizzle_size = 1;
+    int32_t pairs[2*sources], empty[]{0,0,0}, both[]{0,1,2}, only_second[]{0,0,1}, indices[]{1,1};
+    uint64_t bases[sources];
+    int64_t counts[sources]{};
+    for (int s = 0; s < sources; ++s) {
+        pairs[2*s] = s/8;
+        pairs[2*s+1] = s%8;
+        bases[s] = 0x1000 + s*0x100;
+    }
+    uint8_t slots31[]{7,4}, slots63[]{1,7}, short_slot[]{2};
+    const float weights[]{0.25f, 0.75f};
+    alignas(16) std::array<uint8_t, 128> destination;
+    destination.fill(0xa5);
+    PackingGate gate;
+    CudaBuffers buffers(c);
+    ReleasePackingGate release_before_cleanup{gate};
+    buffers.initialize();
+    buffers.reserve_threaded_cpu_scatter(2, true);
+    CpuScatterTestAccess::set_hook(buffers, [&] { gate(); });
+    for (unsigned epoch = 0; epoch < 7; ++epoch) {
+        const bool shorter = epoch == 2, no_rows = epoch == 3, cancel = epoch == 4;
+        const bool invalid_slot = epoch == 6;
+        const unsigned routes = no_rows ? 0 : shorter ? 1 : 4;
+        slots31[1] = epoch % 2 ? 5 : 4;  // Consecutive equal-length routes differ.
+        if (invalid_slot) slots31[1] = 8;
+        std::vector<RouterExpertMetadata> tables(sources);
+        for (int s = 0; s < sources; ++s) {
+            auto& m = tables[s];
+            m.source_node_rank = s/8;
+            m.source_gpu_index = s%8;
+            m.destination_node_rank = m.destination_gpu_index = m.first_global_expert = 0;
+            m.num_nodes = m.num_gpus_per_node = m.top_k = 8;
+            m.experts_per_gpu = 2;
+            m.num_experts = c.router_num_experts;
+            m.num_tokens = c.num_tokens;
+            m.weighted_contributions = true;
+            if (!no_rows && (s == 63 || (s == 31 && !shorter))) {
+                m.borrow_expert_lists(shorter ? only_second : both, indices, shorter ? 1 : 2, weights,
+                                      shorter ? short_slot : s == 31 ? slots31 : slots63);
+            } else {
+                m.borrow_expert_lists(empty, nullptr, 0);
+            }
+        }
+        buffers.install_iteration_expert_metadata(std::move(tables), epoch);
+        const auto& pub = buffers.router_notification_publication_buffers();
+        const auto copies = pub.cpu_scatter_copy_count.load(), bytes = pub.cpu_scatter_copy_bytes.load();
+        const auto packed = pub.cpu_scatter_packed_rows.load();
+        const auto before = destination;
+        const auto layout = scatter_slab_layout(routes, 2, true, true);
+        if (routes) {
+            RdmaProxyCpuScatterConfig setup{sizeof(setup), sources, routes, 2, 4, 2, 2,
+                reinterpret_cast<uintptr_t>(destination.data()), pairs, bases, counts, nullptr};
+            const auto weight_ptr = setup.scatter_addresses + layout.weight_offset;
+            if (!epoch) {
+                std::swap(pairs[1], pairs[3]);
+                rejects([&] { buffers.configure_cpu_scatter_async(setup, weight_ptr, layout.total_bytes, epoch); });
+                std::swap(pairs[1], pairs[3]);
+            }
+            buffers.configure_cpu_scatter_async(setup, weight_ptr, layout.total_bytes, epoch);
+        }
+        if (cancel) gate.arm();
+        buffers.begin_router_notification_iteration(epoch);
+        if (routes) {
+            buffers.process_router_notification_completion(7, 7, epoch, 0, 2);
+            if (!shorter) buffers.process_router_notification_completion(3, 7, epoch, 0, 2);
+        }
+        buffers.flush_router_notification_publication();
+        if (cancel) {
+            gate.wait_entered();
+            auto retire = std::async(std::launch::async, [&] { buffers.retire_borrowed_expert_metadata(); });
+            ReleasePackingGate release_before_future{gate};
+            CpuScatterTestAccess::wait_cancelled(buffers);
+            gate.release();
+            retire.get();
+        }
+        if (invalid_slot) {
+            rejects([&] { buffers.wait_cpu_scatter_ready(epoch, 1, 5000); });
+            buffers.stop_cpu_scatter_worker();
+            require(destination == before && pub.cpu_scatter_copy_count == copies);
+        } else if (!routes || cancel) {
+            require(destination == before && pub.cpu_scatter_copy_count == copies);
+            rejects([&] { buffers.wait_cpu_scatter_ready(epoch, 1, 1); });
+        } else {
+            buffers.wait_cpu_scatter_ready(epoch, 1, 5000);
+            require(pub.n_groups_per_m_cluster == 2 && pub.table_rows == (shorter ? 2 : 4));
+            require(pub.cpu_scatter_packed_rows == packed + routes && pub.cpu_scatter_copy_count == copies + 1);
+            require(pub.cpu_scatter_copy_bytes == bytes + layout.total_bytes);
+            const uint16_t expected[]{255, 505, static_cast<uint16_t>(248 + slots31[1]), 511};
+            const uint16_t short_code = 506;  // source 63, slot 2
+            require(std::memcmp(destination.data() + layout.score_code_offset,
+                                shorter ? &short_code : expected, routes * sizeof(uint16_t)) == 0);
+            require(std::equal(before.begin() + layout.total_bytes, before.end(),
+                               destination.begin() + layout.total_bytes));
+            for (unsigned i = 0; i < routes; ++i) {
+                const auto base = bases[shorter || i % 2 ? 63 : 31];
+                require(std::memcmp(destination.data() + 16*i, &base, sizeof(base)) == 0);
+            }
+        }
+        buffers.retire_borrowed_expert_metadata();
+    }
 }
 
 static void test_async_scatter_lookup_retirement(bool fail) {
@@ -1090,6 +1218,7 @@ int main(int argc, char** argv) {
     test_threaded_dynamic_reuse(true, cuda, true);
     test_down_wave_publication(cuda);
     if (!cuda) {
+        test_packed_score_codes();
         test_async_scatter_lookup_retirement(false);
         test_async_scatter_lookup_retirement(true);
         test_down_wave_publication(false, true);

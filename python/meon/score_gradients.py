@@ -20,7 +20,17 @@ class ScoreReturnStorage:
 
 
 def packed_score_slots(metadata, up, down):
-    """Read the installed forward slot lists, then permute into the GEMM's packed order."""
+    """Return device indices in the same packed order as the forward scatter addresses."""
+    codes = getattr(down, "packed_score_codes", None)
+    if codes is not None:
+        words = codes.long()
+        if not down.routes:
+            return words, words
+        if codes.dtype == torch.int16:
+            words.bitwise_and_(0xffff)  # Unsigned widening on older PyTorch.
+        return words >> 3, words & 7
+
+    # Compatibility path for scatter implementations without forward score codes.
     device = up.work_table.device
     records = metadata.route_view_buffers[0]
     lists = [records[node * metadata.config.num_gpus_per_node + gpu] for node, gpu in up.source_pairs]

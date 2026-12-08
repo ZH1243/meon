@@ -120,12 +120,15 @@ struct RouterExpertMetadata {
     bool weighted_contributions{false};
     // Immutable FP32 weights aligned with A_idx list positions, not token IDs.
     std::vector<float> expert_route_weights;
+    // Optional local handoff from the training metadata exchange.
+    std::vector<uint8_t> expert_score_slots;
 
     void borrow_expert_lists(const int32_t* offsets, const int32_t* indices, std::size_t count,
-                             const float* weights = nullptr) {
+                             const float* weights = nullptr, const uint8_t* score_slots = nullptr) {
         borrowed_offsets_ = offsets;
         borrowed_indices_ = {indices, count};
         borrowed_weights_ = {weights, weights ? count : 0};
+        borrowed_score_slots_ = {score_slots, score_slots ? count : 0};
     }
     bool has_borrowed_expert_lists() const { return borrowed_offsets_ != nullptr; }
     ExpertIndexView offsets_view() const {
@@ -141,12 +144,17 @@ struct RouterExpertMetadata {
         if (has_borrowed_expert_lists()) return borrowed_weights_;
         return {expert_route_weights.data(), expert_route_weights.size()};
     }
+    RoutingArrayView<uint8_t> score_slots_view() const {
+        if (has_borrowed_expert_lists()) return borrowed_score_slots_;
+        return {expert_score_slots.data(), expert_score_slots.size()};
+    }
 
 private:
-    // The caller keeps both spans immutable through generation retirement.
+    // The caller keeps the borrowed lists immutable through generation retirement.
     const int32_t* borrowed_offsets_{nullptr};
     ExpertIndexView borrowed_indices_{nullptr, 0};
     RouteWeightView borrowed_weights_{nullptr, 0};
+    RoutingArrayView<uint8_t> borrowed_score_slots_{nullptr, 0};
 };
 
 // Return traffic has its own immediate namespace; forward marker remains UINT32_MAX.

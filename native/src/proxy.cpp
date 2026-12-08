@@ -745,6 +745,12 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
             throw std::runtime_error("weighted benchmark routing requires FP32 weights from the metadata exchange");
         weighted = reinterpret_cast<const RdmaProxyBenchmarkWeightedRouting*>(&handoff);
     }
+    const RdmaProxyBenchmarkScoreRouting* score_route = nullptr;
+    if (cuda_buffers_.cpu_scatter_score_codes_enabled()) {
+        if (!weighted || handoff.struct_size < sizeof(RdmaProxyBenchmarkScoreRouting))
+            throw std::runtime_error("threaded score scatter requires original top-k slot views");
+        score_route = reinterpret_cast<const RdmaProxyBenchmarkScoreRouting*>(&handoff);
+    }
     if (host_route && (host_route->struct_size < sizeof(*host_route) ||
                        host_route->node_offset_count != static_cast<uint64_t>(config_.num_nodes) + 1 ||
                        host_route->assignment_count != config_.num_tokens * config_.router_top_k))
@@ -797,12 +803,16 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
         const float* weights = weighted ? weighted->source_weights[source] : nullptr;
         if ((weighted && view.count && !weights) || reinterpret_cast<uintptr_t>(weights) % alignof(float))
             throw std::runtime_error("invalid benchmark expert weight address");
+        const auto* slots = score_route ? score_route->source_slots[source] : nullptr;
+        if (score_route && view.count && !slots)
+            throw std::runtime_error("missing benchmark expert score slots");
         if (borrow != BenchmarkBorrow::None) {
-            table.borrow_expert_lists(view.offsets, view.indices, view.count, weights);
+            table.borrow_expert_lists(view.offsets, view.indices, view.count, weights, slots);
         } else {
             table.expert_offsets.assign(view.offsets, view.offsets + experts + 1);
             if (view.count) table.expert_token_indices.assign(view.indices, view.indices + view.count);
             if (weights && view.count) table.expert_route_weights.assign(weights, weights + view.count);
+            if (slots && view.count) table.expert_score_slots.assign(slots, slots + view.count);
         }
     }
     expert_views.end();
@@ -1132,7 +1142,8 @@ void Proxy::try_native_local_publication(uint64_t iteration) {
             scatter.output_bases = binding.bases.data();
             scatter.routes = cuda_buffers_.router_computation_num_tokens();
             layout = scatter_slab_layout(scatter.routes, scatter.tile_n ? 2 : 1,
-                                         config_.router_weighted_contributions_enabled);
+                                         config_.router_weighted_contributions_enabled,
+                                         cuda_buffers_.cpu_scatter_score_codes_enabled());
             if (layout.total_bytes > binding.slab_bytes) {
                 binding.state = RDMA_PROXY_LOCAL_NEEDS_STORAGE;
                 return;
@@ -1437,10 +1448,12 @@ std::size_t Proxy::router_computation_num_tokens() const {
     return cuda_buffers_.router_computation_num_tokens();
 }
 
-void Proxy::reserve_threaded_cpu_scatter(std::size_t address_columns) {
+void Proxy::reserve_threaded_cpu_scatter(std::size_t address_columns, bool score_codes) {
     if (!initialized_ || !config_.router_dynamic_routing_enabled || routing_iteration_ || routing_failed_)
         throw std::runtime_error("reserve threaded CPU scatter before preparing the first dynamic route");
-    cuda_buffers_.reserve_threaded_cpu_scatter(address_columns);
+    if (score_codes && !config_.router_benchmark_metadata_enabled)
+        throw std::runtime_error("packed score codes require benchmark routing with original top-k slots");
+    cuda_buffers_.reserve_threaded_cpu_scatter(address_columns, score_codes);
 }
 
 bool Proxy::uses_benchmark_staging_event() const {

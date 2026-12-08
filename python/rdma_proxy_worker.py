@@ -1034,19 +1034,30 @@ def compact_combine_mapping(torch, mapping, num_sources, capacity):
     return compact, used.sum(dim=1), output_to_input
 
 
-def allocate_cpu_scatter_metadata_storage(torch, address_shape, device, weighted, storage=None):
-    """Allocate the address and optional weight views for a single native upload."""
-    scatter_bytes = math.prod(address_shape) * 8  # int64 addresses
+def cpu_scatter_slab_layout(routes, columns, weighted, score_codes=False):
+    scatter_bytes = routes * columns * 8  # int64 addresses
     weight_offset = (scatter_bytes + 15) // 16 * 16
-    total_bytes = weight_offset + address_shape[0] * 4 if weighted else scatter_bytes
+    total_bytes = weight_offset + routes * 4 if weighted else scatter_bytes
+    if score_codes:
+        if not weighted:
+            raise ValueError("packed score codes require weighted routing")
+        total_bytes = (total_bytes + 15) // 16 * 16 + routes * 2
+    return scatter_bytes, weight_offset, total_bytes
+
+
+def allocate_cpu_scatter_metadata_storage(torch, address_shape, device, weighted, storage=None, *, score_codes=False):
+    """Allocate views of the live prefix for one native scatter upload."""
+    routes = address_shape[0]
+    scatter_bytes, weight_offset, total_bytes = cpu_scatter_slab_layout(
+        routes, math.prod(address_shape[1:]), weighted, score_codes)
     storage = (torch.empty(total_bytes, dtype=torch.uint8, device=device) if storage is None
                else storage.narrow(0, 0, total_bytes))
     addresses = storage[:scatter_bytes].view(torch.int64).reshape(address_shape)
-    weights = storage[weight_offset:].view(torch.float32) if weighted else None
+    weights = storage.narrow(0, weight_offset, routes * 4).view(torch.float32) if weighted else None
     return storage, addresses, weights
 
 
-def make_cpu_scatter_metadata_storage(torch, scatter_row_addresses, route_weights=None):
+def make_cpu_scatter_metadata_storage(torch, scatter_row_addresses, route_weights=None, *, score_codes=False):
     """Pack existing QuACK inputs into the native scatter layout, including for warmup."""
     if (scatter_row_addresses.dtype != torch.int64 or not scatter_row_addresses.is_contiguous()
             or scatter_row_addresses.ndim not in (1, 2)
@@ -1059,7 +1070,8 @@ def make_cpu_scatter_metadata_storage(torch, scatter_row_addresses, route_weight
     ):
         raise ValueError("CPU scatter weights require contiguous FP32 storage matching address rows and device")
     storage, addresses, weights = allocate_cpu_scatter_metadata_storage(
-        torch, scatter_row_addresses.shape, scatter_row_addresses.device, route_weights is not None)
+        torch, scatter_row_addresses.shape, scatter_row_addresses.device, route_weights is not None,
+        score_codes=score_codes)
     addresses.copy_(scatter_row_addresses)
     if route_weights is not None:
         # An odd number of int64s leaves one int64 of padding before the weights.
@@ -1130,13 +1142,12 @@ class AsyncScatterLookup:
     """Stable host destinations written by the native scatter thread on refreshed routes."""
 
     address_storage = None
+    pack_score_codes = False
 
     def reserve_addresses(self, up, columns):
         # cudaMalloc on cache growth can join a polling up kernel. Reserve before launch.
         capacity = up.output_storage.shape[0]
-        size = capacity * columns * 8
-        if up.weight_storage is not None:
-            size = (size + 15) // 16 * 16 + capacity * 4
+        _, _, size = cpu_scatter_slab_layout(capacity, columns, up.weight_storage is not None, self.pack_score_codes)
         if self.address_storage is None or self.address_storage.numel() < size:
             self.address_storage = up.torch.empty(size, dtype=up.torch.uint8, device=up.output.device)
             # Native H2D uses a different stream. Finish a stream-ordered
@@ -1146,18 +1157,22 @@ class AsyncScatterLookup:
     def register(self, library, handle, routes, slab, weights):
         # Native copies the geometry and output bases before returning. The slab,
         # output tensors and host counts/inverse remain live through retirement.
+        # Eager QuACK setup can supply its own slab. Keep it even if constructing
+        # the refreshed runner fails after registration and before the handoff.
         self.config.routes = routes
         self.config.scatter_addresses = slab.data_ptr()
         packed_weights = weights.data_ptr() if weights is not None else 0
         status = self.configure(handle, ctypes.byref(self.config), packed_weights, slab.numel())
         require_proxy_success(library, status, "starting native scatter lookup")
+        self.registered_slab = slab
 
     def reserved_views(self, up, routes):
         if self.address_storage is None or not 0 < routes <= up.output.shape[0]:
             raise ValueError("early scatter registration requires reserved storage and a nonempty current route")
         shape = (routes, 2) if self.config.tile_n else (routes,)
         return allocate_cpu_scatter_metadata_storage(
-            up.torch, shape, up.output.device, up.weight_storage is not None, storage=self.address_storage)
+            up.torch, shape, up.output.device, up.weight_storage is not None, storage=self.address_storage,
+            score_codes=self.pack_score_codes)
 
     def register_reserved(self, library, handle, up, routes):
         views = self.reserved_views(up, routes)
@@ -1176,6 +1191,7 @@ class AsyncScatterLookup:
         torch = down.torch
         sources = len(down.up.source_pairs)
         lookup = cls()
+        lookup.pack_score_codes = getattr(options, "pack_score_codes", False)
         lookup.configure = configure
         # NVLink return copies read this same pointer after the scatter event and arm.
         lookup.counts = (exchange.rows_host if exchange is not None
@@ -1259,6 +1275,8 @@ class DownProjectionRunner:
         self.cpu_scatter = options.cpu_scatter_preparation and routes > 0
         self.cpu_scatter_publication = options.cpu_scatter_publication or "deferred"
         self.cpu_scatter_metadata = None
+        self.pack_score_codes = getattr(options, "pack_score_codes", False)
+        self.packed_score_codes = None
         self._cpu_scatter_wait = None
         self.cpu_scatter_timeout_ms = (max(1, math.ceil(options.return_token_timeout * 1000))
                                        if self.cpu_scatter else 0)
@@ -1347,7 +1365,7 @@ class DownProjectionRunner:
                     address_shape = (routes, 2) if args.n_tile_major_output else (routes,)
                     self.cpu_scatter_metadata, addresses, self.route_weights = allocate_cpu_scatter_metadata_storage(
                         torch, address_shape, up.output.device, weighted,
-                        storage=getattr(async_scatter, "address_storage", None))
+                        storage=getattr(async_scatter, "address_storage", None), score_codes=self.pack_score_codes)
                 external["scatter_row_addresses"] = addresses
             elif routes:
                 external["scatter_mapping"] = torch.zeros((routes, 2), dtype=torch.int64, device=up.output.device)
@@ -1376,6 +1394,11 @@ class DownProjectionRunner:
             if external_wave_schedule is not None:
                 raise ValueError("external down waves require deferred QuACK setup and threaded CPU scatter")
             self._prepare_gemm(args, counts, external, trace_configure if needs_ready_address else None)
+        if self.pack_score_codes:
+            # Older PyTorch has no uint16 dtype. Both views alias the native uint16 bytes.
+            code_dtype = getattr(torch, "uint16", torch.int16)
+            self.packed_score_codes = (self.cpu_scatter_metadata[-2 * routes:].view(code_dtype) if routes
+                                       else up.output.new_empty((0,), dtype=code_dtype))
         self.combine_tile_n = args.tile_n if self.combine and args.n_tile_major_output else None
         self.return_exchange = None
         self.intra_node_combine = None
@@ -1431,7 +1454,7 @@ class DownProjectionRunner:
                 and self.cpu_scatter_publication in ("deferred", "threaded")):
             (self.cpu_scatter_metadata, inputs.scatter_row_addresses,
              self.route_weights) = make_cpu_scatter_metadata_storage(
-                torch, inputs.scatter_row_addresses, self.route_weights)
+                torch, inputs.scatter_row_addresses, self.route_weights, score_codes=self.pack_score_codes)
             inputs.route_weights = self.route_weights
         if self._ready_host_address is not None:
             inputs.wave_ready_host_address = self._ready_host_address
@@ -2504,6 +2527,9 @@ def proxy_iterations(
             weighted=getattr(down_options, "weighted_contributions", False),
             peer_reuse=getattr(down_options, "benchmark_peer_reuse", True))
         dynamic = benchmark_metadata is not None or dynamic_routing_enabled(library, handle, proxy_argv)
+        down_options.pack_score_codes = (training is not None and down_options.cpu_scatter_preparation
+                                         and down_options.cpu_scatter_publication == "threaded"
+                                         and getattr(benchmark_metadata, "has_score_slot_views", False))
         prepare_epoch = (benchmark_metadata.prepare if benchmark_metadata is not None
                          else partial(prepare_routing, library, handle))
         if trace_up_launch and benchmark_metadata is not None:
@@ -2538,7 +2564,9 @@ def proxy_iterations(
             if (down_options.down_projection2 and down_options.cpu_scatter_preparation
                     and down_options.cpu_scatter_publication == "threaded"):
                 # Older ABI-v1 libraries allocate staging during scatter configuration.
-                reserve = getattr(library, "rdma_proxy_reserve_threaded_cpu_scatter", None)
+                reserve_name = ("rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes" if down_options.pack_score_codes
+                                else "rdma_proxy_reserve_threaded_cpu_scatter")
+                reserve = getattr(library, reserve_name, None)
                 if reserve is not None:
                     reserve.argtypes = [ctypes.c_void_p, ctypes.c_int32]
                     reserve.restype = ctypes.c_int

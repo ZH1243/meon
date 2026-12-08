@@ -145,6 +145,7 @@ struct Rank {
     MockStagingEvent staging_event;
     std::array<float*, nodes*gpus> device_weights{};
     std::array<std::array<float, tokens*experts_per_gpu>, nodes*gpus> expert_weights{};
+    std::array<std::array<uint8_t, tokens*experts_per_gpu>, nodes*gpus> expert_slots{};
     std::array<float, tokens*experts_per_gpu> source_weights{};
     std::array<std::array<int32_t, experts_per_gpu+1>, nodes*gpus> offsets{};
     std::array<std::vector<int32_t>, nodes*gpus> indices;
@@ -194,6 +195,7 @@ struct Rank {
         for (auto& source : indices) std::fill(source.begin(), source.end(), -1);
         for (auto& source : offsets) source.fill(-1);
         for (auto& source : expert_weights) source.fill(0);
+        for (auto& source : expert_slots) source.fill(0xff);
     }
 
     void poison_source_route() {
@@ -423,6 +425,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
         for (int expert = 0; expert < experts_per_gpu; ++expert) {
             for (std::size_t i = 0; i < count; ++i) {
                 rank.expert_weights[s][indices[s].size()] = weight(s, rows[s/gpus][i], expert);
+                rank.expert_slots[s][indices[s].size()] = static_cast<uint8_t>(expert);
                 indices[s].push_back(static_cast<int32_t>(i));
             }
             offsets[s][expert+1] = static_cast<int32_t>(indices[s].size());
@@ -450,17 +453,30 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
         expect_error([&] { rank.proxy->install_benchmark_routing(epoch, data); });
         offsets[gpu][1] = saved;
     }
-    auto extended = rank.handoff(data);
+    RdmaProxyBenchmarkScoreRouting score_route{rank.handoff(data), {}};
+    auto& extended = score_route.weighted;
+    if (backward) {
+        extended.routing.struct_size = sizeof(score_route);
+        for (int s = 0; s < nodes*gpus; ++s)
+            score_route.source_slots[s] = indices[s].empty() ? nullptr : rank.expert_slots[s].data();
+    }
     if (rank.weighted && !epoch) {
         expect_error([&] { rank.proxy->install_benchmark_routing(epoch, data); });
-        auto bad = extended;
+        auto bad = score_route;
         const auto live = std::find_if(indices.begin(), indices.end(), [](const auto& list) { return !list.empty(); });
         if (live == indices.end()) throw std::runtime_error("missing nonempty source for weighted handoff test");
-        bad.source_weights[live - indices.begin()] = nullptr;
-        expect_error([&] { rank.proxy->install_benchmark_routing(epoch, bad.routing); });
-        bad = extended;
-        bad.local_weights = nullptr;
-        expect_error([&] { rank.proxy->install_benchmark_routing(epoch, bad.routing); });
+        bad.weighted.source_weights[live - indices.begin()] = nullptr;
+        expect_error([&] { rank.proxy->install_benchmark_routing(epoch, bad.weighted.routing); });
+        bad = score_route;
+        bad.weighted.local_weights = nullptr;
+        expect_error([&] { rank.proxy->install_benchmark_routing(epoch, bad.weighted.routing); });
+        if (backward) {
+            bad = score_route;
+            bad.source_slots[live - indices.begin()] = nullptr;
+            expect_error([&] { rank.proxy->install_benchmark_routing(epoch, bad.weighted.routing); });
+            bad.weighted.routing.struct_size = sizeof(extended);
+            expect_error([&] { rank.proxy->install_benchmark_routing(epoch, bad.weighted.routing); });
+        }
     }
     const bool first_split = first_reserved && epoch == 0;
     const bool direct_on_all_gpus = prebound && (epoch == 2 || first_split);
@@ -676,6 +692,10 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
         const bool shares_indices = installed.indices_view().data() == sources[s].indices;
         if (shares_offsets != borrowed || (!indices[s].empty() && shares_indices != borrowed))
             throw std::runtime_error("incorrect ownership of installed expert records");
+        const auto slots = installed.score_slots_view();
+        if (slots.size() != (backward ? indices[s].size() : 0) ||
+            (slots.size() && (slots.data() == rank.expert_slots[s].data()) != borrowed))
+            throw std::runtime_error("incorrect ownership or extent of installed score slots");
         const auto* device = rank.device_indices[s];
         if (rank.weighted) {
             const auto* weights = rank.device_weights[s];
@@ -894,15 +914,21 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
         if (rank.weighted) {
             const auto routes = rank.proxy->router_computation_num_tokens();
             const auto* packed = reinterpret_cast<const float*>(rank.scatter_slab.data() + 2 * routes);
+            const auto code_offset = scatter_slab_layout(routes, 2, true, backward).score_code_offset;
+            const auto* codes = reinterpret_cast<const uint16_t*>(
+                reinterpret_cast<const uint8_t*>(rank.scatter_slab.data()) + code_offset);
             const auto& pub = rank.proxy->router_notification_publication_buffers();
-            for (std::size_t row = 0; row < pub.table_rows; ++row) {
+            for (std::size_t row = 0; row < pub.table_rows; row += pub.n_groups_per_m_cluster) {
                 const auto* ranges = static_cast<const int32_t*>(pub.device_table.ptr) + row * pub.table_width + 2;
                 std::size_t output = 0;
                 for (int s = 0; s < nodes*gpus; ++s) output += ranges[2*s];
                 for (int s = 0; s < nodes*gpus; ++s)
-                    for (int i = ranges[2*s]; i < ranges[2*s+1]; ++i)
-                        if (output >= routes || packed[output++] != rank.expert_weights[s][i])
+                    for (int i = ranges[2*s]; i < ranges[2*s+1]; ++i, ++output) {
+                        if (output >= routes || packed[output] != rank.expert_weights[s][i])
                             throw std::runtime_error("threaded scatter packed the wrong source/assignment weight");
+                        if (backward && codes[output] != ((s << 3) | rank.expert_slots[s][i]))
+                            throw std::runtime_error("threaded scatter packed the wrong source/assignment slot");
+                    }
             }
         }
     }
@@ -1177,6 +1203,8 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         });
     }
     on_all_gpus([&](int gpu) { ranks[gpu].proxy->initialize(); });
+    if (backward)
+        for (auto& rank : ranks) rank.proxy->reserve_threaded_cpu_scatter(2, true);
     if (first == FirstIteration::FailQuery) {
         auto& proxy = *ranks[0].proxy;
         try {

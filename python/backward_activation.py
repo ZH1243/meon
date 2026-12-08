@@ -215,8 +215,6 @@ class BackwardActivation:
                 self.send.normal_(generator=self.generator)
             else:
                 self.input_grad.output, self.weight_grads.dw1, self.weight_grads.dw2, ds = outputs
-                from meon.score_gradients import packed_score_slots
-                score_positions = packed_score_slots(self.metadata, self.up, down)
                 self.input_grad.refresh_weights(self.up.weights)
                 self.send.copy_(grad_output)
             self.metadata.staging.launch(stream)
@@ -225,8 +223,9 @@ class BackwardActivation:
             elapsed_ms = _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call)
             try:
                 if grad_output is not None:
-                    from meon.score_gradients import scatter_score_gradients
+                    from meon.score_gradients import packed_score_slots, scatter_score_gradients
                     with torch.cuda.nvtx.range("meon/backward/score_grad"):
+                        score_positions = packed_score_slots(self.metadata, self.up, down)
                         scatter_score_gradients(down, *score_positions, self.score_partials[:down.routes])
                 self.weight_grads.launch(self.up, down, packed_x, self.dh, self.weighted_a)
                 with torch.cuda.nvtx.range("meon/backward/up_act_grad_combine"):

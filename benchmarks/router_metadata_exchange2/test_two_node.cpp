@@ -13,7 +13,7 @@ template<class F> void rejects(F f) {
     try { f(); } catch (const std::runtime_error&) { rejected = true; }
     check(rejected);
 }
-void test_benchmark_route_views(bool weighted) {
+void test_benchmark_route_views(bool weighted, bool slots = false) {
     using namespace rme2;
     constexpr int tokens = 32;
     const uint64_t epoch = (uint64_t{1} << 32) + 3;
@@ -22,18 +22,19 @@ void test_benchmark_route_views(bool weighted) {
     for (int rank = 0; rank < two::sources; ++rank) {
         auto* h = records[rank].data();
         h[0] = two::magic;
-        h[1] = weighted ? two::weighted_version : two::version;
+        h[1] = two::record_version(weighted, slots);
         h[2] = int32_t(uint32_t(epoch));
         h[3] = int32_t(epoch >> 32);
         h[4] = rank;
         h[two::header_words - 1] = rank;
-        const auto bytes = two::record_bytes(rank, weighted);
-        two::check_received(h, tokens*8, epoch, rank, 0, bytes, weighted);
+        const auto bytes = two::record_bytes(rank, weighted, slots);
+        two::check_received(h, tokens*8, epoch, rank, 0, bytes, weighted, slots);
         rejects([&] { two::check_received(h, tokens*8, epoch, rank, 0, bytes, !weighted); });
         if (weighted && rank) {
             rejects([&] { two::check_received(h, tokens*8, epoch, rank, 0, two::record_bytes(rank), true); });
             std::vector<float> weights(rank, rank / 16.0f);
             std::memcpy(h + two::header_words + rank, weights.data(), rank * sizeof(float));
+            if (slots) std::memset(h + two::header_words + 2 * rank, rank % 8, rank);
         }
         install(installed[rank], h + 6, rank ? h + two::header_words : nullptr, tokens, epoch, false, two::epg);
     }
@@ -57,15 +58,16 @@ void test_benchmark_route_views(bool weighted) {
     local.node_offsets[1] = 3;
     rejects([&] { local_staging_view(epoch, 0, tokens, local, nullptr); });
     std::array<RdmaProxyBenchmarkSource, two::sources> sources{};
-    RdmaProxyBenchmarkWeightedRouting extended{};
+    RdmaProxyBenchmarkScoreRouting scores{};
+    auto& extended = scores.weighted;
     auto& route = extended.routing;
     RdmaProxyBenchmarkHostRoute host{};
-    const auto size = weighted ? sizeof(extended) : sizeof(route);
+    const auto size = slots ? sizeof(scores) : weighted ? sizeof(extended) : sizeof(route);
     route.struct_size = size;
     host.struct_size = sizeof(host);
     auto collect = [&](uint64_t requested, int capacity = two::sources) {
         collect_benchmark_route_views(requested, tokens, installed, remote, local,
-                                      sources.data(), capacity, &route, &host);
+                                      sources.data(), capacity, &route, &host, slots);
     };
     collect(epoch);
     check(route.num_sources == two::sources && route.sources == sources.data() && route.struct_size == size);
@@ -76,6 +78,10 @@ void test_benchmark_route_views(bool weighted) {
         if (weighted && rank) {
             check(extended.source_weights[rank] == reinterpret_cast<const float*>(installed[rank].indices + rank));
             check(extended.source_weights[rank][rank - 1] == rank / 16.0f);
+            if (slots) {
+                check(scores.source_slots[rank] == reinterpret_cast<const uint8_t*>(installed[rank].indices + 2*rank));
+                check(scores.source_slots[rank][rank - 1] == rank % 8);
+            }
         }
     }
     check(route.remote_x3 == remote_x3 && route.remote_x4 == remote_x4 && route.remote_count == 2);
@@ -112,6 +118,8 @@ void test_benchmark_route_views(bool weighted) {
     for (const auto& view : sources) check(view.offsets && !view.indices && !view.count);
     if (weighted)
         for (auto ptr : extended.source_weights) check(!ptr);
+    if (slots)
+        for (auto ptr : scores.source_slots) check(!ptr);
     rejects([&] { collect(epoch); });
 }
 
@@ -232,6 +240,7 @@ int main() {
         for (bool weighted : {false, true}) {
             test_device_index_endpoint(weighted);
             test_benchmark_route_views(weighted);
+            if (weighted) test_benchmark_route_views(true, true);
         }
         test_device_index_endpoint(true, true);
         for (int source = 0; source < 16; ++source) {

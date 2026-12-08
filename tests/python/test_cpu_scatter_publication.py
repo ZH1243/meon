@@ -420,6 +420,7 @@ class MetadataSlabTests(unittest.TestCase):
             "--down-n-tile-major-output",
         ])
         options.weighted_contributions = True
+        options.pack_score_codes = True
         options.check_projections = True
         options.return_token_results = True
         sources = (torch.empty(8, 4), torch.empty(8, 4))
@@ -502,6 +503,7 @@ class MetadataSlabTests(unittest.TestCase):
                     external_views = (torch.empty(2, 4), torch.empty(1)) if epoch in (2, 4) else None
                     registered = lookup.register_reserved(library, 123, up, sum(counts)) if external_views else None
                     if registered is not None:
+                        self.assertIs(lookup.registered_slab, registered[0])
                         args = library.rdma_proxy_configure_cpu_scatter_async.call_args.args
                         config = args[1]._obj
                         self.assertEqual(config.routes, sum(counts))
@@ -527,6 +529,7 @@ class MetadataSlabTests(unittest.TestCase):
                     compute_stream.wait_stream.reset_mock()
                     runner.mapping_start.record.reset_mock()
                     if not sum(counts):
+                        self.assertEqual(runner.packed_score_codes.shape, (0,))
                         self.assertIsInstance(runner.inputs, worker.EmptyDownInputs)
                         runner.finish_wave_schedule(None)
                         runner.wait_cpu_scatter_ready.assert_not_called()
@@ -534,8 +537,13 @@ class MetadataSlabTests(unittest.TestCase):
                         empty_publisher.prepare_empty_down_publisher.assert_called_once()
                         previous = runner
                         continue
-                    # Two int64 address words plus one float32 weight per route.
-                    self.assertEqual(runner.cpu_scatter_metadata.numel(), sum(counts) * 20)
+                    routes = sum(counts)
+                    score_offset = (routes * 20 + 15) // 16 * 16
+                    self.assertEqual(runner.cpu_scatter_metadata.numel(), score_offset + 2 * routes)
+                    self.assertEqual(runner.route_weights.shape, (routes,))
+                    codes = runner.packed_score_codes
+                    self.assertEqual((codes.shape, codes.element_size()), ((routes,), 2))
+                    self.assertEqual(codes.data_ptr(), runner.cpu_scatter_metadata.data_ptr() + score_offset)
                     self.assertIs(runner.output_buffers()[0], outputs[0])
                     for output in outputs:
                         output.fill_(123)

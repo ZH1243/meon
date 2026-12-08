@@ -1987,6 +1987,14 @@ and each N-tile-major entry uses 16. Weighted mode appends 4 bytes per assignmen
 starting at the next 16-byte boundary after the current generation's addresses.
 Python retains the destination and its typed views until their last native use.
 
+The training session also reserves space for one uint16 score code per assignment.
+Its live array begins at `round_up(weight_offset + 4 * routes, 16)` and occupies
+exactly `2 * routes` bytes. Both the persistent local-publication binding and
+the per-route scatter registration use this layout. The scatter worker reads the
+slot byte at the same source-list position as the weight and includes the packed
+code in the same H2D and event. On a shorter route all three views use the new
+row count. An empty route schedules no scatter upload. [Backward score mapping](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
+
 On each nonempty dynamic refresh in threaded mode, meon passes QuACK the final
 device address table. The scatter helper uploads the current route's addresses
 and optional weights into that allocation before down-GEMM reads it. The initial

@@ -194,8 +194,8 @@ extern "C" int rdma_proxy_reserve_benchmark_compute(RdmaProxyHandle* handle, int
     } catch (...) { return record_current_exception(); }
 }
 
-extern "C" int rdma_proxy_reserve_threaded_cpu_scatter(
-    RdmaProxyHandle* handle, int32_t address_columns) {
+static int reserve_threaded_cpu_scatter(
+    RdmaProxyHandle* handle, int32_t address_columns, bool score_codes) {
     clear_error();
     try {
         if (!handle || !handle->initialized || handle->shut_down || handle->finished)
@@ -203,9 +203,19 @@ extern "C" int rdma_proxy_reserve_threaded_cpu_scatter(
         if (address_columns != 1 && address_columns != 2)
             throw std::runtime_error("threaded CPU scatter reservation requires one or two address columns");
         select_proxy_cuda_device(*handle);
-        handle->proxy.reserve_threaded_cpu_scatter(static_cast<std::size_t>(address_columns));
+        handle->proxy.reserve_threaded_cpu_scatter(static_cast<std::size_t>(address_columns), score_codes);
         return 0;
     } catch (...) { return record_current_exception(); }
+}
+
+extern "C" int rdma_proxy_reserve_threaded_cpu_scatter(
+    RdmaProxyHandle* handle, int32_t address_columns) {
+    return reserve_threaded_cpu_scatter(handle, address_columns, false);
+}
+
+extern "C" int rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes(
+    RdmaProxyHandle* handle, int32_t address_columns) {
+    return reserve_threaded_cpu_scatter(handle, address_columns, true);
 }
 
 extern "C" int rdma_proxy_configure_cpu_scatter(

@@ -76,7 +76,7 @@ public:
     void record_router_computation_end(uint64_t iteration, uintptr_t cuda_stream);
     float router_computation_elapsed_ms(uint64_t iteration);
     std::size_t router_computation_num_tokens() const;
-    void reserve_threaded_cpu_scatter(std::size_t address_columns);
+    void reserve_threaded_cpu_scatter(std::size_t address_columns, bool score_codes = false);
     bool reserve_benchmark_compute();
     std::size_t down_wave_capacity_words(const DownWaveGeometry& geometry) const;
     void configure_down_wave_schedule(const DownWaveGeometry& geometry, uintptr_t slab, uint64_t words);

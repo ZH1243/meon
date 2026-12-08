@@ -20,7 +20,7 @@ inline RdmaProxyBenchmarkLocalStaging local_staging_view(uint64_t epoch, int nod
 inline void collect_benchmark_route_views(uint64_t iteration, int tokens,
         const std::array<Installed, two::sources>& installed, const two::InstalledX3X4& remote,
         const receiver::SourceSnapshot& local, RdmaProxyBenchmarkSource* sources, int source_capacity,
-        RdmaProxyBenchmarkRouting* routing, RdmaProxyBenchmarkHostRoute* host_route) {
+        RdmaProxyBenchmarkRouting* routing, RdmaProxyBenchmarkHostRoute* host_route, bool score_slots = false) {
     if (!sources || source_capacity < two::sources || !routing || routing->struct_size < sizeof(*routing) ||
         !host_route || host_route->struct_size < sizeof(*host_route))
         throw std::runtime_error("invalid benchmark route view outputs");
@@ -29,6 +29,8 @@ inline void collect_benchmark_route_views(uint64_t iteration, int tokens,
     const auto* offsets = local.node_offsets;
     if (local.weights && routing->struct_size < sizeof(RdmaProxyBenchmarkWeightedRouting))
         throw std::runtime_error("weighted benchmark route view requires an extended routing descriptor");
+    if (score_slots && (!local.weights || routing->struct_size < sizeof(RdmaProxyBenchmarkScoreRouting)))
+        throw std::runtime_error("score slot views require a weighted score routing descriptor");
     if (!offsets || !local.r || !receiver::valid_source_offsets(offsets[0], offsets[1], offsets[2], tokens) ||
         (offsets[2] && (!local.x3 || !local.x4)))
         throw std::runtime_error("invalid local source snapshot for this iteration");
@@ -46,12 +48,15 @@ inline void collect_benchmark_route_views(uint64_t iteration, int tokens,
                 static_cast<uint64_t>(remote.count), 0, 0, 0, 0};
     if (local.weights) {
         auto* weighted = reinterpret_cast<RdmaProxyBenchmarkWeightedRouting*>(routing);
-        routing->struct_size = sizeof(*weighted);
+        auto* score = score_slots ? reinterpret_cast<RdmaProxyBenchmarkScoreRouting*>(routing) : nullptr;
+        routing->struct_size = score ? sizeof(*score) : sizeof(*weighted);
         weighted->local_weights = local.weights;
         for (int rank = 0; rank < two::sources; ++rank) {
             const auto& view = views[rank];
             weighted->source_weights[rank] = view.count ?
                 reinterpret_cast<const float*>(view.indices + view.count) : nullptr;
+            if (score) score->source_slots[rank] = view.count ?
+                reinterpret_cast<const uint8_t*>(weighted->source_weights[rank] + view.count) : nullptr;
         }
     }
     *host_route = {sizeof(*host_route), two::nodes + 1, static_cast<uint64_t>(offsets[two::nodes]),

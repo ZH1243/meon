@@ -30,9 +30,11 @@ namespace rdma_proxy {
 struct ScatterSlabLayout {
     std::size_t scatter_bytes;
     std::size_t weight_offset;
+    std::size_t score_code_offset;
     std::size_t total_bytes;
 };
-ScatterSlabLayout scatter_slab_layout(std::size_t routes, std::size_t columns, bool weighted);
+ScatterSlabLayout scatter_slab_layout(std::size_t routes, std::size_t columns, bool weighted,
+                                      bool score_codes = false);
 
 struct GpuBuffer {
     void* ptr{nullptr};
@@ -281,7 +283,8 @@ public:
     void record_router_computation_end(uint64_t iteration, uintptr_t cuda_stream);
     float router_computation_elapsed_ms(uint64_t iteration);
     std::size_t router_computation_num_tokens() const;
-    void reserve_threaded_cpu_scatter(std::size_t address_columns);
+    void reserve_threaded_cpu_scatter(std::size_t address_columns, bool score_codes = false);
+    bool cpu_scatter_score_codes_enabled() const { return cpu_scatter_reserved_score_codes_; }
     void reserve_benchmark_compute();
     std::size_t dynamic_computation_route_capacity() const;
     void configure_cpu_scatter(const RdmaProxyCpuScatterConfig& config);
@@ -431,7 +434,7 @@ private:
     CpuPinnedBuffer return_map_staging_;
     std::atomic<bool> down_metadata_failed_{false};
     std::unique_ptr<ReturnMapWorker> return_maps_;
-    void reserve_threaded_cpu_scatter_locked(std::size_t address_columns);
+    void reserve_threaded_cpu_scatter_locked(std::size_t address_columns, bool score_codes);
     void reserve_cpu_scatter_slab_locked(std::size_t capacity);
     void configure_cpu_scatter_slab_locked(std::size_t bytes, bool threaded);
     void configure_cpu_scatter_threaded_locked(std::size_t bytes);
@@ -459,9 +462,11 @@ private:
     // binds just this generation's prefix to its one-copy device destination.
     CpuPinnedBuffer cpu_scatter_host_slab_;
     std::size_t cpu_scatter_reserved_columns_{0};
+    bool cpu_scatter_reserved_score_codes_{false};
     std::size_t cpu_scatter_active_bytes_{0};
     std::size_t cpu_scatter_routes_{0};
     std::size_t cpu_scatter_weight_offset_{0};
+    std::size_t cpu_scatter_score_code_offset_{0};
     std::size_t cpu_scatter_staged_rows_{0};
     bool cpu_scatter_submitted_{false};
     void* cpu_scatter_ready_event_{nullptr};

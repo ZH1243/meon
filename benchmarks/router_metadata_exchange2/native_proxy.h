@@ -217,6 +217,13 @@ int rme2_benchmark_route_views(Rme2Proxy*, uint64_t iteration,
                                struct RdmaProxyBenchmarkSource* sources, int source_capacity,
                                struct RdmaProxyBenchmarkRouting* routing,
                                struct RdmaProxyBenchmarkHostRoute* host_route);
+/* Same handoff and lifetime, for rme2_create_with_score_slots only. Pass the
+ * routing base of a full-sized RdmaProxyBenchmarkScoreRouting to receive the
+ * pinned uint8 slot views from the live v4 records. */
+int rme2_benchmark_score_route_views(Rme2Proxy*, uint64_t iteration,
+                                    struct RdmaProxyBenchmarkSource* sources, int source_capacity,
+                                    struct RdmaProxyBenchmarkRouting* routing,
+                                    struct RdmaProxyBenchmarkHostRoute* host_route);
 void rme2_destroy(Rme2Proxy*);
 #ifdef __cplusplus
 }

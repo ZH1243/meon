@@ -157,18 +157,28 @@ std::size_t dynamic_indices_per_source(const ProxyConfig& config, std::size_t lo
 
 }  // namespace
 
-ScatterSlabLayout scatter_slab_layout(std::size_t routes, std::size_t columns, bool weighted) {
+ScatterSlabLayout scatter_slab_layout(std::size_t routes, std::size_t columns, bool weighted, bool score_codes) {
     const auto limit = std::numeric_limits<std::size_t>::max();
     if ((columns != 1 && columns != 2) || routes > limit / (columns * sizeof(int64_t)))
         throw std::runtime_error("invalid CPU scatter staging dimensions");
     const auto scatter_bytes = routes * columns * sizeof(int64_t);
-    if (!weighted) return {scatter_bytes, scatter_bytes, scatter_bytes};
-    if (scatter_bytes > limit - 15)
-        throw std::runtime_error("CPU scatter staging alignment overflows");
-    const auto weight_offset = (scatter_bytes + 15) & ~std::size_t{15};
+    if (!weighted) {
+        if (score_codes) throw std::runtime_error("packed score codes require weighted routing");
+        return {scatter_bytes, scatter_bytes, 0, scatter_bytes};
+    }
+    const auto aligned = [limit](std::size_t bytes) {
+        if (bytes > limit - 15) throw std::runtime_error("CPU scatter staging alignment overflows");
+        return (bytes + 15) & ~std::size_t{15};
+    };
+    const auto weight_offset = aligned(scatter_bytes);
     if (routes > (limit - weight_offset) / sizeof(float))
         throw std::runtime_error("CPU scatter weight staging size overflows");
-    return {scatter_bytes, weight_offset, weight_offset + routes * sizeof(float)};
+    const auto weight_end = weight_offset + routes * sizeof(float);
+    if (!score_codes) return {scatter_bytes, weight_offset, 0, weight_end};
+    const auto score_offset = aligned(weight_end);
+    if (routes > (limit - score_offset) / sizeof(uint16_t))
+        throw std::runtime_error("CPU scatter score code staging size overflows");
+    return {scatter_bytes, weight_offset, score_offset, score_offset + routes * sizeof(uint16_t)};
 }
 
 #if RDMA_PROXY_HAVE_CUDA
@@ -705,6 +715,8 @@ void CudaBuffers::validate_expert_metadata(const RouterExpertMetadata& metadata,
     }
     if (indices.size() && !indices.data())
         throw std::runtime_error("expert metadata is missing its token indices");
+    if (cpu_scatter_reserved_score_codes_ && metadata.score_slots_view().size() != indices.size())
+        throw std::runtime_error("expert score slots must match the live indices");
     if (validate_indices) {
         for (const int32_t index : indices) {
             if (index < 0 || static_cast<std::size_t>(index) >= config_.num_tokens)
@@ -859,6 +871,7 @@ void CudaBuffers::clear_iteration_cpu_scatter() {
     cpu_route_weights_device_ = 0;
     cpu_scatter_active_bytes_ = 0;
     cpu_scatter_weight_offset_ = 0;
+    cpu_scatter_score_code_offset_ = 0;
     cpu_scatter_routes_ = 0;
     cpu_scatter_staged_rows_ = 0;
     cpu_scatter_submitted_ = false;
@@ -1240,14 +1253,21 @@ std::size_t CudaBuffers::dynamic_computation_route_capacity() const {
     return per_source * sources;
 }
 
-void CudaBuffers::reserve_threaded_cpu_scatter_locked(std::size_t address_columns) {
+void CudaBuffers::reserve_threaded_cpu_scatter_locked(std::size_t address_columns, bool score_codes) {
     if (address_columns != 1 && address_columns != 2)
         throw std::runtime_error("threaded CPU scatter requires one or two address columns");
-    if (address_columns <= cpu_scatter_reserved_columns_) return;
+    if (address_columns <= cpu_scatter_reserved_columns_ && (!score_codes || cpu_scatter_reserved_score_codes_))
+        return;
+    address_columns = std::max(address_columns, cpu_scatter_reserved_columns_);
+    score_codes = score_codes || cpu_scatter_reserved_score_codes_;
+    if (score_codes && (config_.router_top_k < 1 || config_.router_top_k > 8 ||
+                        nvlink_recv_buffers_.size() > (1u << 13)))
+        throw std::runtime_error("source or slot count exceeds packed uint16 score code");
     const auto layout = scatter_slab_layout(dynamic_computation_route_capacity(), address_columns,
-                                            config_.router_weighted_contributions_enabled);
+                                            config_.router_weighted_contributions_enabled, score_codes);
     reserve_cpu_scatter_slab_locked(layout.total_bytes);
     cpu_scatter_reserved_columns_ = address_columns;
+    cpu_scatter_reserved_score_codes_ = score_codes;
 }
 
 void CudaBuffers::reserve_cpu_scatter_slab_locked(std::size_t capacity) {
@@ -1258,11 +1278,11 @@ void CudaBuffers::reserve_cpu_scatter_slab_locked(std::size_t capacity) {
     free_pinned_buffer(replacement);
 }
 
-void CudaBuffers::reserve_threaded_cpu_scatter(std::size_t address_columns) {
+void CudaBuffers::reserve_threaded_cpu_scatter(std::size_t address_columns, bool score_codes) {
     std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
     if (metadata_generations_installed_)
         throw std::runtime_error("reserve threaded CPU scatter before routing installation");
-    reserve_threaded_cpu_scatter_locked(address_columns);
+    reserve_threaded_cpu_scatter_locked(address_columns, score_codes);
 #if RDMA_PROXY_HAVE_CUDA
     if (!config_.mock_mode) ensure_ready_event(cpu_scatter_ready_event_, "cudaEventCreate CPU scatter ready");
 #endif
@@ -1423,6 +1443,7 @@ void CudaBuffers::configure_cpu_scatter_threaded_locked(std::size_t bytes) {
         start_cpu_scatter_worker(/*warm_upload=*/false);
     } catch (...) {
         cpu_scatter_active_bytes_ = 0;
+        cpu_scatter_score_code_offset_ = 0;
         throw;
     }
     cpu_scatter_threaded_ = true;
@@ -1435,28 +1456,34 @@ void CudaBuffers::configure_cpu_scatter_slab_locked(std::size_t bytes, bool thre
         (config_.router_weighted_contributions_enabled && !cpu_route_weights_device_))
         throw std::runtime_error("deferred CPU scatter requires aligned configured storage before iteration zero");
     const auto layout = scatter_slab_layout(cpu_scatter_routes_, cpu_scatter_columns_,
-                                            cpu_route_weights_device_ != 0);
+                                            cpu_route_weights_device_ != 0, threaded && cpu_scatter_reserved_score_codes_);
     if (cpu_scatter_device_ > std::numeric_limits<uintptr_t>::max() - bytes ||
         bytes != layout.total_bytes ||
         (cpu_route_weights_device_ && cpu_route_weights_device_ != cpu_scatter_device_ + layout.weight_offset))
         throw std::runtime_error("deferred CPU scatter requires exact contiguous scatter/weight slab");
     if (threaded && config_.router_dynamic_routing_enabled) {
-        reserve_threaded_cpu_scatter_locked(cpu_scatter_columns_);
+        reserve_threaded_cpu_scatter_locked(cpu_scatter_columns_, cpu_scatter_reserved_score_codes_);
         if (bytes > cpu_scatter_host_slab_.bytes)
             throw std::runtime_error("threaded CPU scatter payload exceeds reserved capacity");
     } else {
         reserve_cpu_scatter_slab_locked(bytes);
     }
-    // Packing overwrites every live address and weight. Only padding can
+    // Packing overwrites every live address, weight and score code. Only padding can
     // still contain data from an older, differently sized generation.
     if (layout.weight_offset > layout.scatter_bytes) {
         auto* slab = static_cast<uint8_t*>(cpu_scatter_host_slab_.ptr);
         std::memset(slab + layout.scatter_bytes, 0, layout.weight_offset - layout.scatter_bytes);
     }
+    if (layout.score_code_offset) {
+        const auto weight_end = layout.weight_offset + cpu_scatter_routes_ * sizeof(float);
+        std::memset(static_cast<uint8_t*>(cpu_scatter_host_slab_.ptr) + weight_end, 0,
+                    layout.score_code_offset - weight_end);
+    }
 #if RDMA_PROXY_HAVE_CUDA
     if (!config_.mock_mode) ensure_ready_event(cpu_scatter_ready_event_, "cudaEventCreate CPU scatter ready");
 #endif
     cpu_scatter_weight_offset_ = layout.weight_offset;
+    cpu_scatter_score_code_offset_ = layout.score_code_offset;
     cpu_scatter_active_bytes_ = bytes;
 }
 
@@ -1570,26 +1597,34 @@ std::pair<std::size_t, std::size_t> CudaBuffers::pack_cpu_scatter_batch(const in
         throw std::runtime_error("CPU scatter packed output out of bounds");
     void* staging = cpu_scatter_active_bytes_ ?
         cpu_scatter_host_slab_.ptr : cpu_scatter_staging_.ptr;
-    auto* destination = static_cast<int64_t*>(staging) + base * cpu_scatter_columns_;
-    auto* cursor = destination;
-    for (std::size_t j = 0; j < cpu_scatter_lookup_.size(); ++j) {
-        const auto& lookup = cpu_scatter_lookup_[j];
-        cursor = std::copy(lookup.begin() + ranges[2*j]*cpu_scatter_columns_,
-                           lookup.begin() + ranges[2*j+1]*cpu_scatter_columns_, cursor);
-    }
-    float* weight_destination = nullptr;
+    auto* address_cursor = static_cast<int64_t*>(staging) + base * cpu_scatter_columns_;
+    float* weight_cursor = nullptr;
     if (cpu_route_weights_device_) {
         void* weight_staging = cpu_scatter_active_bytes_ ?
             static_cast<void*>(static_cast<uint8_t*>(staging) + cpu_scatter_weight_offset_) :
             cpu_route_weights_staging_.ptr;
-        weight_destination = static_cast<float*>(weight_staging) + base;
-        auto* weight_cursor = weight_destination;
-        for (std::size_t j = 0; j < cpu_scatter_lookup_.size(); ++j) {
-            if (ranges[2*j] == ranges[2*j+1]) continue;
-            const auto weights = nvlink_recv_buffers_[router_computation_buffer_indices_[j]]
-                                     .expert_metadata.weights_view();
-            weight_cursor = std::copy(weights.begin() + ranges[2*j],
-                                      weights.begin() + ranges[2*j+1], weight_cursor);
+        weight_cursor = static_cast<float*>(weight_staging) + base;
+    }
+    auto* score_cursor = cpu_scatter_score_code_offset_ ?
+        reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(staging) + cpu_scatter_score_code_offset_) + base : nullptr;
+    for (std::size_t j = 0; j < cpu_scatter_lookup_.size(); ++j) {
+        const auto first = ranges[2*j], end = ranges[2*j+1];
+        if (first == end) continue;
+        const auto& lookup = cpu_scatter_lookup_[j];
+        address_cursor = std::copy(lookup.begin() + first * cpu_scatter_columns_,
+                                   lookup.begin() + end * cpu_scatter_columns_, address_cursor);
+        if (weight_cursor) {
+            const auto& metadata = nvlink_recv_buffers_[router_computation_buffer_indices_[j]].expert_metadata;
+            const auto weights = metadata.weights_view();
+            weight_cursor = std::copy(weights.begin() + first, weights.begin() + end, weight_cursor);
+            if (score_cursor) {
+                // make_cpu_scatter_lookup_job checked j against source_pairs and output_bases.
+                const auto slots = metadata.score_slots_view();
+                for (auto i = first; i < end; ++i) {
+                    if (slots[i] >= config_.router_top_k) throw std::runtime_error("invalid original top-k slot");
+                    *score_cursor++ = static_cast<uint16_t>((j << 3) | slots[i]);
+                }
+            }
         }
     }
     return {base, count};

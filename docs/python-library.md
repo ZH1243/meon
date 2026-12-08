@@ -83,11 +83,13 @@ The example compares `O`, `dX`, both local weight gradients and `dScores` with a
 
 The current implementation copies tokens and route data into fixed registered or graph-captured buffers. Each forward and backward checks collective agreement before entering the native phase. Backward refreshes its interleaved W1 storage each step so optimizer updates take effect.
 
-The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilogue reuses that accumulator and the unweighted SwiGLU activation recomputed from saved `H` to write one FP32 dot-product partial per packed route and N tile. With intermediate width 2,048 and tile width 256, each route has eight partials. The training metadata exchange carries one byte per assignment identifying its original top-k slot. Before backward dispatch the worker uploads these slot lists from the installed host records and maps them into packed expert order. Immediately after the activation gradient, `meon/backward/score_grad` sums the partials and writes one element per assignment into compact FP32 score rows. The first dX column group carries the live score rows on both NVLink and reverse RDMA. The two dX combine kernels also sum the scores into the caller’s original token and slot order. Rebuild both `librdma_cpu_proxy` and `librouter_metadata_exchange2` on both nodes for this path. A zero route weight still receives its score derivative. Recomputing from model-dtype `H` can give slightly different rounding from using the stored forward activation.
+During forward dispatch, the training metadata exchange supplies one original top-k slot byte per expert-list entry. Each GPU's `rdma-scatter` thread packs a uint16 source-and-slot code alongside the forward scatter address and FP32 weight for each live GEMM row. The existing scatter upload and completion event cover all three arrays. Rebuild both `librdma_cpu_proxy` and `librouter_metadata_exchange2` on both nodes to enable this path. With an older library that supports fused score returns, the worker uses the original backward slot lookup.
+
+The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilogue uses that accumulator and the unweighted SwiGLU activation recomputed from saved `H` to write one FP32 dot-product partial per packed row and N tile. With intermediate width 2,048 and tile width 256, each row has eight partials. Immediately after the activation gradient, `meon/backward/score_grad` decodes the source and slot on the GPU, obtains the compact token row from the forward scatter address and stores the FP32 sum of the partials. The first dX column group carries the live score rows on both NVLink and reverse RDMA. The two dX combine kernels sum the scores into the caller’s original token and slot order. A zero route weight still receives its score derivative. Recomputing from model-dtype `H` can give slightly different rounding from using the stored forward activation.
 
 ## Verification
 
-Host verification used arm64 macOS 15.6.1, CPU PyTorch 1.13.1 and Debug CMake builds. The package was also installed in editable mode and from a wheel and imported outside the checkout. The worker options, native overrides and node JSON selected by the Python API matched the two shell launchers with the H800 settings on ranks 0 and 15. With CPU affinity disabled for macOS, the installed native library accepted both the five-step profile and the smaller three-step check. The following commands exercised the native and Python regressions and the packed score mapping across two CPU ranks. The CPU test uses Gloo to simulate the final combine.
+The forward-packed score regressions ran on an Apple M1 Max with arm64 macOS 15.6.1, Apple Clang 14.0.3, CPU PyTorch 1.13.1 and Debug CMake builds. The two-rank Gloo test simulates the final combine and compares the score gradients with dense autograd.
 
 ```bash
 cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
@@ -96,6 +98,11 @@ ctest --test-dir build/mock --output-on-failure
 cmake -S benchmarks/router_metadata_exchange2 -B build/exchange-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/exchange-host -j4
 ctest --test-dir build/exchange-host --output-on-failure
+cmake -S . -B build/mock-tsan -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_CXX_FLAGS='-fsanitize=thread -fno-omit-frame-pointer' -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread
+cmake --build build/mock-tsan --target test_cpu_scatter -j4
+TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build/mock-tsan -R '^test_cpu_scatter$' \
+  --repeat until-fail:10 --output-on-failure
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s metadata -p test_metadata_cute.py -q
@@ -105,11 +112,17 @@ GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python \
   --module unittest -v test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
 ```
 
-The Python suite exercises the score-slot mapping, CPU scatter, activation backward, and combine sequencing. The separate two-rank Gloo invocation passed on both ranks, including the transition from an empty expert rank back to mixed routing. The native suite passed 49 tests and skipped eight hardware checks. All 11 exchange tests and four metadata tests passed. On this CPU host, `/Users/zhuhao/opt/anaconda3/bin/python3 -m pytest --noconftest -p no:cacheprovider -q tests/test_hopper_backward_gather.py` in the QuACK checkout collected and skipped all five GPU cases.
+The native suite passed 49 tests and skipped eight CUDA checks. All 11 exchange tests and four metadata tests passed. The Python suite passed 204 tests and skipped 14. The separate Gloo test passed on both ranks for mixed, empty and mixed routes with reversed source-buffer order. All ten ThreadSanitizer runs passed. The native scatter test checks sources 31 and 63 with slot 7 using mock buffers, distinct slots sharing a compact row, repeated N descriptors, cancellation while packing, an invalid slot and shorter and empty successor routes.
 
-On a Hopper GPU, run the following from the meon checkout. The QuACK regression checks individual FP32 partials for reordered descriptors, ragged M and N tiles, N swizzling and zero route weights. The meon regression exercises streamed publication with eight partials per route and checks the resulting score and projection gradients.
+Earlier package checks also installed editable and wheel builds and imported them outside the checkout. The API matched the shell launchers' H800 settings on ranks 0 and 15. With CPU affinity disabled for macOS, the installed library accepted both the five-step profile and the smaller three-step check. On this CPU host, `/Users/zhuhao/opt/anaconda3/bin/python3 -m pytest --noconftest -p no:cacheprovider -q tests/test_hopper_backward_gather.py` in the QuACK checkout collected and skipped all five GPU cases.
+
+On a Hopper GPU, run the following from the meon checkout. The native scatter test reads back the uploaded codes after the CUDA stream wait. The Python score test decodes synthetic 64-source metadata on the GPU. The QuACK regression checks individual FP32 partials for reordered descriptors, ragged M and N tiles, N swizzling and zero route weights. The activation-backward regression exercises streamed publication with eight partials per route and checks the resulting score and projection gradients.
 
 ```bash
+cmake --build "$RDMA_PROXY_BUILD_DIR" --target test_cpu_scatter -j4
+ctest --test-dir "$RDMA_PROXY_BUILD_DIR" -R '^test_cpu_scatter_cuda$' --output-on-failure
+PYTHONPATH=tests/python python -m unittest -v \
+  test_training_session.ScoreGradientTests.test_forward_codes_scatter_high_sources_and_ignore_retired_rows
 (cd "$QUACK_ROOT" && python -m pytest -q tests/test_hopper_backward_gather.py -k dgated)
 PYTHONPATH=tests/python python -m unittest -v \
   test_backward_activation.HopperBackwardTests.test_prepared_forward_streams_activation_backward_and_runs_both_weight_gradients
@@ -119,4 +132,4 @@ RDMA_PROXY_TEST_CUDA=1 PYTHONPATH=tests/python python -m unittest -v \
 python benchmarks/router_metadata_exchange2/check_direct_x3_x4_gpu.py
 ```
 
-The two-node H800 numerical check above and a new five-step Nsight Systems profile remain hardware validation steps. To exercise eight activation-gradient partials and two dX return groups, set `--grouped-gemm-output-dimension=2048` and `--token_dimension=1024` in the three-step command on both nodes. In a profile of the default run, verify that `meon/backward/score_grad` precedes the weight gradients and that the final backward combine writes both dX and dScores. Compare full backward and iteration latency across runs.
+The two-node H800 numerical check above and a five-step Nsight Systems profile remain hardware validation steps. To exercise eight activation-gradient partials and two dX return groups, set `--grouped-gemm-output-dimension=2048` and `--token_dimension=1024` in the three-step command on both nodes. In the profile, check that each nonempty forward issues one scatter H2D including the two code bytes per row. The backward `meon/backward/score_grad` range should read those device codes, sum the partials and write compact FP32 scores before the weight gradients. The final backward combine writes both dX and dScores.

@@ -253,6 +253,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             library.rdma_proxy_prepare_iteration = prepare
         if has_reservation_api:
             library.rdma_proxy_reserve_threaded_cpu_scatter = status("reserve_scatter")
+            library.rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes = status("reserve_score_scatter")
         buffers = SimpleNamespace(finish_initialization=lambda: events.append(("buffers",)),
                                   tensors_of_kind=lambda _: [object()] if first_reserved else [])
         test = self
@@ -260,6 +261,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         bind_started, staging_released = threading.Event(), threading.Event()
 
         class Provider:
+            has_score_slot_views = bool(training_driver and weighted_routes and has_reservation_api)
             supports_metadata_before_staging = metadata_before_staging
             uniform_iterations = False
             config = SimpleNamespace(num_tokens=8192)
@@ -634,6 +636,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
     def test_training_driver_waits_for_caller_and_retires_before_next_forward(self):
         def drive(engine, training, events):
             self.assertIsNone(next(engine))
+            self.assertIn(("reserve_score_scatter", 2), events)
+            self.assertNotIn(("reserve_scatter", 2), events)
             self.assertIn(("startup-done",), events)
             self.assertNotIn(("install", 0), events)
             first_outputs = None

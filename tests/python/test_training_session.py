@@ -180,7 +180,7 @@ class SessionTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class ScoreGradientTests(unittest.TestCase):
-    def pack(self, table, partials, slot_lists, compact_rows, capacity):
+    def pack(self, table, partials, slot_lists, compact_rows, capacity, codes=None):
         from benchmark_metadata_backend import BenchmarkSource
         from meon.score_gradients import ScoreReturnStorage, packed_score_slots, scatter_score_gradients
 
@@ -195,6 +195,9 @@ class ScoreGradientTests(unittest.TestCase):
             ctypes.memmove(ctypes.addressof(buf) + 8 * len(slots), bytes(slots), len(slots))
             records.append(BenchmarkSource(indices=buf, count=len(slots)))
         metadata = SimpleNamespace(route_view_buffers=(records,), config=SimpleNamespace(num_gpus_per_node=1))
+        if codes is not None:
+            down.packed_score_codes = torch.tensor(codes, dtype=getattr(torch, "uint16", torch.int16))
+            metadata = up = None  # The direct path has no host lists or GPU work table.
         sources, slots = packed_score_slots(metadata, up, down)
         addresses = bases[sources] + torch.tensor(compact_rows, dtype=torch.long) * 16
         down.inputs = SimpleNamespace(scatter_row_addresses=addresses[:, None])
@@ -209,6 +212,29 @@ class ScoreGradientTests(unittest.TestCase):
         expected = torch.zeros_like(scores)
         expected[0, 1, 7], expected[0, 1, 4], expected[1, 1, 7] = -.125, 2., 1.5
         torch.testing.assert_close(scores, expected, atol=0, rtol=0)
+
+    def test_forward_codes_scatter_high_sources_and_ignore_retired_rows(self):
+        from meon.score_gradients import ScoreReturnStorage, packed_score_slots, scatter_score_gradients
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        storage = ScoreReturnStorage(torch, torch.empty(0, dtype=torch.bfloat16, device=device), 64, 3, 16)
+        bases = torch.tensor([b.data_ptr() for b in storage.payload], device=device)
+        down = SimpleNamespace(score_storage=storage, weights=storage.payload, score_bases=bases, combine_tile_n=8)
+        backing = torch.empty(4, dtype=getattr(torch, "uint16", torch.int16), device=device)
+        addresses = torch.empty((4, 2), dtype=torch.long, device=device)
+        down.inputs = SimpleNamespace(scatter_row_addresses=addresses)
+        partials = torch.tensor([[1., .5], [-1., .25], [4., 2.], [3., -2.]], device=device)
+        for assignments in ([(63, 2, 4), (31, 1, 7), (63, 2, 7), (0, 0, 3)], [(31, 2, 1)], []):
+            down.routes = len(assignments)
+            down.packed_score_codes = backing[:down.routes]
+            expected = torch.zeros_like(storage.scores)
+            for i, (source, row, slot) in enumerate(assignments):
+                backing.view(torch.int16)[i] = source * 8 + slot
+                addresses[i, 0] = bases[source] + 16 * row
+                expected[source, row, slot] = partials[i].sum()
+            positions = packed_score_slots(None, None, down)
+            scatter_score_gradients(down, *positions, partials[:down.routes])
+            torch.testing.assert_close(storage.scores, expected, atol=0, rtol=0)
 
     def test_tile_partials_return_autograd_scores_at_zero_weight_and_empty_expert(self):
 
@@ -255,6 +281,7 @@ class ScoreGradientTests(unittest.TestCase):
             cursors = [0, 0]
             table, partials, compact_rows = [], [], []
             slot_lists = [[], []]
+            codes = []
             for expert in range(rank * 2, rank * 2 + 2):
                 for i in (expert % 2, 1 - expert % 2):
                     source = source_order[i]
@@ -262,7 +289,9 @@ class ScoreGradientTests(unittest.TestCase):
                     for token in x3[source][rank]:
                         if (ids[source, token] == expert).any():
                             product = a[source, token, expert] * (w[expert] @ dy[source, token])
-                            slot_lists[source].append(ids[source, token].tolist().index(expert))
+                            slot = ids[source, token].tolist().index(expert)
+                            slot_lists[source].append(slot)
+                            codes.append((i << 3) | slot)
                             compact_rows.append(x3[source][rank].index(token))
                             partials.append(torch.stack([cols.sum() for cols in product.split(2)]))
                             cursors[i] += 1
@@ -271,7 +300,9 @@ class ScoreGradientTests(unittest.TestCase):
             # Our two logical source buffers are in reversed order in the work table.
             table = torch.tensor(table, dtype=torch.int32).reshape(-1, 6)
             packed = torch.stack(partials) if partials else a.new_empty((0, (h + 1) // 2))
-            compact = self.pack(table, packed, [slot_lists[s] for s in source_order], compact_rows, t)
+            legacy = self.pack(table, packed, [slot_lists[s] for s in source_order], compact_rows, t)
+            compact = self.pack(table, packed, [slot_lists[s] for s in source_order], compact_rows, t, codes)
+            torch.testing.assert_close(compact, legacy, atol=0, rtol=0)
             # CPU stand-in for the fused token-order combines, using the independent x3 maps.
             result = a.new_zeros(2, t, 2)
             for i, source in enumerate(source_order):

@@ -79,6 +79,8 @@ void check_dynamic_rank(int gpu, const std::string& run_id, const std::string& p
     const int32_t address_columns = gpu + 1;  // Exercise both supported layouts.
     require(rdma_proxy_reserve_threaded_cpu_scatter(handle, 0) != 0 && *rdma_proxy_last_error());
     require(rdma_proxy_reserve_threaded_cpu_scatter(handle, 3) != 0 && *rdma_proxy_last_error());
+    require(rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes(handle, address_columns) != 0 &&
+            *rdma_proxy_last_error());
     require(rdma_proxy_reserve_threaded_cpu_scatter(handle, address_columns) == 0 && !*rdma_proxy_last_error());
     int32_t reserved = -1;
     require(rdma_proxy_reserve_benchmark_compute(handle, nullptr) != 0 && *rdma_proxy_last_error());
@@ -348,6 +350,8 @@ int main(int argc, char** argv) {
     }
     if (rdma_proxy_reserve_threaded_cpu_scatter(nullptr, 1) == 0 ||
         rdma_proxy_reserve_threaded_cpu_scatter(handle, 1) == 0 ||
+        rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes(nullptr, 1) == 0 ||
+        rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes(handle, 1) == 0 ||
         rdma_proxy_configure_cpu_scatter_threaded(nullptr, 16) == 0 ||
         rdma_proxy_configure_cpu_scatter_threaded(handle, 16) == 0) {
         std::cerr << "threaded scatter accepted a null or uninitialized proxy\n";

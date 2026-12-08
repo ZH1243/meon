@@ -46,6 +46,9 @@ int main() {
     SIZE(RdmaProxyBenchmarkWeightedRouting);
     OFFSET(RdmaProxyBenchmarkWeightedRouting, source_weights);
     OFFSET(RdmaProxyBenchmarkWeightedRouting, local_weights);
+    static_assert(offsetof(RdmaProxyBenchmarkScoreRouting, weighted) == 0);
+    SIZE(RdmaProxyBenchmarkScoreRouting);
+    OFFSET(RdmaProxyBenchmarkScoreRouting, source_slots);
     SIZE(RdmaProxyBenchmarkDeviceIndices);
     OFFSET(RdmaProxyBenchmarkDeviceIndices, struct_size);
     OFFSET(RdmaProxyBenchmarkDeviceIndices, num_sources);

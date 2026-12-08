@@ -8,12 +8,12 @@ struct alignas(64) Flag { uint64_t epoch; };
 struct alignas(64) Result { uint64_t epoch; int error; };
 constexpr int records = two::sources + 1; // 16 expert headers plus x3/x4 header
 constexpr int timeout_error = 1, record_error = 2;
-inline size_t flags_offset(int capacity, bool weighted = false) {
-    const size_t bytes = two::words(capacity, weighted) * sizeof(int32_t);
+inline size_t flags_offset(int capacity, bool weighted = false, bool slots = false) {
+    const size_t bytes = two::words(capacity, weighted, slots) * sizeof(int32_t);
     return (bytes + 63) & ~size_t(63);
 }
-inline size_t allocation_bytes(int capacity, bool weighted = false) {
-    return flags_offset(capacity, weighted) + records * sizeof(Flag);
+inline size_t allocation_bytes(int capacity, bool weighted = false, bool slots = false) {
+    return flags_offset(capacity, weighted, slots) + records * sizeof(Flag);
 }
 
 // Private mapped host memory, separate from the two-node RDMA wire arena.

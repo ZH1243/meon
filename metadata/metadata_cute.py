@@ -120,7 +120,8 @@ class MetadataKernels:
 
     @cute.jit
     def __call__(self, r: cute.Tensor, b: tuple, rdma_payload: cutlass.Uint64,
-                 weights: Optional[cute.Tensor], expert_weights: Optional[cute.Tensor], stream: cuda.CUstream):
+                 weights: Optional[cute.Tensor], expert_weights: Optional[cute.Tensor], stream: cuda.CUstream,
+                 expert_slots: Optional[cute.Tensor] = None):
         (masks, bits, counts, prefixes, mask_offsets, expert_offsets,
          x3, x4, node_offsets, reordered_bits, reordered_counts,
          reordered_prefixes, values, input_totals) = b
@@ -138,7 +139,7 @@ class MetadataKernels:
         self.scan_reordered(reordered_counts, reordered_prefixes).launch(
             grid=(18, 1, 1), block=(256, 1, 1), stream=stream)
         self.scatter_experts(r, x3, node_offsets, reordered_bits, reordered_prefixes,
-                             expert_offsets, values, weights, expert_weights).launch(
+                             expert_offsets, values, weights, expert_weights, expert_slots).launch(
             grid=(self.chunks, 2, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
@@ -328,7 +329,8 @@ class MetadataKernels:
     def scatter_experts(self, r: cute.Tensor, x3: cute.Tensor, node_offsets: cute.Tensor,
                         bits: cute.Tensor, prefixes: cute.Tensor,
                         expert_offsets: cute.Tensor, values: cute.Tensor,
-                        weights: Optional[cute.Tensor], expert_weights: Optional[cute.Tensor]):
+                        weights: Optional[cute.Tensor], expert_weights: Optional[cute.Tensor],
+                        expert_slots: Optional[cute.Tensor]):
         thread, _, _ = cute.arch.thread_idx()
         chunk, node, _ = cute.arch.block_idx()
         position = chunk * 256 + thread
@@ -347,6 +349,8 @@ class MetadataKernels:
                         index = prefixes[node, chunk, 64 + gpu] + _bitmap_rank(
                             bits[node, chunk, None, None], 64 + gpu, thread)
                     values[dst] = index
+                    if cutlass.const_expr(expert_slots is not None):
+                        expert_slots[dst] = cutlass.Uint8(k)
                     if cutlass.const_expr(weights is not None):
                         expert_weights[dst] = weights[token, k]
 
@@ -517,7 +521,7 @@ class MetadataPlan:
     """
 
     def __init__(self, r, local_gpu_id=0, *, rdma_x3_x4_payload=0, remote_output_node=-1,
-                 weights=None):
+                 weights=None, expert_slots=None):
         import torch
 
         if (not r.is_cuda or r.dtype != torch.int32 or r.ndim != 2
@@ -553,6 +557,10 @@ class MetadataPlan:
         def allocate(shape, dtype=torch.int32):
             return torch.empty(shape, dtype=dtype, device=r.device)
 
+        if expert_slots is not None and (expert_slots.shape != (tokens * 8,) or expert_slots.device != r.device
+                                         or expert_slots.dtype != torch.uint8 or not expert_slots.is_contiguous()):
+            raise ValueError("expert slots require a contiguous CUDA uint8 [T*8] tensor")
+        self.slot_args = (from_dlpack(expert_slots),) if expert_slots is not None else ()
         self.buffers = (
             allocate((tokens, 2), torch.uint8), allocate((chunks, 512, 8)),
             allocate((chunks, 640)), allocate((chunks, 640)), allocate((512,)),
@@ -571,7 +579,7 @@ class MetadataPlan:
             self.arguments += tuple(from_dlpack(w) for w in weights) if weights is not None else (None, None)
             stream = cuda.CUstream(torch.cuda.current_stream(r.device).cuda_stream)
             self.compiled = cute.compile(MetadataKernels(tokens, local_gpu_id, remote_output_node),
-                                         *self.arguments, stream)
+                                         *self.arguments, stream, *self.slot_args)
 
     def launch(self, stream=None):
         import torch
@@ -581,7 +589,7 @@ class MetadataPlan:
         if stream.device != self.r.device:
             raise ValueError("launch stream and routing tensor must use the same GPU")
         with torch.cuda.device(self.r.device):
-            self.compiled(*self.arguments, cuda.CUstream(stream.cuda_stream))
+            self.compiled(*self.arguments, cuda.CUstream(stream.cuda_stream), *self.slot_args)
 
     def check(self):
         """Validate against the existing independent CPU reference, outside timing."""

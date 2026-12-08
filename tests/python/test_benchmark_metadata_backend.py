@@ -59,6 +59,7 @@ class ProviderTests(unittest.TestCase):
         p.caller_inputs = caller_inputs
         p.node, p.local, p.rank = 1, 3, 11
         p.torch, p.session, p.device_buffers = MagicMock(), MagicMock(), MagicMock()
+        p.session.expert_slots = MagicMock() if caller_inputs else None
         p.session.weights = (MagicMock(), MagicMock()) if weighted else None
         p.install_host_routing = MagicMock()
         p.session.lib.rme2_enable_source_snapshot.return_value = 0
@@ -72,7 +73,7 @@ class ProviderTests(unittest.TestCase):
         with patch.dict(sys.modules, imports), patch.object(backend, "_load_module", return_value=cute_metadata):
             p._capture()
         cute_metadata.MetadataPlan.assert_called_once_with(
-            p.r, 3, rdma_x3_x4_payload=2**40, remote_output_node=0, weights=p.session.weights)
+            p.r, 3, rdma_x3_x4_payload=2**40, remote_output_node=0, weights=p.session.weights, expert_slots=p.session.expert_slots)
         self.assertIsInstance(p.route_view_buffers[1],
                               backend.BenchmarkWeightedRouting if weighted else backend.BenchmarkRouting)
         cute_metadata.LocalStagingPlan.assert_called_once_with(

@@ -25,7 +25,7 @@ class TokenOrderCombine:
     """
 
     def __init__(self, inputs, token_lists, num_tokens, check=False, ctas=None, capacity_buffers=None,
-                 *, prepared_rows=None):
+                 *, prepared_rows=None, score_buffers=None):
         import torch
         import cuda.bindings.driver as cuda
         import cutlass.cute as cute
@@ -103,12 +103,17 @@ class TokenOrderCombine:
             kernel.dynamic_strides = capacity_buffers is not None
             kernel.lanes_per_group = lanes
             kernel.prefetch_peers = min(4, max(1, len(active)))
+            if score_buffers is not None:
+                self.score_buffers = tuple(from_dlpack(score_buffers[i]) for i in active)
+                prototype = torch.empty((num_tokens, 8), device=first.device, dtype=torch.float32)
+                self.score_compiled = cute.compile(kernel, *self.arguments, cuda.CUstream(self.stream.cuda_stream),
+                                                   self.score_buffers, (from_dlpack(prototype),))
             self.compiled = cute.compile(kernel, *self.arguments,
                                          cuda.CUstream(self.stream.cuda_stream))
         # Setup uploads must precede the first launch on the private stream.
         torch.cuda.synchronize(first.device)
 
-    def run(self, *, local_finished=None, output=None):
+    def run(self, *, local_finished=None, output=None, scores=None):
         """Native returns must be visible. Order local output reads after its producer."""
         if local_finished is not None:
             self.stream.wait_event(local_finished)
@@ -124,7 +129,15 @@ class TokenOrderCombine:
                         raise ValueError("token-order combine output must match its compiled row-major layout")
                     buffers, rows, _, addresses = arguments
                     arguments = buffers, rows, from_dlpack(output, assumed_align=16), addresses
-                self.compiled(*arguments, self.cuda.CUstream(self.stream.cuda_stream))
+                stream = self.cuda.CUstream(self.stream.cuda_stream)
+                if scores is None:
+                    self.compiled(*arguments, stream)
+                else:
+                    from cutlass.cute.runtime import from_dlpack
+                    if (scores.shape != (self.num_tokens, 8) or scores.dtype != self.torch.float32
+                            or scores.device != self.output.device or not scores.is_contiguous()):
+                        raise ValueError("dScores requires a contiguous FP32 [tokens, 8] output on the combine device")
+                    self.score_compiled(*arguments, stream, self.score_buffers, (from_dlpack(scores),))
             self.end.record(self.stream)
         finally:
             # Also join a partially successful launch before exceptional teardown.
@@ -172,7 +185,11 @@ class InterNodeCombine(TokenOrderCombine):
                 else combine.rdma_return.receive_storage[node] for node in combine.nodes)
         super().__init__(inputs, token_lists, num_tokens, options.check_inter_node_combine,
                          ctas=options.inter_node_combine_ctas, capacity_buffers=capacity_buffers,
-                         prepared_rows=rows)
+                         prepared_rows=rows,
+                         score_buffers=(tuple(combine.score_storage.scores[i] if node == combine.exchange.node
+                                              else combine.rdma_return.receive_scores[node]
+                                              for i, node in enumerate(combine.nodes))
+                                        if getattr(combine, "score_storage", None) is not None else None))
         row_builder = "native" if self._build_rows is not None else "python"
         print(f"Inter-node combine: CTAs={self.num_ctas}, output={tuple(self.output.shape)} row-major, "
               "original token order; runs after local combine and any RDMA returns, "

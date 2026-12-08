@@ -47,6 +47,8 @@ def contribution_indices(masks, world):
 
 
 class IntraNodeCombine:
+    score_storage = None
+
     def __init__(self, exchange, options, *, dynamic_capacity=None, defer_routes=False):
         import torch
         import cuda.bindings.driver as cuda
@@ -153,6 +155,15 @@ class IntraNodeCombine:
             while (tile // vec) % lanes:
                 lanes //= 2
             kernel.lanes_per_group = lanes
+            if self.score_storage is not None:
+                kernel.output_domain_stride = self.score_storage.row_elements
+                score_inputs = tuple(exchange.down.score_storage.scores[exchange.down.up.source_pairs.index((node, peer))]
+                                     if peer == exchange.rank else exchange.received_scores[peer, node]
+                                     for node, peer, _, _, _ in active)
+                self.score_args = (tuple(from_dlpack(b) for b in score_inputs),
+                                   tuple(from_dlpack(b) for b in self.score_storage.scores.unbind()))
+                self.score_compiled = cute.compile(kernel, *self.arguments, cuda.CUstream(self.stream.cuda_stream),
+                                                   *self.score_args)
             self.compiled = cute.compile(kernel, *self.arguments,
                                          cuda.CUstream(self.stream.cuda_stream))
         # Compilation/metadata uploads finish before any readiness-gated launch.
@@ -187,9 +198,16 @@ class IntraNodeCombine:
         maps = getattr(exchange, "return_maps", None)
         self.rows = (maps.intra_rows if maps is not None
                      else torch.empty(shape, dtype=torch.int32, device=self.device))
-        self.output = torch.empty((self.capacity_rows * self.width,) if self.output_tile_n
-                                  else (self.capacity_rows, self.width),
-                                  dtype=exchange.outputs[0].dtype, device=self.device)
+        if getattr(exchange, "score_enabled", False):
+            from meon.score_gradients import ScoreReturnStorage
+            self.score_storage = ScoreReturnStorage(torch, exchange.outputs[0], len(self.nodes), capacity, self.width)
+            self.output = self.score_storage.storage.view(-1)
+            if self.output.numel() > 2**31 - 1:
+                raise ValueError("combined dX and dS storage exceeds int32 element-index range")
+        else:
+            self.output = torch.empty((self.capacity_rows * self.width,) if self.output_tile_n
+                                      else (self.capacity_rows, self.width),
+                                      dtype=exchange.outputs[0].dtype, device=self.device)
         if self._build_rows is None:
             self._update_views(active)
         else:
@@ -266,8 +284,9 @@ class IntraNodeCombine:
         self._update_output_views()
 
     def _update_output_views(self):
+        stride = self.score_storage.row_elements if self.score_storage is not None else self.width
         self.outputs = {
-            node: (self.output.view(-1)[offset * self.width:(offset + count) * self.width]
+            node: (self.output.view(-1)[offset * stride:offset * stride + count * self.width]
                    .view(self.width // self.tile, count, self.tile)
                    if self.output_tile_n else self.output[offset:offset + count])
             for node, offset, count in self.domains
@@ -275,6 +294,8 @@ class IntraNodeCombine:
 
     def storage_for_node(self, node):
         """Fixed base used for RDMA registration and full-capacity kernel views."""
+        if self.score_storage is not None:
+            return self.score_storage.storage[self.nodes.index(node)]
         offset = self.nodes.index(node) * self.dynamic_capacity * self.width
         return self.output.view(-1).narrow(0, offset, self.dynamic_capacity * self.width)
 
@@ -314,7 +335,10 @@ class IntraNodeCombine:
               flush=True)
         with self.torch.cuda.stream(self.stream):
             self.cancel.fill_(1)
-            self.compiled(*self.arguments, self.cuda.CUstream(self.stream.cuda_stream))
+            stream = self.cuda.CUstream(self.stream.cuda_stream)
+            self.compiled(*self.arguments, stream)
+            if self.score_storage is not None:
+                self.score_compiled(*self.arguments, stream, *self.score_args)
             self.finished.record(self.stream)
         # Do not clear cancellation until every warmup CTA has exited.
         self.stream.synchronize()
@@ -343,7 +367,7 @@ class IntraNodeCombine:
             if stream is None:
                 self.control_stream.synchronize()
 
-    def launch(self):
+    def launch(self, *, scores=False):
         # Called on the down stream after mapping/reset and down launch. This
         # event was recorded BEFORE down launch, so it does not wait for down.
         trace = self.exchange.down._log_combine_startup
@@ -353,7 +377,11 @@ class IntraNodeCombine:
         self.launched = True
         if self.compiled is not None:
             trace("intra-node combine compiled invocation begin")
-            self.compiled(*self.arguments, self.cuda.CUstream(self.stream.cuda_stream))
+            stream = self.cuda.CUstream(self.stream.cuda_stream)
+            if scores:
+                self.score_compiled(*self.arguments, stream, *self.score_args)
+            else:
+                self.compiled(*self.arguments, stream)
             trace("intra-node combine compiled invocation returned")
         trace("intra-node combine finished-event record begin")
         self.finished.record(self.stream)

@@ -312,6 +312,8 @@ class BenchmarkMetadataBackend:
             if source.shape != destination.shape or source.dtype != destination.dtype or source.shape[0] != c.num_tokens:
                 raise ValueError("local staging buffers disagree with the routed workload")
             shape = (c.num_tokens, c.router_seed, tuple(source.shape), str(source.dtype))
+            if self.caller_inputs:
+                shape += ("score_slots_v1",)
             return socket.gethostname(), shape + (("weighted",) if self.weighted else ())
 
         shapes = self._all(self._setup_step("checking benchmark topology", local_setup))
@@ -333,10 +335,13 @@ class BenchmarkMetadataBackend:
                 device = torch.device("cuda", self.local)
                 weights = (torch.empty((c.num_tokens, 8), device=device, dtype=torch.float32),
                            torch.empty(c.num_tokens * 8, device=device, dtype=torch.float32))
+            slot_options = {}
+            if self.caller_inputs:
+                slot_options["expert_slots"] = torch.empty(c.num_tokens * 8, device=device, dtype=torch.uint8)
             self.session = proxy_cls(library_path, self.local, self.local, c.num_tokens, shm_name,
                                      c.completion_timeout_ms / 1000, False, -1, nodes=2, node=self.node,
                                      receiver_kernel=True, receiver_overlap_exchange=True,
-                                     local_staging_after_d2h=True, weights=weights)
+                                     local_staging_after_d2h=True, weights=weights, **slot_options)
 
         self._setup_step("creating node metadata control", lambda: create() if self.local == 0 else None)
         self._setup_step("joining node metadata control", lambda: create() if self.local != 0 else None)
@@ -547,7 +552,8 @@ class BenchmarkMetadataBackend:
             self.r = torch.arange(8, device=device, dtype=torch.int32).expand(self.config.num_tokens, 8).clone()
             self.plan = module.MetadataPlan(self.r, self.local,
                                             rdma_x3_x4_payload=self.session.enable_direct_x3_x4(),
-                                            remote_output_node=1 - self.node, weights=self.session.weights)
+                                            remote_output_node=1 - self.node, weights=self.session.weights,
+                                            expert_slots=self.session.expert_slots)
             self._enable_source_snapshot()
             if self.weighted and self.batched_route_view is None:
                 raise RuntimeError("weighted benchmark routing requires the batched host route handoff")

@@ -42,17 +42,17 @@ __global__ void exchange_two_kernel(PeerArenas peers, int source, int node, int 
                                     uint64_t iteration, const int32_t* offsets,
                                     const int32_t* values, const int32_t* node_offsets,
                                     const int32_t* x3, const uint8_t* x4, bool direct_x3_x4_output,
-                                    bool receiver_kernel, size_t flags_offset, const float* weights) {
+                                    bool receiver_kernel, size_t flags_offset, const float* weights, const uint8_t* slots) {
     const int dest = blockIdx.x, relay = dest % 8, slot = (dest / 8) * 8 + source;
     int32_t* arena = peers.ptr[relay];
-    int32_t* record = arena + rme2::two::record_offset(slot, capacity, weights != nullptr);
+    int32_t* record = arena + rme2::two::record_offset(slot, capacity, weights != nullptr, slots != nullptr);
     int32_t* directory = arena + slot * rme2::two::header_words;
     const int begin = offsets[dest * 8], end = offsets[(dest + 1) * 8];
     if (threadIdx.x < rme2::two::header_words) {
         const int t = threadIdx.x;
         int32_t value = 0;
         if (t == 0) value = rme2::two::magic;
-        else if (t == 1) value = weights ? rme2::two::weighted_version : rme2::two::version;
+        else if (t == 1) value = rme2::two::record_version(weights != nullptr, slots != nullptr);
         else if (t == 2) value = int32_t(uint32_t(iteration));
         else if (t == 3) value = int32_t(uint32_t(iteration >> 32));
         else if (t == 4) value = node * 8 + source;
@@ -65,6 +65,8 @@ __global__ void exchange_two_kernel(PeerArenas peers, int source, int node, int 
     if (begin >= 0 && end >= begin && end <= capacity)
         for (int i = threadIdx.x; i < end - begin; i += blockDim.x) {
             record[rme2::two::header_words + i] = values[begin + i];
+            if (slots)
+                reinterpret_cast<uint8_t*>(record + rme2::two::header_words + 2 * (end - begin))[i] = slots[begin + i];
             if (weights)
                 record[rme2::two::header_words + (end - begin) + i] = __float_as_int(weights[begin + i]);
         }
@@ -76,7 +78,7 @@ __global__ void exchange_two_kernel(PeerArenas peers, int source, int node, int 
         const int first = node_offsets[remote_node], last = node_offsets[remote_node + 1];
         const bool valid = first >= 0 && last >= first && last <= 2 * tokens && last - first <= tokens;
         const int count = valid ? last - first : -1;
-        int32_t* route_record = arena + rme2::two::record_offset(rme2::two::sources, capacity, weights != nullptr);
+        int32_t* route_record = arena + rme2::two::record_offset(rme2::two::sources, capacity, weights != nullptr, slots != nullptr);
         int32_t* route_header = arena + rme2::two::sources * rme2::two::header_words;
         if (threadIdx.x < rme2::two::header_words) {
             const int t = threadIdx.x;
@@ -120,17 +122,17 @@ void launch_exchange_two(PeerArenas peers, int source, int node, int capacity,
                          const int32_t* values, const int32_t* node_offsets,
                          const int32_t* x3, const uint8_t* x4, bool direct_x3_x4_output,
                          bool receiver_kernel,
-                         cudaStream_t stream, const float* expert_weights) {
+                         cudaStream_t stream, const float* expert_weights, const uint8_t* slots) {
     exchange_two_kernel<<<16, 256, 0, stream>>>(peers, source, node, capacity, iteration,
                                              offsets, values, node_offsets, x3, x4, direct_x3_x4_output,
-                                             receiver_kernel, rme2::receiver::flags_offset(capacity, expert_weights != nullptr),
-                                             expert_weights);
+                                             receiver_kernel, rme2::receiver::flags_offset(capacity, expert_weights != nullptr, slots != nullptr),
+                                             expert_weights, slots);
 }
 
 __global__ void receiver_kernel(int32_t* inbox, int32_t* host, int rank, int node,
                                 int capacity, uint64_t iteration, uint64_t timeout_cycles,
                                 size_t flags_offset, rme2::receiver::Result* results,
-                                ReceiverSourceCopy source, bool weighted, float* local_weight_slots) {
+                                ReceiverSourceCopy source, bool weighted, float* local_weight_slots, bool slots) {
     namespace two = rme2::two;
     const int slot = int(blockIdx.x);
     if (slot >= rme2::receiver::records) {
@@ -158,7 +160,7 @@ __global__ void receiver_kernel(int32_t* inbox, int32_t* host, int rank, int nod
     const bool local_record = !route_header && slot / 8 == node;
     auto* flags = reinterpret_cast<rme2::receiver::Flag*>(
         reinterpret_cast<char*>(inbox) + flags_offset);
-    const size_t offset = two::record_offset(slot, capacity, weighted);
+    const size_t offset = two::record_offset(slot, capacity, weighted, slots);
     // Read the record header, published together with its directory duplicate.
     const int32_t* record = inbox + offset;
     __shared__ int count, error;
@@ -177,7 +179,7 @@ __global__ void receiver_kernel(int32_t* inbox, int32_t* host, int rank, int nod
         if (!error) {
             const uint64_t epoch = uint64_t(uint32_t(record[2])) |
                 (uint64_t(uint32_t(record[3])) << 32);
-            const int version = weighted && !route_header ? two::weighted_version : two::version;
+            const int version = route_header ? two::version : two::record_version(weighted, slots);
             if (record[1] != version || epoch != iteration)
                 error = rme2::receiver::record_error;
             if (route_header) {
@@ -212,6 +214,11 @@ __global__ void receiver_kernel(int32_t* inbox, int32_t* host, int rank, int nod
                 for (int i = threadIdx.x; i < count; i += blockDim.x) {
                     const int32_t bits = record[weight_begin + i];
                     host[offset + weight_begin + i] = bits;
+                    if (slots) {
+                        const int slot_begin = weight_begin + count;
+                        reinterpret_cast<uint8_t*>(host + offset + slot_begin)[i] =
+                            reinterpret_cast<const uint8_t*>(record + slot_begin)[i];
+                    }
                     if (local_weight_slots)
                         local_weight_slots[size_t(slot % 8) * capacity + i] = __int_as_float(bits);
                 }
@@ -229,12 +236,12 @@ __global__ void receiver_kernel(int32_t* inbox, int32_t* host, int rank, int nod
 void launch_receiver(int32_t* inbox, int32_t* mapped_host, int rank, int node,
                      int capacity, uint64_t iteration, uint64_t timeout_cycles,
                      rme2::receiver::Result* results, cudaStream_t stream, ReceiverSourceCopy source, bool weighted,
-                     float* local_weight_slots) {
+                     float* local_weight_slots, bool slots) {
     constexpr int threads = 256;
     // Bound concurrent copy work so a large R cannot consume the full grid
     // while local peers and the outbound exchange are publishing records.
     const int copy_blocks = source.output.r ? std::min(32, (capacity + threads - 1) / threads) : 0;
     receiver_kernel<<<rme2::receiver::records + copy_blocks, threads, 0, stream>>>(inbox, mapped_host,
-        rank, node, capacity, iteration, timeout_cycles, rme2::receiver::flags_offset(capacity, weighted),
-        results, source, weighted, local_weight_slots);
+        rank, node, capacity, iteration, timeout_cycles, rme2::receiver::flags_offset(capacity, weighted, slots),
+        results, source, weighted, local_weight_slots, slots);
 }

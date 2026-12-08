@@ -30,6 +30,7 @@ class RegisterIntraNodeKernel(_CombineKernel):
     dynamic_strides = False
     dynamic_domain_capacity = None
     domain_peers = 0
+    output_domain_stride = None
 
     def __init__(self, *args, cluster_m=1, **kwargs):
         super().__init__(*args, **kwargs)
@@ -37,16 +38,17 @@ class RegisterIntraNodeKernel(_CombineKernel):
 
     @cute.jit
     def __call__(self, received: Optional[tuple], rows: cute.Tensor, output: cute.Tensor,
-                 ready_groups: Optional[cute.Tensor], stream: cuda.CUstream):
+                 ready_groups: Optional[cute.Tensor], stream: cuda.CUstream,
+                 score_inputs: Optional[tuple] = None, score_outputs: Optional[tuple] = None):
         # The grid and completion slots count global CTAs even in a clustered launch.
-        self.kernel(received, rows, output, ready_groups).launch(
+        self.kernel(received, rows, output, ready_groups, score_inputs, score_outputs).launch(
             grid=(self.num_ctas, 1, 1), block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape, stream=stream,
         )
 
     @cute.kernel
     def kernel(self, received: Optional[tuple], rows: cute.Tensor, output: cute.Tensor,
-               ready_groups: Optional[cute.Tensor]):
+               ready_groups: Optional[cute.Tensor], score_inputs: Optional[tuple], score_outputs: Optional[tuple]):
         thread, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
         vec = self.elements_per_thread
@@ -144,6 +146,15 @@ class RegisterIntraNodeKernel(_CombineKernel):
                             if token >= token_start and token < token_start + token_count:
                                 for peer in cutlass.range_constexpr(domain_peers):
                                     peer_rows[peer] = rows[first_peer + peer, token]
+                                if cutlass.const_expr(score_inputs is not None):
+                                    if column == 0:
+                                        for k in cutlass.range_constexpr(8):
+                                            score = cutlass.Float32(0)
+                                            for peer in cutlass.range_constexpr(domain_peers):
+                                                row = peer_rows[peer]
+                                                if row >= 0:
+                                                    score += score_inputs[first_peer + peer][row, k]
+                                            score_outputs[domain][token - token_start, k] = score
                                 for first in cutlass.range_constexpr(0, domain_peers, depth):
                                     for slot in cutlass.range_constexpr(min(depth, domain_peers - first)):
                                         peer = first + slot
@@ -178,6 +189,8 @@ class RegisterIntraNodeKernel(_CombineKernel):
                                 start, count = self.output_domains[domain]
                                 if token >= start and token < start + count:
                                     output_base = cutlass.Int32(start * self.hidden)
+                                    if cutlass.const_expr(self.output_domain_stride is not None):
+                                        output_base = cutlass.Int32(start * self.output_domain_stride)
                                     output_row = token - start
                                     output_rows = cutlass.Int32(count)
                                     if cutlass.const_expr(self.dynamic_domain_capacity is not None):

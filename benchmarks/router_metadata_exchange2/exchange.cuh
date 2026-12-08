@@ -11,7 +11,7 @@ void launch_exchange_two(PeerArenas peers, int source, int node, int capacity,
                          const int32_t* values, const int32_t* node_offsets,
                          const int32_t* x3, const uint8_t* x4, bool direct_x3_x4_output,
                          bool receiver_kernel,
-                         cudaStream_t stream, const float* expert_weights = nullptr);
+                         cudaStream_t stream, const float* expert_weights = nullptr, const uint8_t* slots = nullptr);
 struct ReceiverSourceCopy {
     const int32_t* node_offsets;
     const int32_t* x3;
@@ -25,4 +25,4 @@ struct ReceiverSourceCopy {
 void launch_receiver(int32_t* inbox, int32_t* mapped_host, int rank, int node,
                      int capacity, uint64_t iteration, uint64_t timeout_cycles,
                      rme2::receiver::Result* results, cudaStream_t stream,
-                     ReceiverSourceCopy source = {}, bool weighted = false, float* local_weight_slots = nullptr);
+                     ReceiverSourceCopy source = {}, bool weighted = false, float* local_weight_slots = nullptr, bool slots = false);

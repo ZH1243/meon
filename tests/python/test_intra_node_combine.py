@@ -115,7 +115,8 @@ class KernelTests(unittest.TestCase):
         class BlockRanks(RegisterIntraNodeKernel):
             @cute.kernel
             def kernel(self, received: Optional[tuple], rows: cute.Tensor, output: cute.Tensor,
-                       ready_groups: Optional[cute.Tensor]):
+                       ready_groups: Optional[cute.Tensor], score_inputs: Optional[tuple],
+                       score_outputs: Optional[tuple]):
                 if cute.arch.thread_idx()[0] == 0:
                     output[cute.arch.block_idx()[0]] = cute.arch.block_in_cluster_idx()[0]
 
@@ -192,8 +193,21 @@ class KernelTests(unittest.TestCase):
                             kernel.output_domains = ((0, first_rows), (first_rows, 0), (first_rows, second_rows))
                             kernel.input_domains = tuple(input_domains) if local_domains else None
                             kernel.group_tiles, kernel.prefetch_peers, kernel.lanes_per_group = group_tiles, 4, 4
-                            compiled = cute.compile(kernel, *args, cuda.CUstream(stream.cuda_stream))
+                            launch_args = (*args, cuda.CUstream(stream.cuda_stream))
+                            check_scores = local_domains and tiled and publish and poll_once and group_tiles == 2
+                            if check_scores:
+                                score_inputs = [torch.randn((n, 8), device="cuda") for n in counts]
+                                score_outputs = [torch.empty((len(domain), 8), device="cuda") for domain in masks]
+                                launch_args += (tuple(from_dlpack(b) for b in score_inputs),
+                                                tuple(from_dlpack(b) for b in score_outputs))
+                                score_reference = torch.zeros((tokens, 8), device="cuda")
+                                for idx, vals in zip(indices, score_inputs):
+                                    score_reference[idx] += vals
+                            compiled = cute.compile(kernel, *launch_args)
                             for iteration in range(2):
+                                if check_scores:
+                                    for b in score_outputs:
+                                        b.fill_(float("nan"))
                                 ready.zero_()
                                 published.zero_()
                                 host_published.zero_()
@@ -206,7 +220,7 @@ class KernelTests(unittest.TestCase):
                                 for idx, val in zip(indices, values):
                                     expected[idx] += val.float()
                                 torch.cuda.synchronize()
-                                compiled(*args, cuda.CUstream(stream.cuda_stream))
+                                compiled(*launch_args)
                                 try:
                                     time.sleep(0.05)
                                     torch.testing.assert_close(output, torch.full_like(output, -100),
@@ -225,6 +239,9 @@ class KernelTests(unittest.TestCase):
                                                 time.sleep(0.001)
                                             self.assertEqual(host_published.item(), group + 1)
                                             self.assertEqual(published.item(), group + 1)
+                                            if check_scores and group == 0:
+                                                torch.testing.assert_close(torch.cat(score_outputs), score_reference,
+                                                                           rtol=0, atol=0)
                                             # Consume the finished group before releasing the next:
                                             # a prefix must imply completed stores for every source.
                                             for start, count in kernel.output_domains:
@@ -272,7 +289,7 @@ class KernelTests(unittest.TestCase):
                             published.zero_()
                             slots.zero_()
                             torch.cuda.synchronize()
-                            compiled(*args, cuda.CUstream(stream.cuda_stream))
+                            compiled(*launch_args)
                             cancel.fill_(1)
                             torch.cuda.current_stream().synchronize()
                             stream.synchronize()

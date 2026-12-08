@@ -53,6 +53,14 @@ int main() {
         receiver::valid_source_offsets(0, 6, 14, 7) ||
         receiver::valid_source_offsets(0, 0, std::numeric_limits<int>::max(), 7))
         throw std::runtime_error("invalid source snapshot slice bounds");
+    for (int count : {0, 1, 3, 4, 9}) {
+        int32_t header[two::header_words]{two::magic, two::score_version, 17, 0, 3, 9, 0};
+        header[15] = count;
+        const size_t bytes = 4 * two::header_words + count * 9;
+        two::check_received(header, 12, 17, 3, 9, bytes, true, true);
+        if (two::record_bytes(count, true, true) != bytes || two::stride(count, true, true) != (bytes + 3) / 4)
+            throw std::runtime_error("invalid packed score slot record length");
+    }
     for (int tokens : {1, 33, 257, 20480, 10000000}) {
         const int capacity = tokens * 8;
         for (bool weighted : {false, true}) {

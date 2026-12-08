@@ -22,11 +22,11 @@ ReturnCopies::ReturnCopies(
     std::size_t element_bytes, bool per_group, uintptr_t down_done,
     int local_gpu_index,
     std::function<void(int)> group_completed,
-    std::function<bool(int)> group_start_ready)
+    std::function<bool(int)> group_start_ready, std::size_t score_row_bytes)
     : device_(device), local_gpu_index_(local_gpu_index), groups_(groups),
       mock_(mock), per_group_(per_group),
       rows_(rows), width_(width), tile_(tile),
-      group_tiles_(group_tiles), element_bytes_(element_bytes), down_done_(down_done),
+      group_tiles_(group_tiles), element_bytes_(element_bytes), score_row_bytes_(score_row_bytes), down_done_(down_done),
       group_completed_(std::move(group_completed)),
       group_start_ready_(std::move(group_start_ready)) {
     if (!copies || !count || !rows || !row_count || !width || !element_bytes ||
@@ -47,7 +47,7 @@ ReturnCopies::ReturnCopies(
             throw std::runtime_error("invalid return-copy descriptor");
         peers_[copy.peer].push_back(copy);
     }
-    for (const auto& peer : peers_) batches_[peer.first].reserve(peer.second.size());
+    for (const auto& peer : peers_) batches_[peer.first].reserve(peer.second.size() * (score_row_bytes_ ? 2 : 1));
     stream_ = create_cuda_stream(device, true, mock);
 }
 
@@ -57,9 +57,10 @@ ReturnCopies::~ReturnCopies() {
     destroy_cuda_stream(stream_, mock_);
 }
 
-void ReturnCopies::reset() {
+void ReturnCopies::reset(bool backward) {
     if (armed_ && (submitted_ != groups_ || !query_cuda_stream(stream_, mock_)))
         throw std::runtime_error("previous return copies are still active");
+    backward_ = backward;
     submitted_ = 0;
     armed_ = false;
 }
@@ -78,19 +79,34 @@ void ReturnCopies::submit(int group) {
             const auto valid = rows_[copy.row_index];
             if (valid < 0) throw std::runtime_error("negative return valid-row count");
             std::size_t bytes = multiply(multiply(static_cast<std::size_t>(valid), width_), element_bytes_);
+            auto payload_capacity = copy.capacity_bytes;
+            if (score_row_bytes_) {
+                const auto row_bytes = multiply(width_, element_bytes_);
+                const auto allocation_row = row_bytes + score_row_bytes_;
+                if (allocation_row < row_bytes || copy.capacity_bytes % allocation_row)
+                    throw std::runtime_error("invalid score return allocation");
+                const auto capacity_rows = copy.capacity_bytes / allocation_row;
+                if (static_cast<std::size_t>(valid) > capacity_rows)
+                    throw std::runtime_error("score return exceeds capacity");
+                payload_capacity = capacity_rows * row_bytes;
+                if (backward_ && group <= 0 && valid)
+                    batch.append(reinterpret_cast<void*>(copy.destination + payload_capacity),
+                                 reinterpret_cast<const void*>(copy.source + payload_capacity),
+                                 multiply(valid, score_row_bytes_));
+            }
             std::size_t offset = 0;
             if (tile_) {
                 const auto tiles = 1 + (width_ - 1) / tile_;
                 const auto tile_bytes = multiply(multiply(static_cast<std::size_t>(valid), tile_), element_bytes_);
                 bytes = multiply(tiles, tile_bytes);
-                if (bytes > copy.capacity_bytes) throw std::runtime_error("return output exceeds capacity");
+                if (bytes > payload_capacity) throw std::runtime_error("return output exceeds capacity");
                 if (group >= 0) {
                     const auto first = multiply(static_cast<std::size_t>(group), group_tiles_);
                     offset = multiply(first, tile_bytes);
                     bytes = multiply(std::min(group_tiles_, tiles - first), tile_bytes);
                 }
             }
-            if (offset > copy.capacity_bytes || bytes > copy.capacity_bytes - offset)
+            if (offset > payload_capacity || bytes > payload_capacity - offset)
                 throw std::runtime_error("return copy exceeds capacity");
             if (bytes) batch.append(reinterpret_cast<void*>(copy.destination + offset),
                                     reinterpret_cast<const void*>(copy.source + offset), bytes);

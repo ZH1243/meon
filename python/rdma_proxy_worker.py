@@ -1296,12 +1296,21 @@ class DownProjectionRunner:
             from quack.gemm import build_scatter_row_addresses
 
             rows = int(up.x_buffers[0].shape[0])
+            self.score_storage = None
+            if getattr(options, "score_returns", False):
+                from meon.score_gradients import ScoreReturnStorage
+                self.score_storage = (ScoreReturnStorage(torch, up.output, len(up.x_buffers), rows, output_dim)
+                                      if previous is None else previous.score_storage)
             if previous is None:
-                outputs = tuple(torch.empty(
-                    (math.ceil(output_dim / args.tile_n), rows * args.tile_n)
-                    if args.n_tile_major_output else (rows, output_dim),
-                    dtype=up.output.dtype, device=up.output.device,
-                ) for _ in up.x_buffers)
+                if self.score_storage is not None:
+                    outputs = tuple(b.view(output_dim // args.tile_n, rows * args.tile_n)
+                                    for b in self.score_storage.payload.unbind())
+                else:
+                    outputs = tuple(torch.empty(
+                        (math.ceil(output_dim / args.tile_n), rows * args.tile_n)
+                        if args.n_tile_major_output else (rows, output_dim),
+                        dtype=up.output.dtype, device=up.output.device,
+                    ) for _ in up.x_buffers)
                 flat = torch.arange(len(outputs) * rows, device=up.output.device)
                 all_mapping = torch.stack((flat // rows, flat % rows), dim=1)
                 self.combine_addresses = build_scatter_row_addresses(
@@ -1311,6 +1320,9 @@ class DownProjectionRunner:
                 # These allocations are also the sources of peer IPC/return descriptors.
                 outputs = previous.inputs.output_buffers()
                 self.combine_addresses = previous.combine_addresses
+            if self.score_storage is not None:
+                self.score_bases = (torch.tensor([b.data_ptr() for b in outputs], device=up.output.device)
+                                    if previous is None else previous.score_bases)
             self.combine_rows = rows
             if async_scatter is None:
                 self.combine_valid_rows = torch.zeros(
@@ -2404,6 +2416,8 @@ def proxy_iterations(
     # hardware-aware cluster capacity; this is not physical SM reservation.
     validate_up_sm_count(up_sm_count, expert_gemm_cluster_m)
     backward_enabled = getattr(down_options, "benchmark_backward", False)
+    if down_options is not None:
+        down_options.score_returns = training is not None
     report_timings = training is None or trace_up_launch or down_options.trace_down_ready
     if backward_enabled and not all(hasattr(library, "rdma_proxy_" + name) for name in
                                     ("prepare_backward", "run_backward_payload", "complete_forward",

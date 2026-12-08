@@ -111,6 +111,10 @@ int rme2_create_weighted(int rank, int device, int tokens, const char* shm_name,
                 double timeout_seconds, int validate_indices, int cpu_core,
                 int per_source_readback, int metadata_barrier, int nodes, int node,
                 const float* local_weights, const float* expert_weights, Rme2Proxy** out);
+int rme2_create_with_score_slots(int rank, int device, int tokens, const char* shm_name,
+                double timeout_seconds, int validate_indices, int cpu_core,
+                int per_source_readback, int metadata_barrier, int nodes, int node,
+                const float* local_weights, const float* expert_weights, const uint8_t* slots, Rme2Proxy** out);
 /* Two-node setup only, before connect/capture/submit. Descriptor is NUL-terminated.
  * init registers relay-owned HBM and final pinned host records once. */
 int rme2_rdma_init(Rme2Proxy*, const char* device, int port, int gid,

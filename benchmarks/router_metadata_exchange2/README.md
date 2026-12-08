@@ -20,6 +20,9 @@ FP32 weights. This adds four bytes per live assignment on IPC and RDMA. Both
 peers must select the same mode. Unweighted expert records and x3/x4 records
 use version 2.
 
+
+The meon training API selects version 4 expert records. Each contains the existing header, live int32 indices, FP32 weights, and one uint8 original top-k slot per assignment. Record bases stay word aligned. The RDMA write sends exactly the live bytes, including the unpadded slot tail. Local receiver blocks and incoming RDMA publish the slot list with the corresponding host record. The ordinary weighted and unweighted benchmarks retain their existing record formats.
+
 ## Device index views for up-GEMM
 
 Pass `--device-indices` on both nodes to expose all 16 source index lists on

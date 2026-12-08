@@ -116,6 +116,7 @@ public:
     void copy_outgoing_token_indices(int destination_node, uint64_t* indices, uint64_t capacity,
                                      uint64_t& count, uint64_t& num_tokens) const;
     std::size_t rdma_return_receive_rows(int peer) const;
+    void enable_score_returns();
     uintptr_t configure_rdma_returns(const RdmaProxyNetworkReturnBuffer* buffers, std::size_t count,
         std::size_t width, std::size_t tile, std::size_t group_tiles, std::size_t element_bytes,
         std::size_t chunk_bytes, uint64_t timeout_ms);
@@ -636,6 +637,7 @@ private:
     std::atomic<uint64_t> nvlink_forward_notifications_dropped_{0};
     ReturnGroupProgress return_group_progress_;
     int return_notification_groups_{0};
+    std::size_t score_row_bytes_{0};
     bool return_copies_configured_{false};
     std::atomic<uint64_t> return_notifications_sent_{0}; // Completed group envelopes.
     // Only the notification receiver polls this state, under DownReadyTrace's lock.

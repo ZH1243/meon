@@ -280,7 +280,8 @@ class BackwardActivationTests(unittest.TestCase):
                 self.assertTrue(torch.equal(up.x_pool, send.flip([0])))
                 observed.append("weight_gradients")
             model.weight_grads.launch.side_effect = weights
-            def input_grad(iteration, stream, down, dh, call):
+            def input_grad(iteration, stream, down, dh, call, *, scores=None):
+                self.assertIsNone(scores)
                 self.assertEqual(observed[-1], "weight_gradients")
                 call("start_backward_returns", iteration)
                 call("finish_backward_returns", iteration)
@@ -306,7 +307,7 @@ class BackwardActivationTests(unittest.TestCase):
                 if phase == failure:
                     raise RuntimeError(phase)
             model.weight_grads.launch.side_effect = lambda *args: fail_at("weight_gradients")
-            def input_stage(*args):
+            def input_stage(*args, scores=None):
                 fail_at("finish_backward_returns")
                 return 1., 2.
             model.input_grad.run.side_effect = input_stage
@@ -329,14 +330,17 @@ class BackwardActivationTests(unittest.TestCase):
         def native(phase, iteration):
             getattr(calls, phase)(iteration)
         with patch("backward_input.bind_input_gradient", return_value=calls.gemm) as bind:
-            stage.run(7, stream, down, dh, native)
+            scores = object()
+            stage.run(7, stream, down, dh, native, scores=scores)
             bind.assert_called_once_with(down, dh, stage.weights)
             self.assertEqual([c[0] for c in calls.mock_calls], [
                 "combine.prepare_iteration", "start_backward_returns", "combine.mapping_ready.record",
                 "start.record", "gemm", "gemm_done.record", "combine.launch", "finish_backward_returns",
                 "combine.inter_node_combine.run", "exchange.finish_iteration", "combine.finish",
                 "gemm_done.synchronize", "start.elapsed_time", "start.elapsed_time"])
-            combine.inter_node_combine.run.assert_called_once_with(local_finished=combine.finished, output=stage.output)
+            combine.launch.assert_called_once_with(scores=True)
+            combine.inter_node_combine.run.assert_called_once_with(local_finished=combine.finished, output=stage.output,
+                                                                   scores=scores)
             calls.exchange.finish_iteration.assert_called_once_with("backward-7")
             calls.reset_mock()
             calls.finish_backward_returns.side_effect = RuntimeError("return failure")

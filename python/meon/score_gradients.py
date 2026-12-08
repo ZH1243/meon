@@ -1,51 +1,57 @@
 """Return one gradient per selected expert, retaining the source's top-k slot."""
 
+import ctypes
+
 import torch
 
 from rdma_proxy_worker import local_route_positions
 
 
-def outgoing_slots(ids, x3, node_offsets, experts_per_node):
-    """Invert the metadata scatter using the actual forward x3, including tie order."""
-    slots = torch.arange(ids.shape[1], device=ids.device)
-    assignments, experts = [], []
-    for node, (start, end) in enumerate(zip(node_offsets, node_offsets[1:])):
-        tokens = x3[start:end].long()
-        selected = ids[tokens]
-        keep = selected // experts_per_node == node
-        assignments.append((tokens[:, None] * ids.shape[1] + slots)[keep])
-        experts.append(selected[keep])
-    # Each global expert's list visits tokens in its destination node's x3 order.
-    order = torch.argsort(torch.cat(experts), stable=True)
-    return torch.cat(assignments)[order]
+class ScoreReturnStorage:
+    """Each domain has one contiguous dX allocation followed by its FP32 score rows."""
+
+    def __init__(self, torch, like, domains, rows, width):
+        score_columns = 8
+        self.row_elements = width + score_columns * 4 // like.element_size()
+        self.storage = like.new_empty((domains, rows * self.row_elements))
+        split = rows * width
+        self.payload = self.storage[:, :split]
+        self.scores = self.storage[:, split:].view(torch.float32).view(domains, rows, score_columns)
 
 
-def return_score_gradients(dist, group, values, source_ranks, positions, expert_offsets,
-                           original_slots, output):
-    """Exchange FP32 expert-list prefixes on the existing CPU control group."""
-    world = dist.get_world_size(group=group)
-    send_counts = torch.bincount(source_ranks, minlength=world).tolist()
-    experts_per_rank = (len(expert_offsets) - 1) // world
-    boundaries = expert_offsets[::experts_per_rank]
-    recv_counts = [end - start for start, end in zip(boundaries, boundaries[1:])]
-    # List positions start at zero independently for every source/destination pair.
-    order = (source_ranks * (output.numel() + 1) + positions).argsort()
-    send = values[order].cpu()
-    recv = torch.empty(sum(recv_counts), dtype=torch.float32, device="cpu")
-    dist.all_to_all_single(recv, send, output_split_sizes=recv_counts,
-                           input_split_sizes=send_counts, group=group)
-    output.view(-1).index_copy_(0, original_slots, recv.to(output.device))
+def packed_score_slots(metadata, up, down):
+    """Read the installed forward slot lists, then permute into the GEMM's packed order."""
+    device = up.work_table.device
+    records = metadata.route_view_buffers[0]
+    lists = [records[node * metadata.config.num_gpus_per_node + gpu] for node, gpu in up.source_pairs]
+    if sum(r.count for r in lists) != down.routes:
+        raise RuntimeError("score metadata and packed expert row counts disagree")
+    if not down.routes:
+        empty = torch.empty(0, dtype=torch.long, device=device)
+        return empty, empty
+
+    # The v4 expert record carries count indices, count FP32 weights, then count
+    # uint8 slots. The successful forward wait owns the records until retirement.
+    packed = torch.empty(down.routes, dtype=torch.uint8, device="cpu")
+    offsets = []
+    start = 0
+    for r in lists:
+        offsets.append(start)
+        if r.count:
+            slot_bytes = ctypes.addressof(r.indices.contents) + 2 * r.count * ctypes.sizeof(ctypes.c_int32)
+            ctypes.memmove(packed.data_ptr() + start, slot_bytes, r.count)
+            start += r.count
+    sources, positions = local_route_positions(torch, up.work_table, len(lists), down.routes, down.combine_n_groups)
+    offsets = torch.tensor(offsets, device=device)
+    return sources, packed.to(device)[offsets[sources] + positions].long()
 
 
-def compute_score_gradients(metadata, up, down, partials, output):
-    """Fold the activation-backward N tiles and return each scalar to its router slot."""
-    rows = down.routes
-    values = partials.sum(dim=1)
-    sources, positions = local_route_positions(torch, up.work_table, len(up.source_pairs),
-                                              rows, down.combine_n_groups)
-    local_size = metadata.config.num_gpus_per_node
-    ranks = torch.tensor([node * local_size + gpu for node, gpu in up.source_pairs], device=values.device)
-    plan = metadata.plan
-    slots = outgoing_slots(metadata.r, plan.x3, plan.node_offsets.tolist(), len(down.weights) * local_size)
-    return_score_gradients(metadata.dist, metadata.group, values, ranks[sources], positions,
-                           plan.expert_offsets.tolist(), slots, output)
+def scatter_score_gradients(down, sources, slots, partials):
+    """Use the actual tile-zero scatter addresses, including native threaded scatter."""
+    scores = down.score_storage.scores
+    scores.zero_()
+    if down.routes:
+        addresses = down.inputs.scatter_row_addresses[:down.routes, 0]
+        tile_bytes = down.combine_tile_n * down.weights.element_size()
+        rows = (addresses - down.score_bases[sources]) // tile_bytes
+        scores[sources, rows, slots] = partials.sum(dim=1)

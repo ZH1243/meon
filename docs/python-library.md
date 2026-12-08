@@ -83,15 +83,17 @@ The example compares `O`, `dX`, both local weight gradients and `dScores` with a
 
 The current implementation copies tokens and route data into fixed registered or graph-captured buffers. Each forward and backward checks collective agreement before entering the native phase. Backward refreshes its interleaved W1 storage each step so optimizer updates take effect.
 
-The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilogue reuses that accumulator and the unweighted SwiGLU activation recomputed from saved `H` to write one FP32 dot-product partial per packed route and N tile. With intermediate width 2,048 and tile width 256, each route has eight partials. The `meon/backward/score_grad` range sums those partials and returns one FP32 scalar per route through the CPU Gloo all-to-all, in the caller's original token and top-k slot order. A zero route weight still receives its score derivative. Recomputing from model-dtype `H` can give slightly different rounding from using the stored forward activation.
+The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilogue reuses that accumulator and the unweighted SwiGLU activation recomputed from saved `H` to write one FP32 dot-product partial per packed route and N tile. With intermediate width 2,048 and tile width 256, each route has eight partials. The training metadata exchange carries one byte per assignment identifying its original top-k slot. Before backward dispatch the worker uploads these slot lists from the installed host records and maps them into packed expert order. Immediately after the activation gradient, `meon/backward/score_grad` sums the partials and writes one element per assignment into compact FP32 score rows. The first dX column group carries the live score rows on both NVLink and reverse RDMA. The two dX combine kernels also sum the scores into the caller’s original token and slot order. Rebuild both `librdma_cpu_proxy` and `librouter_metadata_exchange2` on both nodes for this path. A zero route weight still receives its score derivative. Recomputing from model-dtype `H` can give slightly different rounding from using the stored forward activation.
 
 ## Verification
 
-Host verification used arm64 macOS 15.6.1, CPU PyTorch 1.13.1 and Debug CMake builds. The package was also installed in editable mode and from a wheel and imported outside the checkout. The worker options, native overrides and node JSON selected by the Python API matched the two shell launchers with the H800 settings on ranks 0 and 15. With CPU affinity disabled for macOS, the installed native library accepted both the five-step profile and the smaller three-step check. The following commands exercised the native and Python regressions and the score-gradient exchange across two real Gloo ranks.
+Host verification used arm64 macOS 15.6.1, CPU PyTorch 1.13.1 and Debug CMake builds. The package was also installed in editable mode and from a wheel and imported outside the checkout. The worker options, native overrides and node JSON selected by the Python API matched the two shell launchers with the H800 settings on ranks 0 and 15. With CPU affinity disabled for macOS, the installed native library accepted both the five-step profile and the smaller three-step check. The following commands exercised the native and Python regressions and the packed score mapping across two CPU ranks. The CPU test uses Gloo to simulate the final combine.
 
 ```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
+cmake -S benchmarks/router_metadata_exchange2 -B build/exchange-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/exchange-host -j4
 ctest --test-dir build/exchange-host --output-on-failure
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
@@ -103,7 +105,7 @@ GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python \
   --module unittest -v test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
 ```
 
-The Python suite passed 202 tests and skipped 13. The separate two-rank Gloo invocation passed on both ranks, including the transition from an empty expert rank back to mixed routing. The native suite passed 49 tests and skipped eight hardware checks. All 11 exchange tests and four metadata tests passed. On this CPU host, `/Users/zhuhao/opt/anaconda3/bin/python3 -m pytest --noconftest -p no:cacheprovider -q tests/test_hopper_backward_gather.py` in the QuACK checkout collected and skipped all five GPU cases.
+The Python suite exercises the score-slot mapping, CPU scatter, activation backward, and combine sequencing. The separate two-rank Gloo invocation passed on both ranks, including the transition from an empty expert rank back to mixed routing. The native suite passed 49 tests and skipped eight hardware checks. All 11 exchange tests and four metadata tests passed. On this CPU host, `/Users/zhuhao/opt/anaconda3/bin/python3 -m pytest --noconftest -p no:cacheprovider -q tests/test_hopper_backward_gather.py` in the QuACK checkout collected and skipped all five GPU cases.
 
 On a Hopper GPU, run the following from the meon checkout. The QuACK regression checks individual FP32 partials for reordered descriptors, ragged M and N tiles, N swizzling and zero route weights. The meon regression exercises streamed publication with eight partials per route and checks the resulting score and projection gradients.
 
@@ -111,6 +113,10 @@ On a Hopper GPU, run the following from the meon checkout. The QuACK regression 
 (cd "$QUACK_ROOT" && python -m pytest -q tests/test_hopper_backward_gather.py -k dgated)
 PYTHONPATH=tests/python python -m unittest -v \
   test_backward_activation.HopperBackwardTests.test_prepared_forward_streams_activation_backward_and_runs_both_weight_gradients
+RDMA_PROXY_TEST_CUDA=1 PYTHONPATH=tests/python python -m unittest -v \
+  test_intra_node_combine.KernelTests.test_register_prefetch_group_readiness_and_reuse \
+  test_inter_node_combine.KernelTests.test_score_columns_follow_token_order_and_overwrite_missing_rows
+python benchmarks/router_metadata_exchange2/check_direct_x3_x4_gpu.py
 ```
 
-The two-node H800 numerical check above and a new five-step Nsight Systems profile remain hardware validation steps. To compare the eight-tile score gradient against dense autograd across both nodes, use `--grouped-gemm-output-dimension=2048` in the three-step command. In a profile of the default run, the per-expert cuBLAS GEMMs previously launched inside `meon/backward/score_grad` should disappear. Compare full backward and iteration times as well as that NVTX range, since the down-projection epilogue now performs the dot product.
+The two-node H800 numerical check above and a new five-step Nsight Systems profile remain hardware validation steps. To exercise eight activation-gradient partials and two dX return groups, set `--grouped-gemm-output-dimension=2048` and `--token_dimension=1024` in the three-step command on both nodes. In a profile of the default run, verify that `meon/backward/score_grad` precedes the weight gradients and that the final backward combine writes both dX and dScores. Compare full backward and iteration latency across runs.

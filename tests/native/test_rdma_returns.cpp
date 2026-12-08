@@ -55,7 +55,7 @@ struct RdmaReturnsTestAccess {
         proxy.service_rdma_returns();
         expect_map_error([&] { proxy.finish_rdma_returns(); });
     }
-    static void exercise(bool empty, bool dual = false, bool dynamic = false, bool backward_combine = false) {
+    static void exercise(bool empty, bool dual = false, bool dynamic = false, bool backward_combine = false, bool scores = false) {
         ProxyConfig config;
         config.mock_mode = true;
         config.num_nodes = 2;
@@ -99,7 +99,8 @@ struct RdmaReturnsTestAccess {
         }
         proxy.peers_.push_back(std::move(peer));
         const auto capacity_bytes = capacity * 40 * 2;
-        std::vector<unsigned char> source(std::max(std::size_t{2}, capacity_bytes));
+        if (scores) proxy.enable_score_returns();
+        std::vector<unsigned char> source(std::max(std::size_t{2}, capacity_bytes + (scores ? capacity * 32 : 0)));
         std::vector<unsigned char> dest(source.size(), 0);
         RdmaProxyNetworkReturnBuffer buffer{1, reinterpret_cast<uintptr_t>(source.data()),
             reinterpret_cast<uintptr_t>(dest.data()), capacity, capacity};
@@ -114,6 +115,7 @@ struct RdmaReturnsTestAccess {
             const auto bytes = rows * 40 * 2;
             std::fill(dest.begin(), dest.end(), 0);
             for (std::size_t i = 0; i < bytes; ++i) source[i] = 1 + (i + iteration) % 254;
+            std::fill(source.begin() + capacity_bytes, source.end(), 77);
             proxy.prepare_rdma_returns(iteration);
             require(__atomic_load_n(prefix, __ATOMIC_ACQUIRE) == 0, "prefix not reset");
             auto forward = std::make_shared<DynamicChunkDistributor>(
@@ -146,7 +148,12 @@ struct RdmaReturnsTestAccess {
             }
             const auto first_bytes = rows * 16 * 2;
             require(std::equal(source.begin(), source.begin() + first_bytes, dest.begin()), "first group differs");
-            require(std::all_of(dest.begin() + first_bytes, dest.end(), [](auto b) { return b == 0; }), "unready group transferred");
+            require(std::all_of(dest.begin() + first_bytes, dest.begin() + capacity_bytes, [](auto b) { return b == 0; }), "unready group transferred");
+            const auto score_bytes = scores && iteration % 2 ? rows * 32 : 0;
+            require(std::all_of(dest.begin() + capacity_bytes, dest.begin() + capacity_bytes + score_bytes,
+                                [](auto b) { return b == 77; }), "marker preceded score payload");
+            require(std::all_of(dest.begin() + capacity_bytes + score_bytes, dest.end(),
+                                [](auto b) { return b == 0; }), "stale score transfer");
             // Skip a polled prefix and include a partial final group (5 tiles / 2).
             __atomic_store_n(prefix, 3, __ATOMIC_RELEASE);
             proxy.finish_rdma_returns();
@@ -182,5 +189,6 @@ int main() {
     rdma_proxy::RdmaReturnsTestAccess::exercise(true, true);
     rdma_proxy::RdmaReturnsTestAccess::exercise(false, false, true);
     rdma_proxy::RdmaReturnsTestAccess::exercise(false, true, true, true);
+    rdma_proxy::RdmaReturnsTestAccess::exercise(false, true, true, true, true);
     std::cout << "test_rdma_returns passed\n";
 }

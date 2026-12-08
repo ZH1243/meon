@@ -60,7 +60,7 @@ void DownReadyTrace::reset(uint64_t iteration) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!host_) return;
     if (active_.load()) throw std::runtime_error("previous down-ready trace is still active");
-    if (returns_) returns_->reset();
+    if (returns_) returns_->reset(iteration % 2 != 0);
     __atomic_store_n(host_, 0, __ATOMIC_RELEASE);
     observations_.clear();
     iteration_ = iteration;
@@ -99,7 +99,7 @@ void DownReadyTrace::configure_returns(
     std::size_t group_tiles, std::size_t element_bytes, bool per_group, uintptr_t down_done,
     int local_gpu_index,
     std::function<void(uint64_t, int)> group_completed,
-    std::function<bool(uint64_t, int)> group_start_ready) {
+    std::function<bool(uint64_t, int)> group_start_ready, std::size_t score_row_bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!host_ || armed_ || returns_) throw std::runtime_error("invalid return configuration state");
     std::function<void(int)> completed;
@@ -113,7 +113,7 @@ void DownReadyTrace::configure_returns(
     returns_ = std::make_unique<ReturnCopies>(
         device_, mock_, groups_, copies, count, rows, row_count, width,
         tile, group_tiles, element_bytes, per_group, down_done, local_gpu_index,
-        std::move(completed), std::move(start_ready));
+        std::move(completed), std::move(start_ready), score_row_bytes);
 }
 
 void DownReadyTrace::arm_returns(uint64_t iteration) {

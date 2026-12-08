@@ -24,7 +24,8 @@ def check_weighted_graph(torch, stream):
         r = torch.arange(8, device="cuda", dtype=torch.int32).expand(tokens, 8).clone()
         original = torch.empty_like(r, dtype=torch.float32)
         packed = torch.empty(tokens * 8, device="cuda", dtype=torch.float32)
-        plan = MetadataPlan(r, gpu, weights=(original, packed))
+        slots = torch.empty(tokens * 8, device="cuda", dtype=torch.uint8)
+        plan = MetadataPlan(r, gpu, weights=(original, packed), expert_slots=slots)
         r_arg, w_arg = from_dlpack(r), from_dlpack(original)
         cu_stream = cuda.CUstream(stream.cuda_stream)
         generate = cute.compile(RouteGenerator(node, gpu), r_arg, cutlass.Uint64(0), cu_stream, w_arg)
@@ -52,14 +53,17 @@ def check_weighted_graph(torch, stream):
         if r.cpu().tolist() != routes or not torch.equal(original.cpu(), expected):
             raise AssertionError("generated top-8 assignments or normalized FP32 weights differ")
         source_weights = expected.tolist()
-        expert_rows, expert_weights = [], []
+        expert_rows, expert_weights, expected_slots = [], [], []
         for dest in range(16):
             entries = original_source_routes(routes, source_weights, source_gpu=gpu,
                                              destination_node=dest // 8, destination_gpu=dest % 8,
                                              num_nodes=2, gpus_per_node=8, num_experts=128)
-            for _, row, weight, _ in sorted(entries):
+            for expert, row, weight, token in sorted(entries):
+                expected_slots.append(routes[token].index(dest * 8 + expert))
                 expert_rows.append(row)
                 expert_weights.append(weight)
+        if slots.cpu().tolist() != expected_slots:
+            raise AssertionError("expert-list slots differ from the original router assignments")
         if plan.expert_token_indices.cpu().tolist() != expert_rows or packed.cpu().tolist() != expert_weights:
             raise AssertionError("packed expert index/weight mismatch on weighted graph replay")
     print("passed weighted generation and expert-list graph replay", flush=True)

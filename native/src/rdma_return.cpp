@@ -81,6 +81,8 @@ uintptr_t Proxy::configure_rdma_returns(
         !timeout_ms || !config_.num_iterations || config_.num_nodes >= (1 << 14) ||
         !config_.router_routing_enabled || !config_.router_local_input_staging_enabled)
         throw std::runtime_error("invalid RDMA return configuration");
+    const auto allocation_row = product(width, element) + score_row_bytes_;
+    if (allocation_row < score_row_bytes_) throw std::runtime_error("RDMA return row overflow");
     const auto groups = (width / tile + group_tiles - 1) / group_tiles;
     const auto total_groups = product(groups, forward_return_epoch(config_.num_iterations));
     if (total_groups >= kReturnSequenceLimit) throw std::runtime_error("too many RDMA return groups");
@@ -133,8 +135,8 @@ uintptr_t Proxy::configure_rdma_returns(
             state.peers.emplace_back();
             auto& p = state.peers.back();
             p.peer_index = static_cast<std::size_t>(it - peers_.begin());
-            const auto send_bytes = product(product(b.source_rows, width), element);
-            const auto recv_bytes = product(product(b.destination_rows, width), element);
+            const auto send_bytes = product(b.source_rows, allocation_row);
+            const auto recv_bytes = product(b.destination_rows, allocation_row);
             p.source = rdma_context_.register_memory(reinterpret_cast<void*>(b.source),
                 std::max(element, send_bytes), "rdma_return_source");
             p.destination = rdma_context_.register_memory(reinterpret_cast<void*>(b.destination),
@@ -163,6 +165,7 @@ uintptr_t Proxy::configure_rdma_returns(
                     << p.destination.addr << ' ' << p.destination.rkey << ' ' << p.destination.length;
             if (rdma_context2_) payload << ' ' << p.destination2.addr << ' '
                 << p.destination2.rkey << ' ' << p.destination2.length;
+            if (score_row_bytes_) payload << " scores " << score_row_bytes_;
             std::istringstream remote(connection_manager_.exchange_control_message(*addr, payload.str(), timeout_ms));
             std::string version, trailing;
             int node = -1, gpu = -1;
@@ -173,12 +176,17 @@ uintptr_t Proxy::configure_rdma_returns(
                 gpu != config_.local_gpu_index || rw != width || rt != tile || rg != group_tiles ||
                 re != element || rc != chunk_bytes || ri != config_.num_iterations ||
                 rs != b.destination_rows || rr != b.source_rows || !p.remote.addr ||
-                p.remote.length != std::max(element, product(product(b.source_rows, width), element)))
+                p.remote.length != std::max(element, product(b.source_rows, allocation_row)))
                 throw std::runtime_error("RDMA return remote metadata mismatch");
             if (rdma_context2_ &&
                 (!(remote >> p.remote2.addr >> p.remote2.rkey >> p.remote2.length) ||
                  p.remote2.addr != p.remote.addr || p.remote2.length != p.remote.length))
                 throw std::runtime_error("RDMA return second-device metadata mismatch");
+            if (score_row_bytes_) {
+                std::size_t bytes;
+                if (!(remote >> trailing >> bytes) || trailing != "scores" || bytes != score_row_bytes_)
+                    throw std::runtime_error("RDMA score return layout mismatch");
+            }
             if (remote >> trailing) throw std::runtime_error("RDMA return unexpected metadata suffix");
         }
     } catch (...) {
@@ -197,18 +205,33 @@ void Proxy::prepare_rdma_returns(uint64_t iteration) {
     state.iteration = iteration;
     state.active = true;
     state.complete = false;
-    // A backward return reuses the forward route, including its per-group byte ranges.
+    // Rebuild group zero for the score payload on backward and remove it on the next forward.
     const bool refresh_chunks = config_.router_dynamic_routing_enabled &&
-        !(config_.router_backward_combine_enabled && is_backward_epoch(iteration));
+        (score_row_bytes_ || !(config_.router_backward_combine_enabled && is_backward_epoch(iteration)));
     for (auto& p : state.peers) {
         p.next_group = 0;
         if (refresh_chunks) {
             const auto& peer = peers_.at(p.peer_index);
             const auto rows = peer.router_x4.size();
-            if (product(product(rows, state.width), state.element_bytes) > p.remote.length)
+            if (rows > config_.num_tokens || product(product(rows, state.width), state.element_bytes) > p.remote.length)
                 throw std::runtime_error("dynamic RDMA return exceeds registered capacity");
             p.chunks = return_chunks(rows, state.width, state.tile, state.group_tiles,
                                      state.element_bytes, state.chunk_bytes);
+            if (score_row_bytes_ && is_backward_epoch(iteration)) {
+                auto& first = p.chunks.front();
+                const auto offset = product(product(config_.num_tokens, state.width), state.element_bytes);
+                const auto bytes = product(rows, score_row_bytes_);
+                if (offset > p.remote.length || bytes > p.remote.length - offset)
+                    throw std::runtime_error("RDMA score return exceeds registered capacity");
+                for (std::size_t done = 0; done < bytes;) {
+                    ChunkDescriptor chunk;
+                    chunk.chunk_index = first.size();
+                    chunk.src_offset_bytes = chunk.dst_offset_bytes = offset + done;
+                    chunk.length_bytes = std::min(state.chunk_bytes, bytes - done);
+                    first.push_back(chunk);
+                    done += chunk.length_bytes;
+                }
+            }
         }
     }
 }

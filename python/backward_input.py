@@ -43,7 +43,7 @@ class InputGradient:
         pairs = self.weights.view(experts, channels // 2, 2, hidden)
         pairs.copy_(w1.mT.unflatten(1, (2, channels // 2)).transpose(1, 2))
 
-    def run(self, iteration, stream, down, dh, native_call):
+    def run(self, iteration, stream, down, dh, native_call, *, scores=None):
         combine = down.intra_node_combine
         inter = combine.inter_node_combine
         exchange = down.return_exchange
@@ -59,12 +59,12 @@ class InputGradient:
                 launch()
             self.gemm_done.record(stream)
             with self.torch.cuda.nvtx.range("meon/backward/intra_node_combine"):
-                combine.launch()
+                combine.launch(scores=scores is not None)
             # Both GPU streams are now running. The calling thread progresses the
             # existing reverse QPs while the GPU reduces completed column groups.
             native_call("finish_backward_returns", iteration)
             with self.torch.cuda.nvtx.range("meon/backward/inter_node_combine"):
-                inter.run(local_finished=combine.finished, output=self.output)
+                inter.run(local_finished=combine.finished, output=self.output, scores=scores)
             if exchange.needs_return_counts:
                 exchange.finish_iteration(f"backward-{iteration}")
             combine.finish()

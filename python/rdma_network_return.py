@@ -31,6 +31,7 @@ class NetworkReturn:
         descriptors = []
         self.dynamic = getattr(combine, "dynamic_capacity", None) is not None
         self.receive_storage = {}
+        self.receive_scores = {}
         for peer in combine.nodes:
             if peer == exchange.node:
                 continue
@@ -41,8 +42,14 @@ class NetworkReturn:
             if not defer_routes:
                 exchange.require(query(exchange.handle, peer, ctypes.byref(rows)))
             capacity = combine.dynamic_capacity if self.dynamic else rows.value
-            storage = torch.empty(max(1, capacity * combine.width), dtype=source.dtype,
-                                  device=combine.device)
+            if getattr(exchange, "score_enabled", False):
+                from meon.score_gradients import ScoreReturnStorage
+                backing = ScoreReturnStorage(torch, source, 1, capacity, combine.width)
+                storage = backing.storage[0]
+                self.receive_scores[peer] = backing.scores[0]
+            else:
+                storage = torch.empty(max(1, capacity * combine.width), dtype=source.dtype,
+                                      device=combine.device)
             self.receive_storage[peer] = storage
             destination = storage[:rows.value * combine.width].view(
                 combine.width // combine.tile, rows.value, combine.tile)

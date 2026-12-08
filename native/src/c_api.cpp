@@ -1127,6 +1127,16 @@ extern "C" int rdma_proxy_get_rdma_return_receive_rows(
     } catch (...) { return record_current_exception(); }
 }
 
+extern "C" int rdma_proxy_enable_score_returns(RdmaProxyHandle* handle) {
+    clear_error();
+    try {
+        if (!handle || !handle->initialized || handle->shut_down)
+            throw std::runtime_error("invalid score return setup");
+        handle->proxy.enable_score_returns();
+        return 0;
+    } catch (...) { return record_current_exception(); }
+}
+
 extern "C" int rdma_proxy_configure_rdma_returns(
     RdmaProxyHandle* handle, const RdmaProxyNetworkReturnBuffer* buffers, uint64_t count,
     uint64_t width, uint64_t tile_n, uint64_t group_tiles, uint64_t element_bytes,

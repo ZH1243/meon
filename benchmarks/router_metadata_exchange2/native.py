@@ -36,10 +36,13 @@ class Proxy:
     def __init__(self, library, rank, device, tokens, shm_name, timeout, validate, core,
                  per_source_readback=False, metadata_barrier=False, batch_payload_copy=False,
                  nodes=1, node=0, d2h_after_local_staging=False, local_staging_after_d2h=False,
-                 receiver_kernel=False, receiver_overlap_exchange=False, weights=None):
+                 receiver_kernel=False, receiver_overlap_exchange=False, weights=None, expert_slots=None):
         self.experts_per_gpu = 128 // (nodes * 8)
         self.nodes = nodes
         self.tokens = tokens
+        if expert_slots is not None and weights is None:
+            raise ValueError("expert slots require weighted expert records")
+        self.expert_slots = expert_slots
         self.weights = weights  # The exchange and captured graph borrow both device allocations.
         self.lib = C.CDLL(str(library))  # CDLL releases the GIL in native calls.
         self.handle = C.c_void_p()
@@ -96,12 +99,14 @@ class Proxy:
         create = self.lib.rme2_create
         weight_addresses = ()
         if weights is not None:
-            create = getattr(self.lib, "rme2_create_weighted", None)
+            symbol = "rme2_create_with_score_slots" if expert_slots is not None else "rme2_create_weighted"
+            create = getattr(self.lib, symbol, None)
             if create is None:
                 raise RuntimeError("weighted routes require rebuilding librouter_metadata_exchange2")
-            create.argtypes = [*self.lib.rme2_create.argtypes[:-1], C.c_void_p, C.c_void_p, C.POINTER(C.c_void_p)]
+            buffers = (*weights, expert_slots) if expert_slots is not None else weights
+            create.argtypes = [*self.lib.rme2_create.argtypes[:-1], *([C.c_void_p] * len(buffers)), C.POINTER(C.c_void_p)]
             create.restype = C.c_int
-            weight_addresses = tuple(w.data_ptr() for w in weights)
+            weight_addresses = tuple(w.data_ptr() for w in buffers)
         self.check(create(rank, device, tokens, shm_name.encode(), timeout, int(validate), core,
                           int(per_source_readback), int(metadata_barrier), nodes, node,
                           *weight_addresses, C.byref(self.handle)))

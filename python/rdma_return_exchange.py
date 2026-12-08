@@ -134,6 +134,9 @@ class ReturnExchange:
         self.outputs = down.inputs.output_buffers()
         self.check_enabled = options.check_return_token_results
         self.return_maps = None
+        self.score_enabled = getattr(options, "score_returns", False)
+        self.score_bytes = down.score_storage.scores[0].numel() * 4 if self.score_enabled else 0
+        self.received_scores = {}
         self.received = {}
         self.received_valid_rows = {}
         self.rows_host = torch.empty(len(self.outputs), dtype=torch.int64, pin_memory=True)
@@ -164,6 +167,8 @@ class ReturnExchange:
                          options.rdma_return_chunk_bytes,
                          options.inter_node_combine, options.check_inter_node_combine,
                          os.environ.get("CUDA_VISIBLE_DEVICES")]
+            if self.score_enabled:
+                signature.append("fp32_score_returns_v1")
             trace_startup(f"configuration exchange: waiting for {self.world} local ranks")
             self.wakeups = _CompletionWakeups(self.control)
             settings = self.control.gather("configuration", {
@@ -183,10 +188,21 @@ class ReturnExchange:
                 self.wakeups = None
             self.settings = settings
             trace_startup(f"allocating {(self.world - 1) * len(nodes)} receive buffers")
+            if self.score_enabled:
+                from meon.score_gradients import ScoreReturnStorage
+                enable = library.rdma_proxy_enable_score_returns
+                enable.argtypes, enable.restype = [ctypes.c_void_p], ctypes.c_int
+                self.require(enable(handle))
             for peer in range(self.world):
                 if peer != rank:
                     for source_node in nodes:
-                        self.received[peer, source_node] = torch.empty_like(self.outputs[0])
+                        if self.score_enabled:
+                            buf = ScoreReturnStorage(torch, self.outputs[0], 1, down.combine_rows,
+                                                     down.up.x_buffers[0].shape[1])
+                            self.received[peer, source_node] = buf.payload.view_as(self.outputs[0])
+                            self.received_scores[peer, source_node] = buf.scores[0]
+                        else:
+                            self.received[peer, source_node] = torch.empty_like(self.outputs[0])
             allocations = {}
             trace_startup(f"exporting CUDA IPC allocations: receives={len(self.received)} "
                           f"validation_outputs={len(self.outputs) if self.check_enabled else 0}")
@@ -195,7 +211,7 @@ class ReturnExchange:
                 self.exports.append(exported)
                 allocations[f"{peer}:{source_node}"] = [
                     exported.handle_hex, exported.allocation_offset_bytes,
-                    tensor.numel() * tensor.element_size(),
+                    tensor.numel() * tensor.element_size() + self.score_bytes,
                 ]
             # Optional validation imports producing outputs to compare exact bytes.
             output_allocations = {}
@@ -219,8 +235,10 @@ class ReturnExchange:
                 trace_startup(f"opening CUDA IPC destination: peer={peer} source_node={source_node}")
                 destination = self.cuda.peer_pointer(entry[:2], device, settings[peer]["device"])
                 tensor = self.outputs[index]
-                capacity = min(entry[2], tensor.numel() * tensor.element_size())
-                copies.append(ReturnCopy(tensor.data_ptr(), destination, capacity, index, peer))
+                capacity = tensor.numel() * tensor.element_size() + self.score_bytes
+                if self.score_enabled and entry[2] != capacity:
+                    raise ValueError("peer return allocation size mismatch")
+                copies.append(ReturnCopy(tensor.data_ptr(), destination, min(entry[2], capacity), index, peer))
             configure = library.rdma_proxy_configure_return_copies
             configure.argtypes = [
                 ctypes.c_void_p, ctypes.POINTER(ReturnCopy), ctypes.c_uint64,
@@ -385,6 +403,8 @@ class ReturnExchange:
             self.exports.clear()
             self.outputs = ()
             self.received.clear()
+            if getattr(self, "score_enabled", False):
+                self.received_scores.clear()
             self.received_valid_rows.clear()
         except BaseException:
             _failed_exchanges.append(self)

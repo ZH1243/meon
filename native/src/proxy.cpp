@@ -1829,6 +1829,14 @@ bool Proxy::return_notifications_complete(uint64_t iteration) const {
     return return_group_progress_.publication_complete();
 }
 
+void Proxy::enable_score_returns() {
+    if (!initialized_ || iteration_prepared_ || return_copies_configured_ || rdma_returns_ ||
+        !config_.router_dynamic_routing_enabled || !config_.router_backward_combine_enabled ||
+        config_.router_top_k != 8)
+        throw std::runtime_error("score returns require idle dynamic top-8 backward setup");
+    score_row_bytes_ = config_.router_top_k * sizeof(float);
+}
+
 void Proxy::configure_return_copies(
     const RdmaProxyReturnCopy* copies, std::size_t count, const int64_t* rows,
     std::size_t row_count, std::size_t width, std::size_t tile,
@@ -1865,7 +1873,7 @@ void Proxy::configure_return_copies(
     down_ready_trace_.configure_returns(copies, count, rows, row_count, width,
                                        tile, group_tiles, element_bytes, per_group, down_done,
                                        config_.local_gpu_index,
-                                       std::move(completed), std::move(start_ready));
+                                       std::move(completed), std::move(start_ready), score_row_bytes_);
     if (config_.nvlink_return_local_batch_sync_enabled)
         configure_local_nvlink_return_batch_sync(
             return_notification_groups_, width, tile, group_tiles, element_bytes);

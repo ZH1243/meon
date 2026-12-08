@@ -19,9 +19,9 @@ public:
                  std::size_t element_bytes, bool per_group, uintptr_t down_done,
                  int local_gpu_index,
                  std::function<void(int)> group_completed = {},
-                 std::function<bool(int)> group_start_ready = {});
+                 std::function<bool(int)> group_start_ready = {}, std::size_t score_row_bytes = 0);
     ~ReturnCopies();
-    void reset();
+    void reset(bool backward = false);
     void arm();
     bool poll(int ready);
     void drain();
@@ -32,6 +32,8 @@ private:
     bool mock_, per_group_, armed_{false};
     const int64_t* rows_;
     std::size_t width_, tile_, group_tiles_, element_bytes_;
+    std::size_t score_row_bytes_;
+    bool backward_{false};
     uintptr_t down_done_;
     void* stream_{nullptr};
     std::map<int, std::vector<RdmaProxyReturnCopy>> peers_;

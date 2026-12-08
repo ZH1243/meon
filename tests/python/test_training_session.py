@@ -1,3 +1,4 @@
+import ctypes
 import contextlib
 import os
 from pathlib import Path
@@ -179,8 +180,37 @@ class SessionTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class ScoreGradientTests(unittest.TestCase):
+    def pack(self, table, partials, slot_lists, compact_rows, capacity):
+        from benchmark_metadata_backend import BenchmarkSource
+        from meon.score_gradients import ScoreReturnStorage, packed_score_slots, scatter_score_gradients
+
+        storage = ScoreReturnStorage(torch, torch.empty(0, dtype=torch.bfloat16), len(slot_lists), capacity, 16)
+        up = SimpleNamespace(work_table=table, source_pairs=[(n, 0) for n in range(len(slot_lists))])
+        bases = torch.tensor([buf.data_ptr() for buf in storage.payload])
+        down = SimpleNamespace(routes=len(partials), score_storage=storage, score_bases=bases, combine_n_groups=1,
+                               weights=storage.payload, combine_tile_n=8)
+        records = []
+        for slots in slot_lists:
+            buf = (ctypes.c_int32 * (2 * len(slots) + (len(slots) + 3) // 4))()
+            ctypes.memmove(ctypes.addressof(buf) + 8 * len(slots), bytes(slots), len(slots))
+            records.append(BenchmarkSource(indices=buf, count=len(slots)))
+        metadata = SimpleNamespace(route_view_buffers=(records,), config=SimpleNamespace(num_gpus_per_node=1))
+        sources, slots = packed_score_slots(metadata, up, down)
+        addresses = bases[sources] + torch.tensor(compact_rows, dtype=torch.long) * 16
+        down.inputs = SimpleNamespace(scatter_row_addresses=addresses[:, None])
+        storage.scores.fill_(123.)
+        scatter_score_gradients(down, sources, slots, partials)
+        return storage.scores
+
+    def test_compact_score_row_has_independent_high_slots_and_zero_tails(self):
+        table = torch.tensor([[0, 0, 0, 1, 0, 1], [1, 0, 1, 2, 1, 1]])
+        partials = torch.tensor([[.125, -.25], [.5, 1.], [3., -1.]])
+        scores = self.pack(table, partials, [[7, 4], [7]], [1, 1, 1], 3)
+        expected = torch.zeros_like(scores)
+        expected[0, 1, 7], expected[0, 1, 4], expected[1, 1, 7] = -.125, 2., 1.5
+        torch.testing.assert_close(scores, expected, atol=0, rtol=0)
+
     def test_tile_partials_return_autograd_scores_at_zero_weight_and_empty_expert(self):
-        from meon.score_gradients import compute_score_gradients
 
         gen = torch.Generator().manual_seed(71)
         w = torch.randn(3, 5, 4, generator=gen)
@@ -195,23 +225,15 @@ class ScoreGradientTests(unittest.TestCase):
         tokens, experts = torch.tensor([1, 0, 1, 0]), torch.tensor([0, 0, 2, 2])
         products = a[tokens, experts] * torch.einsum("rd,rhd->rh", dy[tokens], w[experts])
         partials = torch.stack([tile.sum(1) for tile in products.split(2, dim=1)], dim=1)
-        dist = Mock()
-        dist.get_world_size.return_value = 1
-        dist.all_to_all_single.side_effect = lambda recv, send, **kwargs: recv.copy_(send)
-        plan = SimpleNamespace(x3=torch.tensor([1, 0]), node_offsets=torch.tensor([0, 2]),
-                               expert_offsets=torch.tensor([0, 2, 2, 4]))
-        meta = SimpleNamespace(r=ids, plan=plan, dist=dist, group=None, config=SimpleNamespace(num_gpus_per_node=1))
-        up = SimpleNamespace(work_table=torch.tensor([[2, 0, 2, 4], [0, 0, 0, 2]]), source_pairs=[(0, 0)])
-        down = SimpleNamespace(routes=4, weights=w, combine_n_groups=1)
-        actual = torch.empty_like(scores)
-        compute_score_gradients(meta, up, down, partials, actual)
+        table = torch.tensor([[2, 0, 2, 4], [0, 0, 0, 2]])
+        compact = self.pack(table, partials, [[0, 1, 1, 0]], [0, 1, 0, 1], 2)
+        actual = compact[0, [1, 0], :2]
         torch.testing.assert_close(actual, expected)
         self.assertNotEqual(actual[0, 0].item(), 0.)
 
     @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
     def test_scores_return_to_original_slots_across_gloo(self):
         import torch.distributed as dist
-        from meon.score_gradients import compute_score_gradients
         dist.init_process_group("gloo")
         self.addCleanup(dist.destroy_process_group)
         rank = dist.get_rank()
@@ -231,7 +253,8 @@ class ScoreGradientTests(unittest.TestCase):
                     x3[source][node] = [i for i in order if (ids[source, i] // 2 == node).any()]
             source_order = [1, 0]
             cursors = [0, 0]
-            table, partials = [], []
+            table, partials, compact_rows = [], [], []
+            slot_lists = [[], []]
             for expert in range(rank * 2, rank * 2 + 2):
                 for i in (expert % 2, 1 - expert % 2):
                     source = source_order[i]
@@ -239,22 +262,23 @@ class ScoreGradientTests(unittest.TestCase):
                     for token in x3[source][rank]:
                         if (ids[source, token] == expert).any():
                             product = a[source, token, expert] * (w[expert] @ dy[source, token])
+                            slot_lists[source].append(ids[source, token].tolist().index(expert))
+                            compact_rows.append(x3[source][rank].index(token))
                             partials.append(torch.stack([cols.sum() for cols in product.split(2)]))
                             cursors[i] += 1
                     if cursors != start:
                         table.append([expert % 2, 0, start[0], cursors[0], start[1], cursors[1]])
-            received = torch.empty_like(ids[rank], dtype=torch.float32)
-            plan = SimpleNamespace(x3=torch.tensor(x3[rank][0] + x3[rank][1], dtype=torch.int32),
-                node_offsets=torch.tensor([0, len(x3[rank][0]), sum(map(len, x3[rank]))]),
-                expert_offsets=torch.cat((torch.zeros(1, dtype=torch.int64),
-                    ids[rank].flatten().bincount(minlength=4).cumsum(0))))
-            meta = SimpleNamespace(r=ids[rank], plan=plan, dist=dist, group=dist.group.WORLD,
-                                   config=SimpleNamespace(num_gpus_per_node=1))
-            up = SimpleNamespace(work_table=torch.tensor(table, dtype=torch.int32).reshape(-1, 6),
-                                 source_pairs=[(s, 0) for s in source_order])
-            down = SimpleNamespace(routes=len(partials), weights=w[2*rank:2*rank+2], combine_n_groups=1)
+            # Our two logical source buffers are in reversed order in the work table.
+            table = torch.tensor(table, dtype=torch.int32).reshape(-1, 6)
             packed = torch.stack(partials) if partials else a.new_empty((0, (h + 1) // 2))
-            compute_score_gradients(meta, up, down, packed, received)
+            compact = self.pack(table, packed, [slot_lists[s] for s in source_order], compact_rows, t)
+            # CPU stand-in for the fused token-order combines, using the independent x3 maps.
+            result = a.new_zeros(2, t, 2)
+            for i, source in enumerate(source_order):
+                tokens = x3[source][rank]
+                result[source, tokens] = compact[i, :len(tokens), :2]
+            dist.all_reduce(result)
+            received = result[rank]
             scores = torch.rand(t, 2, generator=g)
             scores[0, 0] = 0.
             scores.requires_grad_()

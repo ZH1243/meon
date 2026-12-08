@@ -215,6 +215,8 @@ class BackwardActivation:
                 self.send.normal_(generator=self.generator)
             else:
                 self.input_grad.output, self.weight_grads.dw1, self.weight_grads.dw2, ds = outputs
+                from meon.score_gradients import packed_score_slots
+                score_positions = packed_score_slots(self.metadata, self.up, down)
                 self.input_grad.refresh_weights(self.up.weights)
                 self.send.copy_(grad_output)
             self.metadata.staging.launch(stream)
@@ -222,13 +224,14 @@ class BackwardActivation:
             # Only a completed dispatch releases the registered send buffer for restoration.
             elapsed_ms = _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call)
             try:
+                if grad_output is not None:
+                    from meon.score_gradients import scatter_score_gradients
+                    with torch.cuda.nvtx.range("meon/backward/score_grad"):
+                        scatter_score_gradients(down, *score_positions, self.score_partials[:down.routes])
                 self.weight_grads.launch(self.up, down, packed_x, self.dh, self.weighted_a)
                 with torch.cuda.nvtx.range("meon/backward/up_act_grad_combine"):
-                    dx_times = self.input_grad.run(iteration, stream, down, self.dh, native_call)
-                if grad_output is not None:
-                    from meon.score_gradients import compute_score_gradients
-                    with torch.inference_mode(False), torch.no_grad(), torch.cuda.nvtx.range("meon/backward/score_grad"):
-                        compute_score_gradients(self.metadata, self.up, down, self.score_partials[:down.routes], ds)
+                    dx_times = self.input_grad.run(iteration, stream, down, self.dh, native_call,
+                                                   scores=ds if grad_output is not None else None)
                 if validate:
                     source_orders = check_gradient_payload(torch, self.metadata, self.up, self.send)
                     if down.routes:

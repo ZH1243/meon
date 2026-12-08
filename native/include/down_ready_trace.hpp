@@ -26,7 +26,7 @@ public:
                            std::size_t tile, std::size_t group_tiles, std::size_t element_bytes,
                            bool per_group, uintptr_t down_done, int local_gpu_index,
                            std::function<void(uint64_t, int)> group_completed = {},
-                           std::function<bool(uint64_t, int)> group_start_ready = {});
+                           std::function<bool(uint64_t, int)> group_start_ready = {}, std::size_t score_row_bytes = 0);
     void arm_returns(uint64_t iteration);
     void drain_returns();
 

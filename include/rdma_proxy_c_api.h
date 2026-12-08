@@ -626,6 +626,10 @@ typedef struct RdmaProxyNetworkReturnBuffer {
 } RdmaProxyNetworkReturnBuffer;
 RDMA_PROXY_C_API int rdma_proxy_get_rdma_return_receive_rows(
     RdmaProxyHandle* handle, int32_t peer, uint64_t* rows);
+/* Opt in before configuring return copies/MRs. Each backing allocation then
+ * includes a trailing [token_capacity, top_k] FP32 backward score buffer. */
+RDMA_PROXY_C_API int rdma_proxy_enable_score_returns(RdmaProxyHandle* handle);
+
 /* In dynamic mode both descriptor row fields are the registered capacity
  * (num_tokens); buffer addresses stay fixed. Current routing supplies the
  * valid send/receive lengths and the packed tile strides per iteration. */

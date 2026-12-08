@@ -71,6 +71,30 @@ void exercise(bool tiled, bool streaming) {
     trace.drain_returns();
 }
 
+void score_group_zero() {
+    constexpr int rows = 3, width = 16, capacity = rows * (width * 2 + 32);
+    std::array<unsigned char, capacity> src{}, dst{};
+    src.fill(13);
+    int64_t live = 2;
+    RdmaProxyReturnCopy copy{reinterpret_cast<uintptr_t>(src.data()), reinterpret_cast<uintptr_t>(dst.data()),
+                             capacity, 0, 1};
+    rdma_proxy::ReturnCopies copies(0, true, 2, &copy, 1, &live, 1, width, 8, 1, 2, true, 0, 0, {}, {}, 32);
+    for (bool backward : {false, true, false, true}) {
+        dst.fill(0);
+        copies.reset(backward);
+        copies.arm();
+        require(!copies.poll(1));
+        for (int i = 0; i < capacity; ++i) {
+            const bool score = i >= rows * width * 2 && i < rows * width * 2 + live * 32;
+            require(dst[i] == ((i < live * 16 || (backward && score)) ? 13 : 0));
+        }
+        // No later group may touch the score payload.
+        dst[rows * width * 2] = 42;
+        require(copies.poll(2));
+        require(dst[rows * width * 2] == 42);
+    }
+}
+
 void jumps_and_bounds() {
     std::array<unsigned char, 32> src{}, dst{};
     for (int i = 0; i < 32; ++i) src[i] = i + 1;
@@ -258,6 +282,7 @@ int main() {
         exercise(false, false);
         exercise(true, false);
         exercise(true, true);
+        score_group_zero();
         jumps_and_bounds();
         gated_groups();
         invalid_local_rank();

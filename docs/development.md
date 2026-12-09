@@ -2228,14 +2228,28 @@ for rank in sorted(off):
 PY
 ```
 
-**Report 11 baseline.** The downloaded capture contains five iterations on eight H800s. The live repack counts exclude eight warmup repacks. Times are medians of per-rank GPU intervals in milliseconds.
+**H800 reports 11 and 12.** The operator reported that the cold-compiled `h800-warmup` fused-kernel regression and the three-iteration, two-node dense autograd check above passed with shared W1. The full-size captures cover the same eight physical GPUs on node 0 of the two-node run, five steps at 8,192 tokens per rank, D=7168 and I=2048. The logged route counts match for all 40 rank-iterations. Report 12 records `--backward-dx-use-forward-w1` on the launch command.
 
-| Captured rank-iterations | W1 repacks | W1 repack | Fused dX kernel | dX start to final combine end | Backward input gather start to final combine end |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| All 40 | 40 | 0.661 | 7.751 | 9.876 | 28.165 |
-| Steps 1–4, 32 | 32 | 0.664 | 7.751 | 9.790 | 28.071 |
+Report 11 contains eight warmup W1 repacks and 40 live repacks. Report 12 contains zero of each, including zero BF16 copy kernels with the original launch dimensions anywhere in the capture. Each run has one fused dX GEMM per rank-iteration with 124 CTAs of 384 threads.
 
-Compare `dx_kernel_ms` and `pack_to_final_ms` across report 11 and both new captures. The latter includes the repack, dispatch, weight gradients and returns. On the new captures, `api_to_final_ms` also includes admission and collective agreement before the input gather. Compare both the all-step and steady-step medians. Report 11 has no PyTorch allocator peak. The paired H800 runs supply the peak delta and elapsed-time effect.
+| Median duration per rank (ms) | Report 11 packed, all 40 | Report 12 shared, all 40 | Packed, steps 1–4 (32) | Shared, steps 1–4 (32) |
+| --- | ---: | ---: | ---: | ---: |
+| W1 repack time per iteration | 0.661 | 0 | 0.664 | 0 |
+| Fused dX kernel | 7.751 | 7.752 | 7.751 | 7.752 |
+| dX kernel start to final combine end | 9.876 | 9.784 | 9.790 | 9.743 |
+| Backward input gather start to final combine end | 28.165 | 27.464 | 28.071 | 27.340 |
+| Host return from launching `grad_output` generation to final combine end | 35.744 | 33.723 | 34.735 | 33.942 |
+| `backward_pass` NVTX entry to final combine end | — | 33.706 | — | 33.928 |
+
+Across steps 1–4 the input-gather-to-final interval fell by 0.731 ms (2.61%). It includes the packed-path copy, dispatch, weight gradients and returns. The broader interval fell by 0.793 ms (2.28%). Its start is the CUDA runtime return from the example's `randn_like(output)` launch immediately before `backward_pass`. In report 12 that return preceded the API range by 11–25 µs across all 40 samples. Report 11 predates the API range. The first step and time spent entering backward also affect the five-step medians.
+
+The packed W1 allocation at this shape is 469,762,048 bytes (448 MiB) per GPU. Both captures had CUDA memory-usage tracing disabled and neither embedded stdout contains `peak_allocated_bytes`. The full-training PyTorch peak delta is still unmeasured. To collect it, reuse the original H800 training defaults and the `launch` array on both nodes. These two runs only need the rank logs. Use the peak comparison command above with their output directory.
+
+```bash
+dx_profiles=$(mktemp -d "$PWD/dx-peaks.XXXXXX")
+"${launch[@]}" --report-peak-memory --no-backward-dx-use-forward-w1 2>&1 | tee "$dx_profiles/off-node$NODE_RANK.log"
+"${launch[@]}" --report-peak-memory --backward-dx-use-forward-w1 2>&1 | tee "$dx_profiles/on-node$NODE_RANK.log"
+```
 
 **Mac verification.** The local runs used an Apple M1 Max, macOS 15.6.1 arm64, Python 3.9.12 and CPU PyTorch 1.13.1. Run these commands from the meon root with the Debug mock build.
 
@@ -2254,12 +2268,15 @@ torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=299
 torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29962 --module unittest -v \
   test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
 trace_dir=$(mktemp -d)
-"/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys" export --type sqlite \
-    --output="$trace_dir/baseline.sqlite" ~/Downloads/*_ds_fused_11.nsys-rep
-python3 -B scripts/backward_dx_profile.py "$trace_dir/baseline.sqlite" --expect-repacks=1
+for id in 11 12; do
+    "/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys" export --type sqlite \
+        --output="$trace_dir/report$id.sqlite" "$HOME"/Downloads/*_ds_fused_"$id".nsys-rep
+done
+python3 -B scripts/backward_dx_profile.py "$trace_dir/report11.sqlite" --expect-repacks=1
+python3 -B scripts/backward_dx_profile.py "$trace_dir/report12.sqlite" --expect-repacks=0
 ```
 
-The Debug native suite passed 49 tests and skipped eight CUDA cases. The meon Python suite passed 206 tests and skipped 14. Both two-rank Gloo regressions passed on both ranks in separate loopback sessions. The QuACK host regression reproduced the warmup assertion on `9a86669` and passed with the fix. It runs the Python FFI builder, SM90 constructor and gate/up stride transform with stand-ins for CuTe host primitives. The seven GPU cases require Hopper and were skipped on the Mac. Nsight Systems 2026.6.1 exported the baseline used in the table.
+The Debug native suite passed 49 tests and skipped eight CUDA cases. The meon Python suite passed 207 tests and skipped 14. Both two-rank Gloo regressions passed on both ranks in separate loopback sessions. The QuACK host regression reproduced the warmup assertion on `9a86669` and passed with the fix. It runs the Python FFI builder, SM90 constructor and gate/up stride transform with stand-ins for CuTe host primitives. The seven GPU cases require Hopper and were skipped on the Mac. Nsight Systems 2026.6.1 exported reports 11 and 12. The trace checker accepted each capture with its recorded repack count and rejected each with the opposite count.
 
 The following CPU tensor check measured allocation and copy operations at the full H800 W1 shape. With the packed path, construction and one training refresh allocated 469,762,048 bytes and issued two `aten::copy_` operations. With shared W1 both counts were zero. The caller's source and output exist before measurement. CUDA events and NVTX ranges are stubbed for this host check.
 

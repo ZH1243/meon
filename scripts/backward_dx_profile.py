@@ -7,6 +7,31 @@ import sqlite3
 from statistics import median
 
 
+def grad_output_launch_ends(db):
+    # run_meon.py calls randn_like(output) after forward returns, immediately before
+    # backward_pass. Report 11 predates the NVTX range around that call. Match the
+    # unique BF16 normal launch between two combines on this GPU in this process.
+    rows = db.execute("""
+        WITH combines AS (
+            SELECT k.deviceId, k.globalPid, k.start, k.end,
+                   lag(k.end) OVER (PARTITION BY k.deviceId, k.globalPid ORDER BY k.start) AS prev_end
+            FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id = k.shortName
+            WHERE s.value LIKE '%RegisterInterNodeKernel%'
+        ), normals AS (
+            SELECT k.deviceId, k.globalPid, r.start AS launch_start, r.end AS launch_end
+            FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id = k.demangledName
+            JOIN CUPTI_ACTIVITY_KIND_RUNTIME r ON r.correlationId = k.correlationId
+                AND k.globalPid = (r.globalTid & ~0xffffff)
+            WHERE s.value LIKE '%normal_and_transform<c10::BFloat16%'
+        )
+        SELECT c.deviceId, c.globalPid, c.end, min(n.launch_end)
+        FROM combines c JOIN normals n USING (deviceId, globalPid)
+        WHERE n.launch_start >= c.prev_end AND n.launch_end <= c.start
+        GROUP BY c.deviceId, c.globalPid, c.end HAVING count(*) = 1
+    """)
+    return {(device, pid, end): launch_end for device, pid, end, launch_end in rows}
+
+
 def measure(db, expected_repacks):
     # NVTX encloses the CPU launch. The GPU can finish outside that range.
     tagged = db.execute("""
@@ -52,6 +77,7 @@ def measure(db, expected_repacks):
     """):
         api[pid].append((start, end))
 
+    grad_launches = grad_output_launch_ends(db)
     samples = []
     warmup_copies = 0
     for (device, pid), events in sorted(ranks.items()):
@@ -83,13 +109,18 @@ def measure(db, expected_repacks):
                 if not start <= pack[0] <= final[1] <= end:
                     raise ValueError(f"GPU {device} step {step} outside backward API range")
                 row["api_to_final_ms"] = (final[1] - start) / 1e6
+            grad_end = grad_launches.get((device, pid, final[1]))
+            entry = api[pid][step][0] if api[pid] else pack[0]
+            if grad_end is not None and grad_end <= entry:
+                row["grad_output_launch_to_final_ms"] = (final[1] - grad_end) / 1e6
             samples.append(row)
     if not samples:
         raise ValueError("no training steps found in the CUDA/NVTX capture")
     print(f"GPUs={len(ranks)} warmup_repacks={warmup_copies}")
     for name, rows in [("all", samples), ("steps_after_0", [r for r in samples if r["step"]])]:
         if rows:
-            timings = " ".join(f"{k}={median(r[k] for r in rows):.3f}" for k in rows[0] if k.endswith("_ms"))
+            fields = [k for k in rows[0] if k.endswith("_ms") and all(k in r for r in rows)]
+            timings = " ".join(f"{k}={median(r[k] for r in rows):.3f}" for k in fields)
             print(f"{name} rank_iterations={len(rows)} repacks={sum(r['repacks'] for r in rows)} {timings}")
 
 

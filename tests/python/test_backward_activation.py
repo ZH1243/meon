@@ -3,6 +3,7 @@ import argparse
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 import os
 from pathlib import Path
 import sys
@@ -385,6 +386,8 @@ class BackwardActivationTests(unittest.TestCase):
             combine.inter_node_combine.run.assert_not_called()
 
     def test_input_gradient_binds_current_wave_and_scatter_storage(self):
+        from rdma_proxy_worker import DownProjectionRunner
+
         @dataclass
         class Inputs:
             X: object
@@ -398,25 +401,40 @@ class BackwardActivationTests(unittest.TestCase):
 
         kernel = Mock()
         opts = SimpleNamespace(for_routes=lambda routes: SimpleNamespace(routes=routes, hidden=16))
-        weights = interleaved_input_weights(torch.randn(2, 32, 64).mT)
-        for count in (4, 2, 0, 3):
-            dh = torch.empty(count, 32)
-            inputs = Inputs(*(object() for _ in range(8)))
-            down = SimpleNamespace(inputs=inputs, routes=count, kernel_options=opts, launch_gemm=Mock())
-            with patch.dict(sys.modules, {"run": SimpleNamespace(hopper_pregather_gemm=kernel)}):
-                launch = bind_input_gradient(down, dh, weights)
-            if not count:
-                self.assertIs(launch, down.launch_gemm)
-                continue
-            args, bound = kernel.make_launch.call_args.args
-            self.assertEqual((args.routes, args.hidden), dh.shape)
-            self.assertIs(bound.X, dh)
-            self.assertIs(bound.A, dh)
-            self.assertIs(bound.W_up, weights)
-            self.assertIsNone(bound.route_weights)
-            self.assertIsNotNone(inputs.route_weights)
-            for name in ("gather_work_table", "scatter_row_addresses", "wave_store_workspace", "wave_ready_host_address"):
-                self.assertIs(getattr(bound, name), getattr(inputs, name))
+        up = SimpleNamespace(weights=torch.randn(2, 32, 64).mT)
+        for packed in (interleaved_input_weights(up.weights), None):
+            for count in (4, 2, 0, 3):
+                dh = torch.empty(count, 32)
+                inputs = Inputs(*(object() for _ in range(8)))
+                down = SimpleNamespace(up=up, inputs=inputs, routes=count, kernel_options=opts)
+                if not count:
+                    inputs.groups, inputs.ready_groups = 3, torch.zeros(1, dtype=torch.int32)
+                    down.publish_empty_down = None
+                    down.launch_gemm = partial(DownProjectionRunner._complete_empty_down, down)
+                kernel.reset_mock()
+                with patch.dict(sys.modules, {"run": SimpleNamespace(hopper_pregather_gemm=kernel)}):
+                    launch = bind_input_gradient(down, dh, packed)
+                if not count:
+                    kernel.make_launch.assert_not_called()
+                    self.assertIs(launch, down.launch_gemm)
+                    launch()
+                    self.assertEqual(inputs.ready_groups.item(), 3)
+                    continue
+                args, bound = kernel.make_launch.call_args.args
+                self.assertEqual((args.routes, args.hidden), dh.shape)
+                self.assertIs(bound.X, dh)
+                self.assertIs(bound.A, dh)
+                if packed is None:
+                    self.assertEqual(kernel.make_launch.call_args.kwargs, {"interleave_b_k": True})
+                    self.assertEqual(bound.W_up.data_ptr(), up.weights.data_ptr())
+                    self.assertEqual(bound.W_up.stride(), up.weights.mT.stride())
+                else:
+                    self.assertFalse(kernel.make_launch.call_args.kwargs)
+                    self.assertIs(bound.W_up, packed)
+                self.assertIsNone(bound.route_weights)
+                self.assertIsNotNone(inputs.route_weights)
+                for name in ("gather_work_table", "scatter_row_addresses", "wave_store_workspace", "wave_ready_host_address"):
+                    self.assertIs(getattr(bound, name), getattr(inputs, name))
 
     @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
     def test_input_gradient_reference_across_gloo_ranks(self):
@@ -474,25 +492,46 @@ class HopperBackwardTests(unittest.TestCase):
         # An accidental second route-weight multiplication would zero all of dX.
         inputs = pregather.prepare_grouped_inputs(args, a, w2, counts, output_buffers=outputs,
                     scatter_mapping=mapping, route_weights=torch.zeros(routes, device="cuda"))
-        down = SimpleNamespace(routes=routes, inputs=inputs, kernel_options=SimpleNamespace(
+        down = SimpleNamespace(up=SimpleNamespace(weights=w1), routes=routes, inputs=inputs, kernel_options=SimpleNamespace(
             for_routes=lambda n: argparse.Namespace(**vars(args))))
-        launch = bind_input_gradient(down, dh, interleaved_input_weights(w1))
-        for scale in (1., -1.):
-            for out in outputs:
-                out.zero_()
-            dh.mul_(scale)
-            launch()
-            self.assertEqual(inputs.ready_groups.item(), hidden // tile)
-            expected = torch.zeros((2 * tokens, hidden), dtype=torch.float32, device="cuda")
-            for expert, lo, hi in [(0, 0, counts[0]), (2, counts[0], routes)]:
-                grad = dh[lo:hi].float()
-                gates, ups = w1[expert].float().chunk(2, dim=1)
-                contrib = grad[:, ::2] @ gates.T + grad[:, 1::2] @ ups.T
-                expected.index_add_(0, mapping[lo:hi, 0] * tokens + mapping[lo:hi, 1], contrib)
-            from projection_validation import _assert_values
-            for src, out in enumerate(outputs):
-                actual = out.view(-1, tokens, tile).transpose(0, 1).reshape(tokens, hidden)
-                _assert_values(torch, actual, expected.view(2, tokens, hidden)[src], "scattered dX", reduction=True)
+        from projection_validation import _assert_values
+        dx = a.new_empty((tokens, hidden))
+        for use_forward in (False, True):
+            down.up.weights = w1.clone()
+            torch.cuda.reset_peak_memory_stats()
+            before = torch.cuda.memory_allocated()
+            stage = InputGradient(torch, down.up.weights, dx, dx, use_forward_w1=use_forward)
+            allocated = torch.cuda.max_memory_allocated() - before
+            if use_forward:
+                self.assertEqual(allocated, 0)
+            else:
+                self.assertGreaterEqual(allocated, w1.numel() * w1.element_size())
+            for step in range(3):
+                if step == 1:
+                    down.up.weights[:, :, activation:].mul_(-2)
+                elif step == 2:
+                    down.up.weights = -down.up.weights
+                torch.cuda.reset_peak_memory_stats()
+                before = torch.cuda.memory_allocated()
+                stage.refresh_weights(down.up.weights)
+                launch = bind_input_gradient(down, dh, stage.weights)
+                if use_forward:
+                    self.assertEqual(torch.cuda.max_memory_allocated(), before)
+                for out in outputs:
+                    out.zero_()
+                inputs.wave_store_workspace.fill_(-1)
+                launch()
+                self.assertEqual(inputs.ready_groups.item(), hidden // tile)
+                expected = dx.new_zeros((2 * tokens, hidden), dtype=torch.float32)
+                for expert, lo, hi in [(0, 0, counts[0]), (2, counts[0], routes)]:
+                    grad = dh[lo:hi].float()
+                    gates, ups = down.up.weights[expert].float().chunk(2, dim=1)
+                    contrib = grad[:, ::2] @ gates.T + grad[:, 1::2] @ ups.T
+                    expected.index_add_(0, mapping[lo:hi, 0] * tokens + mapping[lo:hi, 1], contrib)
+                for src, out in enumerate(outputs):
+                    actual = out.view(-1, tokens, tile).transpose(0, 1).reshape(tokens, hidden)
+                    _assert_values(torch, actual, expected.view(2, tokens, hidden)[src], "scattered dX", reduction=True)
+            del launch, stage
 
     def test_prepared_forward_streams_activation_backward_and_runs_both_weight_gradients(self):
         root = Path(os.environ.get("QUACK_ROOT", Path(__file__).resolve().parents[3] / "quack_for_communication_overlap"))

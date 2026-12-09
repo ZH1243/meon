@@ -90,7 +90,7 @@ def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_ca
 class BackwardActivation:
     packed_x_storage = None
 
-    def __init__(self, torch, metadata, up, outputs=None):
+    def __init__(self, torch, metadata, up, outputs=None, *, dx_use_forward_w1=False):
         from quack.epilogue.library import dgated_mod
 
         self.torch = torch
@@ -109,6 +109,7 @@ class BackwardActivation:
         self.dh_storage = None
         self.weight_grads = None
         self.input_grad = None
+        self.dx_use_forward_w1 = dx_use_forward_w1
 
     def _prepare_gradients(self, down):
         outputs = getattr(self, "_initial_outputs", None)
@@ -117,7 +118,8 @@ class BackwardActivation:
                                                 outputs[1:3] if outputs is not None else None)
         if self.input_grad is None:
             self.input_grad = InputGradient(self.torch, self.up.weights, self.send,
-                                            outputs[0] if outputs is not None else None)
+                                            outputs[0] if outputs is not None else None,
+                                            use_forward_w1=self.dx_use_forward_w1)
         self._initial_outputs = None
 
     def _workspace(self, rows):
@@ -210,7 +212,8 @@ class BackwardActivation:
             rows, launch = self.bind(down)
             self._prepare_gradients(down)
             # Local staging overwrites part of the forward pool even before backward_start.
-            packed_x = self._pack_input(down.routes)
+            with torch.cuda.nvtx.range("meon/backward/pack_input"):
+                packed_x = self._pack_input(down.routes)
             batches = None
             if validate:
                 batches = reference_batches(torch, self.up, down)

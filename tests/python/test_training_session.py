@@ -20,6 +20,18 @@ except ImportError:
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_backward_dx_use_forward_w1_is_a_worker_option(self):
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        flag = "--backward-dx-use-forward-w1"
+        with patch.dict(os.environ, env):
+            for cli, overrides, expected in [
+                ([], {}, False), ([flag], {}, True), ([], {"backward_dx_use_forward_w1": True}, True),
+                ([flag], {"backward_dx_use_forward_w1": False}, False),
+            ]:
+                args, native, _ = resolve_config(cli, overrides)
+                self.assertEqual(args.backward_dx_use_forward_w1, expected)
+                self.assertFalse(any("backward_dx_use_forward_w1" in arg.replace("-", "_") for arg in native))
+
     def test_h800_profile_and_overrides_on_both_nodes(self):
         for rank in (0, 15):
             env = dict(RANK=str(rank), GROUP_RANK=str(rank // 8), LOCAL_RANK=str(rank % 8),
@@ -136,7 +148,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.closed, [True])
 
     def test_sliced_weights_and_optimizer_updates_reach_prepared_gemms(self):
-        from backward_input import InputGradient, interleaved_input_weights
+        from backward_input import InputGradient
         from rdma_proxy_worker import GroupedGemmRunner
 
         offset = torch.rand(self.w2.numel() + 1)[1:].view_as(self.w2)
@@ -153,15 +165,28 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(runner._prepared_launch)
         self.assertEqual(runner.transposed_weights.data_ptr(), replacement.data_ptr())
 
-        dx = InputGradient.__new__(InputGradient)
-        dx.weights = torch.empty_like(interleaved_input_weights(w1))
-        original = dx.weights.data_ptr()
-        for weight in (w1, replacement):
-            for _ in range(2):
-                weight.add_(1)
-                dx.refresh_weights(weight)
-                torch.testing.assert_close(dx.weights, interleaved_input_weights(weight))
-                self.assertEqual(original, dx.weights.data_ptr())
+        with patch.object(torch.cuda, "Event"), patch.object(torch.cuda.nvtx, "range",
+                                                            return_value=contextlib.nullcontext()) as repack:
+            for output in (None, self.x):  # Synthetic worker and library warmup.
+                for use_forward in (False, True):
+                    repack.reset_mock()
+                    dx = InputGradient(torch, w1, self.x, output, use_forward_w1=use_forward)
+                    packed = dx.weights
+                    self.assertEqual(packed is None, use_forward)
+                    for caller in (w1, replacement.contiguous()):
+                        for _ in range(2):
+                            caller[:, :, :3].add_(1)
+                            bound, _ = self.ep._weight_views(caller, self.w2)
+                            self.assertEqual(bound.data_ptr() == caller.data_ptr(), caller.mT.is_contiguous())
+                            runner.bind_weights(bound)
+                            dx.refresh_weights(runner.weights)
+                            self.assertIs(dx.weights, packed)
+                            if use_forward:
+                                repack.assert_not_called()
+                            else:
+                                self.assertNotEqual(packed.data_ptr(), bound.data_ptr())
+                                torch.testing.assert_close(packed[:, ::2], caller[:, :, :3].mT)
+                                torch.testing.assert_close(packed[:, 1::2], caller[:, :, 3:].mT)
 
     def test_peer_close_releases_the_live_route(self):
         out, ctx = self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)

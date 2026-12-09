@@ -2148,3 +2148,135 @@ OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discove
     --master_addr=127.0.0.1 --master_port=29945 --module unittest -v \
     test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks)
 ```
+
+### Forward W1 for dX on H800
+
+Use both updated working trees on each host. The implementation starts from meon `as_lib` at `38aa275` and QuACK `main` at `34a283c`. Run these Bash commands from the meon root in the existing Hopper training environment. [Two-node build and fabric setup](python-library.md#install-on-both-hosts)
+
+```bash
+export QUACK_ROOT="$(cd ../quack_for_communication_overlap && pwd)"
+export PYTHONPATH="$PWD/python:$PWD/tests/python:$QUACK_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+**Fused kernel, one H800.** The meon test runs packed and shared W1 through the actual pregather launcher with interleaved dH, an empty expert, duplicate destinations in two scatter buffers and three return groups. It checks the allocation at binding, updates one half of W1 in place, replaces W1 storage, and compares every compact dX entry with two dense FP32 projections. The QuACK test checks the low-level SM90 plan with exact BF16 sums, two return groups and invalid concat operands.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m unittest -v \
+  test_backward_activation.HopperBackwardTests.test_input_gradient_scatter_add_and_wave_publication
+(cd "$QUACK_ROOT" && CUDA_VISIBLE_DEVICES=0 python -m pytest -q \
+  tests/test_hopper_backward_gather.py::test_concat_b_k_scatter_reduction)
+```
+
+**Numerical check, both nodes.** Export `NODE_RANK=0` or `1`, `MASTER_ADDR` for node 0 and the other host's `PEER_HOST` in each shell. Start the same block on both. Three steps cover mixed routes, empty producer ranks, an in-place update and a differently strided replacement. The independent dense autograd check covers O, dX, dW1, dW2 and all eight score slots. D=1024 exercises two 512-column return groups.
+
+```bash
+set -eo pipefail
+launch=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
+        --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" examples/run_meon.py)
+for flag in --no-backward-dx-use-forward-w1 --backward-dx-use-forward-w1; do
+    "${launch[@]}" --check --num_iterations=3 --num_tokens=1024 \
+        --token_dimension=1024 --grouped-gemm-output-dimension=2048 "$flag"
+done
+```
+
+**Profile, both nodes.** Reuse `launch` in the same shells. The five-step example uses 8 experts per rank, 8,192 tokens, D=7168, I=2048 and BF16. Both runs explicitly use the four in-flight chunks per QP indicated by the report 11 filename. Node 0 captures the same eight GPUs. Each rank logs its PyTorch peak allocated bytes from before initialization through the last backward and optimizer update.
+
+```bash
+dx_profiles=$(mktemp -d "$PWD/dx-w1.XXXXXX")
+for mode in off on; do
+    flag=--no-backward-dx-use-forward-w1
+    if [[ $mode == on ]]; then flag=--backward-dx-use-forward-w1; fi
+    stem="$dx_profiles/$mode-node$NODE_RANK"
+    capture=()
+    if [[ $NODE_RANK == 0 ]]; then
+        capture=(nsys profile --trace=cuda,nvtx --cuda-graph-trace=graph --sample=none --cpuctxsw=none
+                 --gpu-metrics-devices=0 --gpu-metrics-frequency=10000 --output="$stem")
+    fi
+    "${capture[@]}" "${launch[@]}" --report-peak-memory --num_iterations=5 --num_tokens=8192 \
+        --token_dimension=7168 --grouped-gemm-output-dimension=2048 --max_in_flight_chunks_per_qp=4 \
+        "$flag" 2>&1 | tee "$stem.log"
+done
+```
+
+On node 0, export both captures. The checker requires one W1 repack in warmup and one per live rank-iteration for the packed path, and zero in both places for the shared path. It correlates the NVTX launch thread and CUDA correlation ID with the GPU kernel. It also checks for report 11's BF16 `direct_copy_kernel_cuda` with 458,752 blocks of 128 threads on the compute stream between input gather and dX. [Trace checker](../scripts/backward_dx_profile.py)
+
+```bash
+for mode in off on; do
+    stem="$dx_profiles/$mode-node0"
+    copies=1
+    if [[ $mode == on ]]; then copies=0; fi
+    nsys export --type sqlite --output="$stem.sqlite" "$stem.nsys-rep"
+    python scripts/backward_dx_profile.py "$stem.sqlite" --expect-repacks="$copies"
+done
+```
+
+On each node, compare the allocator high-water marks for the same rank. The isolated packed tensor occupies 469,762,048 bytes. The full training peak also includes the first gradients, route-dependent workspaces and optimizer tensors.
+
+```bash
+python - "$dx_profiles" "$NODE_RANK" <<'PY'
+from pathlib import Path
+import re, sys
+def peaks(mode):
+    log = (Path(sys.argv[1]) / f"{mode}-node{sys.argv[2]}.log").read_text()
+    return {int(rank): int(size) for rank, size in re.findall(r"rank=(\d+) peak_allocated_bytes=(\d+)", log)}
+off, on = peaks("off"), peaks("on")
+assert len(off) == 8 and off.keys() == on.keys()
+for rank in sorted(off):
+    print(f"rank={rank} off_bytes={off[rank]} on_bytes={on[rank]} saved_MiB={(off[rank]-on[rank])/2**20:.2f}")
+PY
+```
+
+**Report 11 baseline.** The downloaded capture contains five iterations on eight H800s. The live repack counts exclude eight warmup repacks. Times are medians of per-rank GPU intervals in milliseconds.
+
+| Captured rank-iterations | W1 repacks | W1 repack | Fused dX kernel | dX start to final combine end | Backward input gather start to final combine end |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All 40 | 40 | 0.661 | 7.751 | 9.876 | 28.165 |
+| Steps 1–4, 32 | 32 | 0.664 | 7.751 | 9.790 | 28.071 |
+
+Compare `dx_kernel_ms` and `pack_to_final_ms` across report 11 and both new captures. The latter includes the repack, dispatch, weight gradients and returns. On the new captures, `api_to_final_ms` also includes admission and collective agreement before the input gather. Compare both the all-step and steady-step medians. Report 11 has no PyTorch allocator peak. The paired H800 runs supply the peak delta and elapsed-time effect.
+
+**Mac verification.** The local runs used an Apple M1 Max, macOS 15.6.1 arm64, Python 3.9.12 and CPU PyTorch 1.13.1. Run these commands from the meon root with the Debug mock build.
+
+```bash
+export QUACK_ROOT="$(cd ../quack_for_communication_overlap && pwd)"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+"$py" -B -m unittest discover -s tests/python -q
+(cd "$QUACK_ROOT" && "$py" -B -m pytest --noconftest -p no:cacheprovider -q tests/test_hopper_backward_gather.py)
+export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29961 --module unittest -v \
+  test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29962 --module unittest -v \
+  test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
+trace_dir=$(mktemp -d)
+"/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys" export --type sqlite \
+    --output="$trace_dir/baseline.sqlite" ~/Downloads/*_ds_fused_11.nsys-rep
+python3 -B scripts/backward_dx_profile.py "$trace_dir/baseline.sqlite" --expect-repacks=1
+```
+
+The Debug native suite passed 49 tests and skipped eight CUDA cases. The meon Python suite passed 206 tests and skipped 14. Both two-rank Gloo regressions passed on both ranks in separate loopback sessions. The six QuACK cases require Hopper and were collected and skipped on the Mac. Nsight Systems 2026.6.1 exported the baseline used in the table.
+
+The following CPU tensor check measured allocation and copy operations at the full H800 W1 shape. With the packed path, construction and one training refresh allocated 469,762,048 bytes and issued two `aten::copy_` operations. With shared W1 both counts were zero. The caller's source and output exist before measurement. CUDA events and NVTX ranges are stubbed for this host check.
+
+```bash
+PYTHONPATH=python "$py" -B - <<'PY'
+import contextlib
+from unittest.mock import patch
+import torch
+from backward_input import InputGradient
+w1 = torch.zeros((8, 4096, 7168), dtype=torch.bfloat16).mT
+out = w1.new_empty((1, 7168))
+with patch.object(torch.cuda, "Event"), patch.object(torch.cuda.nvtx, "range", return_value=contextlib.nullcontext()):
+    for share in (False, True):
+        with torch.autograd.profiler.profile(profile_memory=True) as record:
+            dx = InputGradient(torch, w1, out, out, use_forward_w1=share)
+            dx.refresh_weights(w1)
+        size = sum(max(e.self_cpu_memory_usage, 0) for e in record.function_events)
+        copies = sum(e.name == "aten::copy_" for e in record.function_events)
+        assert (size, copies) == ((0, 0) if share else (w1.numel() * w1.element_size(), 2))
+        print(share, size, copies)
+        del dx
+PY
+```

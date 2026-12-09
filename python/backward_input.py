@@ -11,6 +11,7 @@ def interleaved_input_weights(w1):
 
 
 def bind_input_gradient(down, dh, weights):
+    """Bind this route's forward W1 when no backward weight buffer was allocated."""
     if not down.routes:
         # Empty producers still publish all groups and consume other GPUs' returns.
         return down.launch_gemm
@@ -20,14 +21,22 @@ def bind_input_gradient(down, dh, weights):
     args.hidden = dh.shape[1]
     # The forward and backward have identical packed M rows and output N columns.
     # dH already contains the router weight from the fused activation backward.
-    inputs = replace(down.inputs, X=dh, A=dh, W_up=weights, route_weights=None)
+    inputs = replace(down.inputs, X=dh, A=dh, W_up=down.up.weights.mT if weights is None else weights,
+                     route_weights=None)
+    if weights is None:
+        # make_launch transposes [E, 2I, D] back to N-major B[E, D, 2I].
+        # Its SM90 TMA descriptor then interleaves the gate/up halves along K.
+        return pregather.make_launch(args, inputs, interleave_b_k=True)
     return pregather.make_launch(args, inputs)
 
 
 class InputGradient:
-    def __init__(self, torch, w1, source, output=None):
+    def __init__(self, torch, w1, source, output=None, *, use_forward_w1=False):
         self.torch = torch
-        if output is None:
+        if use_forward_w1:
+            # Only the packed path owns weights between launches.
+            self.weights = None
+        elif output is None:
             self.weights = interleaved_input_weights(w1)
         else:
             experts, hidden, channels = w1.shape
@@ -39,9 +48,12 @@ class InputGradient:
 
     def refresh_weights(self, w1):
         """Refresh the fixed-address backward layout, including in-place optimizer updates."""
+        if self.weights is None:
+            return
         experts, hidden, channels = w1.shape
         pairs = self.weights.view(experts, channels // 2, 2, hidden)
-        pairs.copy_(w1.mT.unflatten(1, (2, channels // 2)).transpose(1, 2))
+        with self.torch.cuda.nvtx.range("meon/backward/repack_w1"):
+            pairs.copy_(w1.mT.unflatten(1, (2, channels // 2)).transpose(1, 2))
 
     def run(self, iteration, stream, down, dh, native_call, *, scores=None):
         combine = down.intra_node_combine

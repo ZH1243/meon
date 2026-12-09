@@ -2599,8 +2599,10 @@ def proxy_iterations(
         backward = None
         if backward_enabled:
             from backward_activation import BackwardActivation
-            backward = BackwardActivation(torch, benchmark_metadata, grouped_gemm,
-                                          **({"outputs": training.first_gradients} if training is not None else {}))
+            backward = BackwardActivation(
+                torch, benchmark_metadata, grouped_gemm,
+                outputs=training.first_gradients if training is not None else None,
+                dx_use_forward_w1=getattr(down_options, "backward_dx_use_forward_w1", False))
 
         def backward_call(name, iteration, *args):
             fn = getattr(library, "rdma_proxy_" + name)
@@ -3362,6 +3364,9 @@ def worker_parser(parser_class=argparse.ArgumentParser):
                         help="after forward combine and output reset, dispatch synthetic dO on the same "
                              "route and run the Hopper down-projection activation gradient followed "
                              "by both weight gradients and the up-projection input gradient with overlapped combine")
+    parser.add_argument("--backward-dx-use-forward-w1", action=argparse.BooleanOptionalAction, default=False,
+                        help="read forward W1 directly in the Hopper input-gradient GEMM "
+                             "(default: pack interleaved backward weights)")
     parser.add_argument("--benchmark-ready-up-gemm", action="store_true",
                         help="replay the final pooled iteration's ready work through both "
                              "up kernels and compare their outputs and timings")
@@ -3460,6 +3465,7 @@ def parse_worker_options(argv, parser):
         args.concurrent_kernel = False
         args.pooled_up_gemm = False
         args.benchmark_backward = False
+        args.backward_dx_use_forward_w1 = False
         args.benchmark_ready_up_gemm = False
         args.trace_up_launch = False
         args.prepared_up_gemm = False
@@ -3471,6 +3477,8 @@ def parse_worker_options(argv, parser):
             if name.startswith("expert_gemm_"):
                 setattr(args, name, parser.get_default(name))
     try:
+        if args.backward_dx_use_forward_w1 and not args.benchmark_backward:
+            raise ValueError("--backward-dx-use-forward-w1 requires --benchmark-backward")
         if args.benchmark_backward:
             if not (args.benchmark_metadata_exchange and args.pooled_up_gemm and args.inter_node_combine
                     and args.concurrent_kernel and args.grouped_gemm_activation == "swiglu"

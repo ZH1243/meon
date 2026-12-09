@@ -55,6 +55,8 @@ def check_step(x, ids, scores, w1, w2, grad_output, actual):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--check", action="store_true", help="compare O and all four gradients with dense autograd")
+    parser.add_argument("--report-peak-memory", action="store_true",
+                        help="print each rank's peak PyTorch allocated bytes across setup and training")
     options, worker_options = parser.parse_known_args()
     rank = int(os.environ["RANK"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
@@ -63,6 +65,8 @@ def main():
         dist.init_process_group("nccl")
         torch.backends.cuda.matmul.allow_tf32 = False
     try:
+        if options.report_peak_memory:
+            torch.cuda.reset_peak_memory_stats()
         with initialize_proxy(worker_options) as ep:
             e, d, h = ep.local_experts, ep.token_dimension, ep.intermediate_size
             kw = dict(device=ep.device, dtype=ep.dtype)
@@ -81,15 +85,20 @@ def main():
                     scores[:2, -1] = 0  # A zero forward contribution still has a score gradient.
                 output, ctx = ep.forward_pass(x, ids, scores, w1, w2)
                 grad_output = torch.randn_like(output)
-                dx, dw1, dw2, ds = ep.backward_pass(grad_output, ctx)
+                with torch.cuda.nvtx.range("meon/backward_pass"):
+                    dx, dw1, dw2, ds = ep.backward_pass(grad_output, ctx)
                 if options.check:
                     check_step(x, ids, scores, w1, w2, grad_output, (output, dx, dw1, dw2, ds))
                 w1.add_(dw1, alpha=-0.001)
                 w2.add_(dw2, alpha=-0.001)
                 if options.check and step == 1:
-                    w1, w2 = w1.clone(), w2.clone()
+                    # A distinct up half exposes stale storage after forward normalizes the new strides.
+                    w1, w2 = w1.contiguous(), w2.clone()
+                    w1[:, :, h:].neg_()
                 if rank == 0:
                     print(f"Completed step {step + 1}/{ep.num_iterations}, O={tuple(output.shape)}", flush=True)
+        if options.report_peak_memory:
+            print(f"rank={rank} peak_allocated_bytes={torch.cuda.max_memory_allocated()}", flush=True)
     finally:
         if options.check:
             dist.destroy_process_group()

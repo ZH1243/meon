@@ -2158,12 +2158,14 @@ export QUACK_ROOT="$(cd ../quack_for_communication_overlap && pwd)"
 export PYTHONPATH="$PWD/python:$PWD/tests/python:$QUACK_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-**Fused kernel, one H800.** The meon test runs packed and shared W1 through the actual pregather launcher with interleaved dH, an empty expert, duplicate destinations in two scatter buffers and three return groups. It checks the allocation at binding, updates one half of W1 in place, replaces W1 storage, and compares every compact dX entry with two dense FP32 projections. The QuACK test checks the low-level SM90 plan with exact BF16 sums, two return groups and invalid concat operands.
+**Fused kernel, one H800.** QuACK `9a86669` accepts the shared-W1 launch in its planner but fails during backward warmup at the `not concat_layout` assertion in `GemmSm90.__init__`. Use the checkout containing the constructor fix on both nodes and start new workers. The constructor accepts the B-only layout for the single-source, N-tile-major bulk reduction. The planner checks the forward W1 strides, scatter addresses and ready groups.
+
+The meon test runs packed and shared W1 through the pregather launcher with interleaved dH, an empty expert, duplicate destinations in two scatter buffers and three return groups. It checks the allocation at binding, updates one half of W1 in place, replaces W1 storage, and compares every compact dX entry with two dense FP32 projections. The QuACK test includes the two-node check's D=1024, K=2I=4096, 192×128 tile and four N tiles per return group. It caps the grid at four CTAs so three routed rows exercise four store waves. It compares every scatter result against an exact FP32 reference and checks both counter entries.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python -m unittest -v \
   test_backward_activation.HopperBackwardTests.test_input_gradient_scatter_add_and_wave_publication
-(cd "$QUACK_ROOT" && CUDA_VISIBLE_DEVICES=0 python -m pytest -q \
+(cd "$QUACK_ROOT" && CUDA_VISIBLE_DEVICES=0 QUACK_CACHE_ENABLED=0 python -m pytest -q \
   tests/test_hopper_backward_gather.py::test_concat_b_k_scatter_reduction)
 ```
 
@@ -2244,7 +2246,8 @@ py=/Users/zhuhao/opt/anaconda3/bin/python3
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
 "$py" -B -m unittest discover -s tests/python -q
-(cd "$QUACK_ROOT" && "$py" -B -m pytest --noconftest -p no:cacheprovider -q tests/test_hopper_backward_gather.py)
+(cd "$QUACK_ROOT" && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$py" -B -m pytest --noconftest -p no:cacheprovider -q \
+    tests/test_hopper_dx_layout.py tests/test_hopper_backward_gather.py)
 export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python
 torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29961 --module unittest -v \
   test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks
@@ -2256,7 +2259,7 @@ trace_dir=$(mktemp -d)
 python3 -B scripts/backward_dx_profile.py "$trace_dir/baseline.sqlite" --expect-repacks=1
 ```
 
-The Debug native suite passed 49 tests and skipped eight CUDA cases. The meon Python suite passed 206 tests and skipped 14. Both two-rank Gloo regressions passed on both ranks in separate loopback sessions. The six QuACK cases require Hopper and were collected and skipped on the Mac. Nsight Systems 2026.6.1 exported the baseline used in the table.
+The Debug native suite passed 49 tests and skipped eight CUDA cases. The meon Python suite passed 206 tests and skipped 14. Both two-rank Gloo regressions passed on both ranks in separate loopback sessions. The QuACK host regression reproduced the warmup assertion on `9a86669` and passed with the fix. It runs the Python FFI builder, SM90 constructor and gate/up stride transform with stand-ins for CuTe host primitives. The seven GPU cases require Hopper and were skipped on the Mac. Nsight Systems 2026.6.1 exported the baseline used in the table.
 
 The following CPU tensor check measured allocation and copy operations at the full H800 W1 shape. With the packed path, construction and one training refresh allocated 469,762,048 bytes and issued two `aten::copy_` operations. With shared W1 both counts were zero. The caller's source and output exist before measurement. CUDA events and NVTX ranges are stubbed for this host check.
 

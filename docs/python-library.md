@@ -25,6 +25,8 @@ Call initialization, forward, backward and close in the same order on all 16 ran
 
 The default warmup borrows the first backward's gradient workspaces. If the parameters already exist during initialization, `initialize_proxy(warmup_weights=(w1, w2))` uses them for warmup. Every real forward binds the parameters passed to that call.
 
+With forward-packed score codes enabled, each rank runs the backward decoder once during initialization. It widens 1,024 scratch codes to int64, shifts right by three for the source index and masks the low three bits for the original top-k slot. The scratch tensor uses the same dtype and CUDA device as the forward codes. The existing backward warmup synchronizes the compute stream before the first route.
+
 ```python
 from meon import initialize_proxy, forward_pass, backward_pass
 
@@ -104,6 +106,10 @@ cmake --build build/mock-tsan --target test_cpu_scatter -j4
 TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build/mock-tsan -R '^test_cpu_scatter$' \
   --repeat until-fail:10 --output-on-failure
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+PYTHONPATH=tests/python /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest -v \
+  test_backward_activation.BackwardActivationTests.test_warmup_decodes_only_packed_scores_before_stream_sync \
+  test_training_session.ScoreGradientTests.test_forward_codes_scatter_high_sources_and_ignore_retired_rows \
+  test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_training_driver_waits_for_caller_and_retires_before_next_forward
 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s metadata -p test_metadata_cute.py -q
 GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python \
@@ -112,7 +118,7 @@ GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python \
   --module unittest -v test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
 ```
 
-The native suite passed 49 tests and skipped eight CUDA checks. All 11 exchange tests and four metadata tests passed. The Python suite passed 204 tests and skipped 14. The separate Gloo test passed on both ranks for mixed, empty and mixed routes with reversed source-buffer order. All ten ThreadSanitizer runs passed. The native scatter test checks sources 31 and 63 with slot 7 using mock buffers, distinct slots sharing a compact row, repeated N descriptors, cancellation while packing, an invalid slot and shorter and empty successor routes.
+The native suite passed 49 tests and skipped eight CUDA checks. All 11 exchange tests and four metadata tests passed. The Python suite passed 205 tests and skipped 14. The warmup regression checks scratch storage, decoder ordering before stream synchronization and the fallback path. The training driver checks that warmup finishes once before the first route. The separate Gloo test passed on both ranks for mixed, empty and mixed routes with reversed source-buffer order. All ten ThreadSanitizer runs passed. The native scatter test checks sources 31 and 63 with slot 7 using mock buffers, distinct slots sharing a compact row, repeated N descriptors, cancellation while packing, an invalid slot and shorter and empty successor routes.
 
 Earlier package checks also installed editable and wheel builds and imported them outside the checkout. The API matched the shell launchers' H800 settings on ranks 0 and 15. With CPU affinity disabled for macOS, the installed library accepted both the five-step profile and the smaller three-step check. On this CPU host, `/Users/zhuhao/opt/anaconda3/bin/python3 -m pytest --noconftest -p no:cacheprovider -q tests/test_hopper_backward_gather.py` in the QuACK checkout collected and skipped all five GPU cases.
 
@@ -122,6 +128,7 @@ On a Hopper GPU, run the following from the meon checkout. The native scatter te
 cmake --build "$RDMA_PROXY_BUILD_DIR" --target test_cpu_scatter -j4
 ctest --test-dir "$RDMA_PROXY_BUILD_DIR" -R '^test_cpu_scatter_cuda$' --output-on-failure
 PYTHONPATH=tests/python python -m unittest -v \
+  test_backward_activation.BackwardActivationTests.test_warmup_decodes_only_packed_scores_before_stream_sync \
   test_training_session.ScoreGradientTests.test_forward_codes_scatter_high_sources_and_ignore_retired_rows
 (cd "$QUACK_ROOT" && python -m pytest -q tests/test_hopper_backward_gather.py -k dgated)
 PYTHONPATH=tests/python python -m unittest -v \
@@ -132,4 +139,6 @@ RDMA_PROXY_TEST_CUDA=1 PYTHONPATH=tests/python python -m unittest -v \
 python benchmarks/router_metadata_exchange2/check_direct_x3_x4_gpu.py
 ```
 
-The two-node H800 numerical check above and a five-step Nsight Systems profile remain hardware validation steps. To exercise eight activation-gradient partials and two dX return groups, set `--grouped-gemm-output-dimension=2048` and `--token_dimension=1024` in the three-step command on both nodes. In the profile, check that each nonempty forward issues one scatter H2D including the two code bytes per row. The backward `meon/backward/score_grad` range should read those device codes, sum the partials and write compact FP32 scores before the weight gradients. The final backward combine writes both dX and dScores.
+To exercise eight activation-gradient partials and two dX return groups in the two-node H800 numerical check, set `--grouped-gemm-output-dimension=2048` and `--token_dimension=1024` in the three-step command on both nodes. In a five-step Nsight Systems profile, check that each nonempty forward issues one scatter H2D including the two code bytes per row. The backward `meon/backward/score_grad` range should read those device codes, sum the partials and write compact FP32 scores before the weight gradients. The final backward combine writes both dX and dScores.
+
+Before decoder warmup, report 10 measured a median 10.05 ms host launch for the first right shift across the eight profiled H800 ranks, including 9.99 ms of CUDA module loading. The median host launch in iterations 1–4 was 6.53 µs. To verify the warmup, capture initialization in a fresh process on each rank and locate the first right-shift launch under `meon/setup/score_decode_warmup`. Compare its host launch time in iteration 0's `meon/backward/score_grad` with iterations 1–4.

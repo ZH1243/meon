@@ -24,6 +24,41 @@ from backward_weights import WeightGradients, check_packed_x, check_weight_gradi
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class BackwardActivationTests(unittest.TestCase):
+    def test_warmup_decodes_only_packed_scores_before_stream_sync(self):
+        from meon import score_gradients
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        raw = torch.full((16,), 511, dtype=torch.int16, device=device)
+        codes = raw.view(getattr(torch, "uint16", torch.int16))
+        down = Mock(routes=len(codes), packed_score_codes=codes)
+        model = Mock(send=raw, up=SimpleNamespace(output_storage=raw))
+        model._workspace.return_value = (raw, raw)
+        model.bind.return_value = (1, Mock())
+        stream = Mock(wraps=torch.cuda.current_stream(device)) if device.type == "cuda" else Mock()
+        nvtx = Mock()
+        nvtx.range.return_value = contextlib.nullcontext()
+        cuda = SimpleNamespace(current_stream=lambda device: stream, nvtx=nvtx)
+        model.torch = SimpleNamespace(inference_mode=torch.inference_mode, cuda=cuda)
+        with patch("backward_activation.bind_input_gradient"), patch.object(
+                score_gradients, "decode_packed_score_codes", wraps=score_gradients.decode_packed_score_codes) as decode:
+            order = Mock()
+            order.attach_mock(decode, "decode")
+            order.attach_mock(stream.synchronize, "sync")
+            BackwardActivation.warmup(model, down)
+            self.assertEqual([call[0] for call in order.mock_calls], ["decode", "sync"])
+            nvtx.range.assert_called_once_with("meon/setup/score_decode_warmup")
+            scratch, = decode.call_args.args
+            self.assertEqual((scratch.dtype, scratch.device), (codes.dtype, codes.device))
+            self.assertGreater(scratch.numel(), 1)
+            self.assertNotEqual(scratch.data_ptr(), codes.data_ptr())
+            self.assertFalse(scratch.view(torch.int16).any().item())
+            self.assertTrue((raw == 511).all().item())
+
+            down.packed_score_codes = None
+            order.reset_mock()
+            BackwardActivation.warmup(model, down)
+            self.assertEqual([call[0] for call in order.mock_calls], ["sync"])
+
     def test_packed_input_reuses_storage_and_grows_for_skew(self):
         pool = torch.arange(24, dtype=torch.float32).reshape(6, 4)
         indices = torch.tensor([3, 3, 2, 0, 5], dtype=torch.int32)

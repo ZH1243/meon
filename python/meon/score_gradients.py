@@ -19,16 +19,21 @@ class ScoreReturnStorage:
         self.scores = self.storage[:, split:].view(torch.float32).view(domains, rows, score_columns)
 
 
+def decode_packed_score_codes(codes):
+    """Decode forward scatter codes into source-buffer indices and original top-k slots."""
+    words = codes.long()
+    if not codes.numel():
+        return words, words
+    if codes.dtype == torch.int16:
+        words.bitwise_and_(0xffff)  # Unsigned widening on older PyTorch.
+    return words >> 3, words & 7
+
+
 def packed_score_slots(metadata, up, down):
     """Return device indices in the same packed order as the forward scatter addresses."""
     codes = getattr(down, "packed_score_codes", None)
     if codes is not None:
-        words = codes.long()
-        if not down.routes:
-            return words, words
-        if codes.dtype == torch.int16:
-            words.bitwise_and_(0xffff)  # Unsigned widening on older PyTorch.
-        return words >> 3, words & 7
+        return decode_packed_score_codes(codes)
 
     # Compatibility path for scatter implementations without forward score codes.
     device = up.work_table.device

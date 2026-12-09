@@ -142,7 +142,7 @@ class BackwardActivation:
         return packed
 
     def warmup(self, down):
-        """Warm the backward projections with the local setup tile before any payload epoch."""
+        """Warm the backward projections and packed score decoder before the first route."""
         with self.torch.inference_mode():
             self._prepare_gradients(down)
             try:
@@ -153,6 +153,12 @@ class BackwardActivation:
                 self.dh_storage, self.packed_x_storage = self._workspace(down.routes)
             _, launch = self.bind(down)
             launch()
+            codes = getattr(down, "packed_score_codes", None)
+            if codes is not None:
+                from meon.score_gradients import decode_packed_score_codes
+                with self.torch.cuda.nvtx.range("meon/setup/score_decode_warmup"):
+                    # Use a nonempty scratch vector so the shift launches before any route exists.
+                    decode_packed_score_codes(codes.new_zeros((1024,)))
             self.weight_grads.launch(self.up, down, self._pack_input(down.routes), self.dh, self.weighted_a)
             bind_input_gradient(down, self.dh, self.input_grad.weights)()
             down.reset_outputs(down._written_output_rows)

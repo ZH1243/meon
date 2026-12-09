@@ -636,6 +636,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
     def test_training_driver_waits_for_caller_and_retires_before_next_forward(self):
         def drive(engine, training, events):
             self.assertIsNone(next(engine))
+            warmup_done = ("range-end", "meon/setup/backward_warmup")
+            self.assertIn(warmup_done, events)
             self.assertIn(("reserve_score_scatter", 2), events)
             self.assertNotIn(("reserve_scatter", 2), events)
             self.assertIn(("startup-done",), events)
@@ -665,6 +667,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertNotEqual(first_outputs, end.exception.value)
                     self.assertIn(("retire", epoch), events)
                     self.assertIn(("destroy",), events)
+            self.assertEqual(events.count(warmup_done), 1)
 
         def close_early(engine, training, events, *, after_forward):
             next(engine)

@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <iomanip>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
@@ -715,7 +716,7 @@ void CudaBuffers::validate_expert_metadata(const RouterExpertMetadata& metadata,
     }
     if (indices.size() && !indices.data())
         throw std::runtime_error("expert metadata is missing its token indices");
-    if (cpu_scatter_reserved_score_codes_ && metadata.score_slots_view().size() != indices.size())
+    if (cpu_scatter_score_codes_enabled() && metadata.score_slots_view().size() != indices.size())
         throw std::runtime_error("expert score slots must match the live indices");
     if (validate_indices) {
         for (const int32_t index : indices) {
@@ -1456,7 +1457,7 @@ void CudaBuffers::configure_cpu_scatter_slab_locked(std::size_t bytes, bool thre
         (config_.router_weighted_contributions_enabled && !cpu_route_weights_device_))
         throw std::runtime_error("deferred CPU scatter requires aligned configured storage before iteration zero");
     const auto layout = scatter_slab_layout(cpu_scatter_routes_, cpu_scatter_columns_,
-                                            cpu_route_weights_device_ != 0, threaded && cpu_scatter_reserved_score_codes_);
+                                            cpu_route_weights_device_ != 0, threaded && cpu_scatter_score_codes_enabled());
     if (cpu_scatter_device_ > std::numeric_limits<uintptr_t>::max() - bytes ||
         bytes != layout.total_bytes ||
         (cpu_route_weights_device_ && cpu_route_weights_device_ != cpu_scatter_device_ + layout.weight_offset))
@@ -2916,25 +2917,56 @@ void CudaBuffers::flush_router_notification_publication_range(
     publish_deferred_cpu_scatter_locked();
 }
 
-std::size_t CudaBuffers::prepare_backward_gather(uint64_t iteration) {
+CudaBuffers::SavedGather CudaBuffers::save_backward_gather(uint64_t iteration) {
+    std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
+    const auto& p = router_notification_publication_buffers_;
+    const auto& forward = router_computation_scheduler_state_;
+    if (!forward.iteration_initialized || forward.iteration != iteration || forward.published_rows != p.table_rows)
+        throw std::runtime_error("saving a gather requires the completed forward");
+    SavedGather saved;
+    if (p.table_rows) {
+        const auto routes = std::accumulate(forward.expert_total_tokens.begin(), forward.expert_total_tokens.end(),
+                                            std::size_t{0});
+        const auto* table = static_cast<const int32_t*>(p.host_pooled_table.ptr);
+        const auto* indices = static_cast<const int32_t*>(p.host_pooled_a_idx.ptr);
+        saved.table.assign(table, table + p.table_rows * 4);
+        saved.indices.assign(indices, indices + routes);
+    }
+    return saved;
+}
+
+std::size_t CudaBuffers::prepare_backward_gather(uint64_t iteration, const SavedGather* saved) {
     std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
     auto& p = router_notification_publication_buffers_;
     auto& replay = backward_gather_;
     const auto& forward = router_computation_scheduler_state_;
-    if (!config_.router_backward_dispatch_enabled || replay.iteration || !forward.iteration_initialized ||
-        forward.iteration != iteration || forward.published_rows != p.table_rows)
+    if (!config_.router_backward_dispatch_enabled || replay.iteration || (!saved && (!forward.iteration_initialized ||
+        forward.iteration != iteration || forward.published_rows != p.table_rows)))
         throw std::runtime_error("backward gather requires a completed forward gather for this route");
     synchronize_cuda_stream(router_notification_publication_stream_, config_.mock_mode);
+    // Use the original committed M intervals, including their arrival-dependent row order.
+    // Both registered slabs have fixed capacity across routing generations.
+    const auto table_rows = saved ? saved->table.size() / 4 : p.table_rows;
+    if (saved && (saved->table.size() % 4 ||
+                  saved->table.size() > p.host_pooled_table.bytes / sizeof(int32_t) ||
+                  saved->indices.size() > p.host_pooled_a_idx.bytes / sizeof(int32_t)))
+        throw std::runtime_error("saved gather exceeds registered storage");
+    const auto index_count = saved ? saved->indices.size() : p.host_pooled_a_idx.bytes / sizeof(int32_t);
+    if (saved && table_rows) {
+        std::copy(saved->table.begin(), saved->table.end(), static_cast<int32_t*>(p.host_pooled_table.ptr));
+        std::copy(saved->indices.begin(), saved->indices.end(), static_cast<int32_t*>(p.host_pooled_a_idx.ptr));
+        upload_publication_range(p.host_pooled_a_idx, p.device_pooled_a_idx, 0, saved->indices.size() * sizeof(int32_t));
+    }
     const auto width = config_.expert_gemm_dimension / 2;
     const auto n_tiles = (width + config_.expert_gemm_n_tile - 1) / config_.expert_gemm_n_tile;
     const auto swizzle = std::min(n_tiles, config_.expert_gemm_max_swizzle_size);
     if (!swizzle || n_tiles % swizzle || !p.n_groups_per_m_cluster ||
-        p.table_rows % p.n_groups_per_m_cluster)
+        table_rows % p.n_groups_per_m_cluster)
         throw std::runtime_error("incompatible backward gather N geometry");
     replay.groups = n_tiles / swizzle;
     if (replay.groups > p.n_groups_per_m_cluster)
         throw std::runtime_error("backward gather exceeds forward descriptor capacity");
-    const auto tiles = p.table_rows / p.n_groups_per_m_cluster;
+    const auto tiles = table_rows / p.n_groups_per_m_cluster;
     const auto sources = static_cast<std::size_t>(config_.num_nodes * config_.num_gpus_per_node);
     replay.frontiers.assign(sources, 0);
     replay.required.assign(tiles * sources, 0);
@@ -2944,7 +2976,7 @@ std::size_t CudaBuffers::prepare_backward_gather(uint64_t iteration) {
     for (std::size_t tile = 0; tile < tiles; ++tile) {
         const auto* row = table + 4 * tile * p.n_groups_per_m_cluster;
         const auto expert = row[0], begin = row[1], end = row[2];
-        if (begin < 0 || end < begin || static_cast<std::size_t>(end) > p.host_pooled_a_idx.bytes / sizeof(int32_t))
+        if (begin < 0 || end < begin || static_cast<std::size_t>(end) > index_count)
             throw std::runtime_error("invalid forward packed range for backward");
         for (auto r = begin; r < end; ++r) {
             const auto idx = static_cast<std::size_t>(indices[r]);
@@ -3032,11 +3064,8 @@ void CudaBuffers::write_gather_ready_rows(int32_t ready_rows) {
     const void* ready_rows_memcpy_source = &ready_rows;  // Host-backed mock; CUDA copies use pinned slots below.
     if (config_.nvlink_forward_notification_flag_update_mode ==
         NvlinkForwardNotificationFlagUpdateMode::kMemcpy) {
-        const auto required_ready_value_bytes =
-            (publication.table_rows + 1) * sizeof(int32_t);
-        if (!router_notification_ready_values_.ptr ||
-            router_notification_ready_values_.bytes <
-                required_ready_value_bytes) {
+        if (!router_notification_ready_values_.ptr || ready_rows < 0 ||
+            static_cast<std::size_t>(ready_rows) >= router_notification_ready_values_.bytes / sizeof(int32_t)) {
             throw std::runtime_error(
                 "NVLink notification memcpy flag staging is not initialized");
         }

@@ -44,12 +44,12 @@ def measure(db, expected_repacks):
             AND k.globalPid = (r.globalTid & ~0xffffff)
         JOIN StringIds name ON name.id = k.shortName
         WHERE coalesce(n.text, label.value) IN (
-            'meon/setup/backward_warmup', 'meon/backward/pack_input', 'meon/backward/repack_w1',
+            'meon/setup/backward_warmup', 'meon/forward/pack_input', 'meon/backward/pack_input', 'meon/backward/repack_w1',
             'meon/backward/up_act_grad', 'meon/backward/inter_node_combine')
     """)
     ranks = defaultdict(lambda: defaultdict(set))
     for device, pid, scope, start, end, stream, name in tagged:
-        kind = scope.rsplit("/", 1)[1]
+        kind = "forward_pack" if scope == "meon/forward/pack_input" else scope.rsplit("/", 1)[1]
         if kind == "up_act_grad" and "GemmDefaultSm90" not in name:
             continue  # The producer also resets its wave workspace.
         if kind == "inter_node_combine" and "InterNode" not in name:
@@ -81,7 +81,8 @@ def measure(db, expected_repacks):
     samples = []
     warmup_copies = 0
     for (device, pid), events in sorted(ranks.items()):
-        packs = sorted(events["pack_input"] or events["report11_gather"])
+        forward_packs = events["forward_pack"]
+        packs = sorted(forward_packs or events["pack_input"] or events["report11_gather"])
         dx_kernels = sorted(events["up_act_grad"])
         finals = sorted(events["inter_node_combine"])
         copies = events["repack_w1"]
@@ -106,7 +107,8 @@ def measure(db, expected_repacks):
                        pack_to_final_ms=(final[1] - pack[0]) / 1e6)
             if api[pid]:
                 start, end = api[pid][step]
-                if not start <= pack[0] <= final[1] <= end:
+                pack_in_order = pack[1] <= start if forward_packs else start <= pack[0]
+                if not pack_in_order or not start <= gemm[0] <= final[1] <= end:
                     raise ValueError(f"GPU {device} step {step} outside backward API range")
                 row["api_to_final_ms"] = (final[1] - start) / 1e6
             grad_end = grad_launches.get((device, pid, final[1]))

@@ -306,6 +306,25 @@ void RouterRouting::finish_benchmark_route(const float* weights) {
     initialized_ = true;
 }
 
+std::unique_ptr<RouterRouting> RouterRouting::snapshot_dispatch_route() const {
+    auto result = std::make_unique<RouterRouting>(config_);
+    const auto experts = original_experts_view();
+    if (experts.size()) {
+        result->original_experts_.assign(experts.begin(), experts.end());
+        result->original_weights_.resize(experts.size());
+        copy_original_weights(result->original_weights_.data());
+    }
+    for (int node = 0; node < config_.num_nodes; ++node) {
+        const auto indices = token_indices_view(node);
+        const auto masks = token_masks_view(node);
+        result->token_indices_by_node_.push_back(indices.copy_rows(0, indices.size()));
+        result->token_masks_by_node_.emplace_back();
+        if (masks.size()) result->token_masks_by_node_.back().assign(masks.begin(), masks.end());
+    }
+    result->initialized_ = true;
+    return result;
+}
+
 void RouterRouting::initialize() {
     if (initialized_ || !config_.router_routing_enabled) return;
     token_indices_by_node_.assign(static_cast<std::size_t>(config_.num_nodes), {});

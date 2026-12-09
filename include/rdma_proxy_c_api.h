@@ -550,6 +550,16 @@ RDMA_PROXY_C_API int rdma_proxy_run_iteration_payload(RdmaProxyHandle* handle, u
  * backward_start. Run the backward payload concurrently with the pooled
  * gradient GEMM. Join both before complete_iteration or buffer reuse. */
 RDMA_PROXY_C_API int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64_t iteration);
+/* With router_delayed_backward_enabled, call begin_training_forward before
+ * installing the route. Use save=1 to retain the live host route and committed
+ * pooled gather. After all GPU readers join and complete_forward returns, call
+ * release_forward to release the payload buffers and advance the forward count.
+ * Retire borrowed exchange views before selecting a context. All ranks select
+ * the same forward number, then use that number for every backward phase through
+ * complete_iteration. Each dispatch and return uses a fresh transport epoch. */
+RDMA_PROXY_C_API int rdma_proxy_begin_training_forward(RdmaProxyHandle* handle, uint64_t iteration, int32_t save);
+RDMA_PROXY_C_API int rdma_proxy_release_forward(RdmaProxyHandle* handle, uint64_t iteration);
+RDMA_PROXY_C_API int rdma_proxy_activate_saved_forward(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_prepare_backward(RdmaProxyHandle* handle, uint64_t iteration, uint64_t* table_rows);
 RDMA_PROXY_C_API int rdma_proxy_run_backward_payload(RdmaProxyHandle* handle, uint64_t iteration);
 

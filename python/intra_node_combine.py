@@ -232,6 +232,8 @@ class IntraNodeCombine:
         return active
 
     def _update_native_rows(self):
+        if self.rows_host is None:
+            self.rows_host = self.torch.empty_like(self.rows, device="cpu", pin_memory=self.device.type == "cuda")
         self.exchange.require(self._build_rows(
             self.exchange.handle, self._source_nodes, len(self.nodes), self.dynamic_capacity,
             ctypes.cast(self.rows_host.data_ptr(), ctypes.POINTER(ctypes.c_int32)),

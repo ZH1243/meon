@@ -743,7 +743,7 @@ extern "C" int rdma_proxy_get_num_iterations(
     return 0;
 }
 
-enum class IterationAction { Run, RunPayload, ForwardDone, PrepareBackward, RunBackward,
+enum class IterationAction { Run, RunPayload, ForwardDone, BeginSaved, BeginUnsaved, ReleaseForward, ActivateSaved, PrepareBackward, RunBackward,
                              StartBackwardReturns, FinishBackwardReturns, Complete };
 
 static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, IterationAction action,
@@ -765,7 +765,12 @@ static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, Iterat
         last_error = "proxy run is already finished";
         return -1;
     }
-    if (iteration != handle->next_iteration) {
+    const bool backward = action == IterationAction::PrepareBackward || action == IterationAction::RunBackward ||
+        action == IterationAction::StartBackwardReturns || action == IterationAction::FinishBackwardReturns ||
+        action == IterationAction::Complete;
+    const bool selected = handle->config.router_delayed_backward_enabled && backward;
+    if (action != IterationAction::ActivateSaved &&
+        (selected ? !handle->proxy.selected_backward(iteration) : iteration != handle->next_iteration)) {
         last_error = "proxy iterations must be submitted in increasing order";
         return -1;
     }
@@ -774,6 +779,19 @@ static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, Iterat
         // call this function from a coordinator thread other than the thread
         // that initialized the proxy, so select the configured device here.
         select_proxy_cuda_device(*handle);
+        if (action == IterationAction::ActivateSaved) {
+            handle->proxy.activate_saved_forward(iteration);
+            return 0;
+        }
+        if (action == IterationAction::BeginSaved || action == IterationAction::BeginUnsaved) {
+            handle->proxy.begin_training_forward(iteration, action == IterationAction::BeginSaved);
+            return 0;
+        }
+        if (action == IterationAction::ReleaseForward) {
+            handle->proxy.release_forward(iteration);
+            ++handle->next_iteration;
+            return 0;
+        }
         if (action == IterationAction::RunPayload) {
             handle->proxy.run_iteration_payload(iteration);
             return 0;
@@ -803,7 +821,7 @@ static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, Iterat
             handle->proxy.complete_iteration_step(iteration);
         else
             handle->proxy.run_iteration_step(iteration);
-        ++handle->next_iteration;
+        if (!selected) ++handle->next_iteration;
         return 0;
     } catch (...) {
         return record_current_exception();
@@ -820,6 +838,19 @@ extern "C" int rdma_proxy_run_iteration_payload(RdmaProxyHandle* handle, uint64_
 
 extern "C" int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64_t iteration) {
     return execute_iteration(handle, iteration, IterationAction::ForwardDone);
+}
+extern "C" int rdma_proxy_begin_training_forward(RdmaProxyHandle* handle, uint64_t iteration, int32_t save) {
+    if (save != 0 && save != 1) {
+        last_error = "save must be zero or one";
+        return -1;
+    }
+    return execute_iteration(handle, iteration, save ? IterationAction::BeginSaved : IterationAction::BeginUnsaved);
+}
+extern "C" int rdma_proxy_release_forward(RdmaProxyHandle* handle, uint64_t iteration) {
+    return execute_iteration(handle, iteration, IterationAction::ReleaseForward);
+}
+extern "C" int rdma_proxy_activate_saved_forward(RdmaProxyHandle* handle, uint64_t iteration) {
+    return execute_iteration(handle, iteration, IterationAction::ActivateSaved);
 }
 extern "C" int rdma_proxy_prepare_backward(RdmaProxyHandle* handle, uint64_t iteration, uint64_t* table_rows) {
     return execute_iteration(handle, iteration, IterationAction::PrepareBackward, table_rows);

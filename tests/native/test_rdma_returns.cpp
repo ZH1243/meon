@@ -55,15 +55,17 @@ struct RdmaReturnsTestAccess {
         proxy.service_rdma_returns();
         expect_map_error([&] { proxy.finish_rdma_returns(); });
     }
-    static void exercise(bool empty, bool dual = false, bool dynamic = false, bool backward_combine = false, bool scores = false) {
+    static void exercise(bool empty, bool dual = false, bool dynamic = false, bool backward_combine = false,
+                         bool scores = false, bool delayed = false) {
         ProxyConfig config;
         config.mock_mode = true;
         config.num_nodes = 2;
         config.num_gpus_per_node = 8;
-        config.num_iterations = 2;
+        config.num_iterations = delayed ? 3 : 2;
         config.router_routing_enabled = true;
         config.router_dynamic_routing_enabled = dynamic;
         config.router_backward_combine_enabled = config.router_backward_dispatch_enabled = backward_combine;
+        config.router_delayed_backward_enabled = delayed;
         config.router_local_input_staging_enabled = true;
         config.router_num_experts = 128;
         config.router_top_k = empty ? 1 : 8;
@@ -107,10 +109,18 @@ struct RdmaReturnsTestAccess {
         const auto address = proxy.configure_rdma_returns(&buffer, 1, 40, 8, 2, 2, 37, 3000);
         auto* prefix = reinterpret_cast<int32_t*>(address);
         std::vector<unsigned char> forward_source(80, 19), forward_dest(80);
-        const auto phases = backward_combine ? 4U : 2U;
+        const auto phases = config.num_iterations * (backward_combine ? 2 : 1);
         for (uint64_t iteration = 0; iteration < phases; ++iteration) {
-            // The same MR and QPs span an empty generation and a full one.
-            const auto rows = dynamic && iteration < (backward_combine ? 2U : 1U) ? std::size_t{0} : capacity;
+            const bool backward = backward_combine && (delayed ? iteration >= 3 : iteration % 2 != 0);
+            const auto route = delayed ? (backward ? phases - iteration - 1 : iteration)
+                                       : iteration / (backward_combine ? 2 : 1);
+            if (delayed) {
+                proxy.transport_epoch_.store(iteration);
+                proxy.transport_route_.store(route);
+                if (backward) proxy.selected_backward_epoch_.store(iteration);
+            }
+            // Reuse the same MRs and QPs for empty, full and partial routes.
+            const auto rows = !dynamic || route == 1 ? capacity : (route == 0 ? 0 : capacity / 2);
             if (dynamic) proxy.peers_[0].router_x4.resize(rows);
             const auto bytes = rows * 40 * 2;
             std::fill(dest.begin(), dest.end(), 0);
@@ -149,7 +159,7 @@ struct RdmaReturnsTestAccess {
             const auto first_bytes = rows * 16 * 2;
             require(std::equal(source.begin(), source.begin() + first_bytes, dest.begin()), "first group differs");
             require(std::all_of(dest.begin() + first_bytes, dest.begin() + capacity_bytes, [](auto b) { return b == 0; }), "unready group transferred");
-            const auto score_bytes = scores && iteration % 2 ? rows * 32 : 0;
+            const auto score_bytes = scores && backward ? rows * 32 : 0;
             require(std::all_of(dest.begin() + capacity_bytes, dest.begin() + capacity_bytes + score_bytes,
                                 [](auto b) { return b == 77; }), "marker preceded score payload");
             require(std::all_of(dest.begin() + capacity_bytes + score_bytes, dest.end(),
@@ -190,5 +200,7 @@ int main() {
     rdma_proxy::RdmaReturnsTestAccess::exercise(false, false, true);
     rdma_proxy::RdmaReturnsTestAccess::exercise(false, true, true, true);
     rdma_proxy::RdmaReturnsTestAccess::exercise(false, true, true, true, true);
+    rdma_proxy::RdmaReturnsTestAccess::exercise(false, true, true, true, true, true);
+    rdma_proxy::RdmaReturnsTestAccess::exercise(false, false, true, true, false, true);
     std::cout << "test_rdma_returns passed\n";
 }

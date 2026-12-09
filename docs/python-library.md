@@ -64,9 +64,11 @@ Here `T` is the configured local token count, `D` the model width and `I` the in
 | `w2`, `dw2` | `[8, I, D]` | Down projection. Contiguous storage supplies the native weight layout directly. Both parameter gradients use the model dtype and include routes from all source ranks. |
 | `ctx.saved_h` | `[local assignments, 2*I]` | Optional owned copy before backward. Rows follow the local packed expert order. Columns interleave gate and up values. |
 
-`forward_pass` returns after combine completes. Pass the downstream derivative of the loss with respect to `output` into `backward_pass`. Keep the weights unchanged between the two calls. Each session holds one live route and its saved tensors. Backward consumes that route once. Returned outputs, copied activations and gradients belong to the caller and survive later calls and teardown. Submit tensors ready on the caller's current CUDA stream. The API joins its private streams before returning. Explicit and autograd calls use the same dispatch, compute, return and combine paths.
+`ep.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward=True)` returns `(output, ctx)` after combine and activation capture. The module-level `forward_pass(ep, ...)` accepts the same flag. Each saved forward owns its live packed input rows, preactivations and route, and retains the weight buffers used by its projections. Keep each layer's parameters unchanged until its backward finishes. `ep.backward_pass(grad_output, ctx)` consumes that context once and returns `(dx, dw1, dw2, dscores)`. The session can hold multiple contexts at once. On every rank, select the context from the same forward call. Explicit and autograd calls use the same transport and compute paths.
 
-`num_iterations` is a finite count of forward/backward pairs and must match across ranks. Completing the final backward closes the session. The context manager also handles a collective early exit, including after a forward. An existing distributed default group, such as the trainer's NCCL group, remains owned by the application. Initialize it before meon if the trainer needs it. With no existing group, meon initializes and owns the Gloo default group for the session.
+Pass `save_for_backward=False` on all ranks to receive `(output, None)`. This call skips the packed-X gather, the H store and the context snapshot. It can run while previous layers have outstanding contexts. Outputs, copied activations and returned gradients belong to the caller and survive later calls and teardown. Submit tensors ready on the caller's current CUDA stream. The API joins its private streams before returning.
+
+`initialize_proxy(num_iterations=N)` budgets **N forward calls**, including forward-only calls. All ranks must use the same budget. The session closes automatically after the final forward and consumption of all its outstanding contexts. A collective early close retires any remaining contexts. The application retains ownership of an existing default process group, such as NCCL. With no existing group, meon creates and owns a Gloo default group.
 
 The explicit API accepts a worker argument list, a mapping, a node JSON path and keyword overrides. For example, `initialize_proxy(num_tokens=1024, token_dimension=512, grouped_gemm_output_dimension=256)` runs a smaller layer. Command-line flags, paths and environment variables follow the worker's parsing rules. Arguments apply over the shared launch profile and the H800 overrides. Native options still follow the worker's JSON and command-line precedence. The weighted, pooled Hopper backward pipeline determines which feature combinations are valid. [Worker flags](features.md) · [Native options](native-configuration.md)
 
@@ -85,13 +87,74 @@ The example compares `O`, `dX`, both local weight gradients and `dScores` with a
 
 The current implementation copies tokens and route data into fixed registered or graph-captured buffers. Each forward and backward checks collective agreement before entering the native phase. By default backward refreshes its interleaved W1 storage each step.
 
-Set `initialize_proxy(backward_dx_use_forward_w1=True)` or pass `--backward-dx-use-forward-w1` to read the current forward W1 in the fused Hopper dX GEMM. An aligned, contiguous `[E, 2*I, D]` allocation exposed as `.mT` shares the caller's storage throughout. For another stride layout or a misaligned base, dX shares the aligned copy forward already made. Each launch binds the current view, including warmup and the first backward after an optimizer update or parameter replacement. dW1 uses the public gate-half/up-half order in both modes. Select the companion QuACK checkout with `QUACK_ROOT`. [H800 numerical and profile commands](development.md#forward-w1-for-dx-on-h800)
+Set `initialize_proxy(backward_dx_use_forward_w1=True)` or pass `--backward-dx-use-forward-w1` to read the selected context's W1 in the fused Hopper dX GEMM. An aligned, contiguous `[E, 2*I, D]` allocation exposed as `.mT` shares the caller's storage throughout. For another stride layout or a misaligned base, dX shares the aligned copy forward already made. In the default mode, each backward repacks that context's W1 into shared scratch. Both modes return dW1 in public gate-half/up-half order. [H800 numerical and profile commands](development.md#forward-w1-for-dx-on-h800)
 
-During forward dispatch, the training metadata exchange supplies one original top-k slot byte per expert-list entry. Each GPU's `rdma-scatter` thread packs a uint16 source-and-slot code alongside the forward scatter address and FP32 weight for each live GEMM row. The existing scatter upload and completion event cover all three arrays. Rebuild both `librdma_cpu_proxy` and `librouter_metadata_exchange2` on both nodes to enable this path. With an older library that supports fused score returns, the worker uses the original backward slot lookup.
+During forward dispatch, the training metadata exchange supplies one original top-k slot byte per expert-list entry. For a saved forward, each GPU's `rdma-scatter` thread packs a uint16 source-and-slot code alongside the forward scatter address and FP32 weight for each live GEMM row. The scatter upload and completion event cover all three arrays. With the exchange fallback, the worker resolves slots from the original expert lists while saving the forward. Rebuild the native proxy and its sibling metadata exchange on both nodes before running the training API.
 
 The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilogue uses that accumulator and the unweighted SwiGLU activation recomputed from saved `H` to write one FP32 dot-product partial per packed row and N tile. With intermediate width 2,048 and tile width 256, each row has eight partials. Immediately after the activation gradient, `meon/backward/score_grad` decodes the source and slot on the GPU, obtains the compact token row from the forward scatter address and stores the FP32 sum of the partials. The first dX column group carries the live score rows on both NVLink and reverse RDMA. The two dX combine kernels sum the scores into the caller’s original token and slot order. A zero route weight still receives its score derivative. Recomputing from model-dtype `H` can give slightly different rounding from using the stored forward activation.
 
+## Three-layer training on H800
+
+One training step submits F1, F2 and F3 through the same proxy. F2 and F3 take the preceding output. B3 takes a supplied gradient, B2 takes B3's dX, and B1 takes B2's dX. Each layer has its own parameters, expert IDs and independently supplied scores. The example updates all six parameter tensors after B1. Its `--num_iterations` counts complete training steps and it budgets three forwards per step. [Three-layer example](../examples/run_meon2.py)
+
+On both H800 nodes, use the installation and fabric settings above, set `QUACK_ROOT` to the compatible checkout (tested interfaces at `d57a58d`), and rebuild the shared library. Export `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. Both shells need node 0's `MASTER_ADDR` and the opposite node's `PEER_HOST`. In Bash, run the following block concurrently on both nodes.
+
+```bash
+export QUACK_ROOT="$(cd ../quack_for_communication_overlap && pwd)"
+export RDMA_PROXY_BUILD_DIR="$PWD/build-hopper"
+cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared -j4
+launch=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
+        --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" examples/run_meon2.py)
+for flag in --no-backward-dx-use-forward-w1 --backward-dx-use-forward-w1; do
+    "${launch[@]}" --check --num_iterations=3 --num_tokens=1024 \
+        --token_dimension=1024 --grouped-gemm-output-dimension=2048 "$flag" || exit 1
+done
+```
+
+The reference composes three dense PyTorch layers from the original tokens, IDs, scores and parameters. It uses FP32 matrix products and rounds gated activations and scatter contributions to the model dtype. Each rank sums its experts' contributions. Collectives reconstruct the output and the autograd dX used by the next reference layer. The check compares every layer's output, dX, both expert gradients and all eight dScores slots. It scales token comparisons per row and checks the relative RMS and largest entry errors in every 32-by-32 expert gradient tile. The routes include duplicate compact destinations in distinct slots, zero scores and empty expert ranks. Width 1,024 exercises two 512-column return groups.
+
+For peak PyTorch allocation at the original five-step dimensions, run this in the same shells. Each rank reports `peak_allocated_bytes` from before proxy initialization through the last parameter update.
+
+```bash
+"${launch[@]}" --report-peak-memory --num_iterations=5 --num_tokens=8192 \
+    --token_dimension=7168 --grouped-gemm-output-dimension=2048 --max_in_flight_chunks_per_qp=4
+```
+
 ## Verification
+
+### Delayed backward on the Mac
+
+The local validation used an Apple M1 Max with 32 GB of unified memory, arm64 macOS 15.6.1, Apple Clang 14.0.3, CMake 3.25.3, Python 3.9.12 and CPU PyTorch 1.13.1. Both native builds used Debug assertions. The proxy build used host-backed mock transport with CUDA and verbs disabled. From the meon root, the commands were
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake -S benchmarks/router_metadata_exchange2 -B build/exchange-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+"$py" -B -m unittest discover -s tests/python -q
+"$py" -B -m unittest discover -s metadata -p test_metadata_cute.py -q
+(cd "$QUACK_ROOT" && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$py" -B -m pytest --noconftest -p no:cacheprovider -q \
+  tests/test_hopper_dx_layout.py tests/test_hopper_backward_gather.py)
+
+export GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29964 --module unittest -v \
+  test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29965 --module unittest -v \
+  test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29966 --module unittest -v \
+  test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
+```
+
+The native suite passed 49 tests and skipped eight CUDA cases. All 11 exchange tests and four metadata tests passed. The meon Python suite passed 217 of 232 tests, with 15 skips. All three separate Gloo runs passed on both ranks. The QuACK suite passed its host test and skipped seven Hopper cases.
+
+The native routing regression executes two training steps on the same eight local mock proxies, poisons the original exchange records and checks the saved pooled rows, received gradient payloads and both reconstructed combine maps. Its forward-only variant drops the middle context. The reverse-RDMA test covers three column groups, including an empty route and a partial final group. Python tests cover both W1 layouts, omitted preactivation stores, weight versions, reverse autograd, and score slots sharing a destination. The example's distributed dense reference also matched a single composed PyTorch graph on the two Gloo ranks. CUDA execution, two-node transport and full-size allocator peaks remain to be validated on H800. [Remote commands](#three-layer-training-on-h800)
+
+### Earlier forward-packed score checks
 
 The forward-packed score regressions ran on an Apple M1 Max with arm64 macOS 15.6.1, Apple Clang 14.0.3, CPU PyTorch 1.13.1 and Debug CMake builds. The two-rank Gloo test simulates the final combine and compares the score gradients with dense autograd.
 

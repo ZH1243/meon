@@ -230,6 +230,8 @@ class InterNodeCombine(TokenOrderCombine):
         return inputs, None, num_tokens, rows
 
     def _upload_native_rows(self, inputs, rows, num_tokens):
+        if self.rows_host is None:
+            self.rows_host = self._exchange.torch.empty_like(rows, device="cpu", pin_memory=rows.is_cuda)
         host = self.rows_host
         self._exchange.require(self._build_rows(
             self._exchange.handle, self._nodes, len(self._nodes), num_tokens,

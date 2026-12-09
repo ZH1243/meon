@@ -35,6 +35,7 @@ public:
                                const int32_t* x3, const uint8_t* x4, uint64_t packed_count,
                                const float* weights = nullptr);
     bool has_borrowed_source_route() const { return borrowed_.r != nullptr; }
+    std::unique_ptr<RouterRouting> snapshot_dispatch_route() const;
     TokenIndexView token_indices_view(int node_rank) const;
     TokenMaskView token_masks_view(int node_rank) const;
     ExpertIndexView original_experts_view() const;

@@ -17,6 +17,7 @@ import shlex
 import sys
 import threading
 import time
+from typing import NamedTuple
 
 
 EXPECTED_ABI_VERSION = 1
@@ -635,6 +636,13 @@ class GroupedGemmRunner:
             self._prepared_plan = self._prepared_launch = self._prepared_binding = None
         self.weights = weights
         self.transposed_weights = weights.transpose(1, 2)
+
+    def set_save_preact(self, enabled):
+        # Both the prepared plan and its bound launch capture the preact pointer.
+        if enabled != self.save_preact:
+            self._prepared_plan = self._prepared_launch = self._prepared_binding = None
+            self.save_preact = enabled
+            self.saved_h = None
 
     def bind_routing(self, source_index_rows, table_rows, *, timed=None):
         """Bind QuACK to live prefixes. Padding is storage, never scheduler work."""
@@ -2035,8 +2043,13 @@ def load_proxy_library(path: Path, *, torch_cuda_version=None) -> ctypes.CDLL:
     if prepare_backward is not None:
         prepare_backward.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
         prepare_backward.restype = ctypes.c_int
+    begin_training = getattr(library, "rdma_proxy_begin_training_forward", None)
+    if begin_training is not None:
+        begin_training.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32]
+        begin_training.restype = ctypes.c_int
     for name in ("rdma_proxy_run_iteration_payload", "rdma_proxy_complete_iteration",
-                 "rdma_proxy_complete_forward", "rdma_proxy_run_backward_payload",
+                 "rdma_proxy_complete_forward", "rdma_proxy_release_forward", "rdma_proxy_activate_saved_forward",
+                 "rdma_proxy_run_backward_payload",
                  "rdma_proxy_start_backward_returns", "rdma_proxy_finish_backward_returns"):
         fn = getattr(library, name, None)
         if fn is not None:
@@ -2408,6 +2421,20 @@ def run_proxy_with_concurrent_kernel(*args, **kwargs):
     raise RuntimeError("benchmark unexpectedly requested application inputs")
 
 
+class ForwardCall(NamedTuple):
+    w1: object
+    w2: object
+    output: object
+    save: bool
+
+
+class BackwardCall(NamedTuple):
+    generation: int
+    saved: object
+    grad_output: object
+    outputs: tuple
+
+
 def proxy_iterations(
     library: ctypes.CDLL,
     proxy_argv: list[str],
@@ -2466,6 +2493,11 @@ def proxy_iterations(
                               down_options.down_gather_table_wave_barrier)
     # Resolve before C++ allocates tables: SM100 MMA M is not per-CTA M.
     proxy_argv = [*proxy_argv, f"--expert_gemm_device_capacity={capacity}"]
+    if training is not None:
+        if not all(hasattr(library, "rdma_proxy_" + name) for name in
+                   ("begin_training_forward", "release_forward", "activate_saved_forward")):
+            raise RuntimeError("the training API requires a native build with delayed backward support")
+        proxy_argv.append("--router_delayed_backward_enabled=true")
     c_argv = encode_proxy_argv(proxy_argv)
     handle = library.rdma_proxy_create(len(proxy_argv), c_argv)
     if not handle:
@@ -2925,19 +2957,36 @@ def proxy_iterations(
                 lambda: coordinator.submit(initialize_coordinator).result())
 
         initial_weights = None
-        gradients = None
+        result = None
+        score_codes_supported = down_options.pack_score_codes
+        outstanding = 0
+        iteration = 0
         if training is not None and not uniform_iterations:
             benchmark_metadata._barrier()
-        for iteration in range(num_iterations.value):
+        while iteration < num_iterations.value or outstanding:
             if training is not None:
-                inputs = yield gradients
-                gradients = None
-                if inputs is training.close_request:
+                call = yield result
+                result = None
+                if call is training.close_request:
                     success = True
                     return
-                w1, down.weights, output = inputs
-                grouped_gemm.bind_weights(w1)
-                del w1, inputs
+                if isinstance(call, BackwardCall):
+                    backward_call("activate_saved_forward", call.generation)
+                    backward.run(call.generation, kernel_stream, down, coordinator, backward_call,
+                                 validate=down_options.check_projections, grad_output=call.grad_output,
+                                 outputs=call.outputs, saved=call.saved)
+                    result = call.outputs
+                    outstanding -= 1
+                    del call
+                    continue
+                grouped_gemm.set_save_preact(call.save)
+                grouped_gemm.bind_weights(call.w1)
+                down.weights, output, save = call.w2, call.output, call.save
+                down_options.pack_score_codes = score_codes_supported and save
+                if async_scatter is not None:
+                    async_scatter.pack_score_codes = down_options.pack_score_codes
+                backward_call("begin_training_forward", iteration, int(save))
+                del call
             pipeline_started_ns = time.perf_counter_ns()
             reference_setup_ns = 0
             wave_views = None
@@ -3123,6 +3172,16 @@ def proxy_iterations(
                 kernel_finished.synchronize()
                 early_up_iteration = None
             log_startup("GPU iteration complete")
+            if training is not None:
+                saved = None
+                if save:
+                    # An allocation failure on one rank must reach its peers
+                    # before they enter the native forward_done barrier.
+                    saved = benchmark_metadata._setup_step(
+                        "saving the training forward",
+                        lambda: backward.save_forward(kernel_stream, down, validate=down_options.check_projections))
+                result = output, saved
+                del output, saved
             if complete_iteration is not None:
                 # InterNodeCombine.run joins its CUDA stream before returning.
                 if backward is not None:
@@ -3139,7 +3198,7 @@ def proxy_iterations(
                 if return_exchange.needs_combine_done:
                     return_exchange.gather_completion("intra-node-done", iteration)
             if (down is not None and down.combine and down.output_reset_policy == "before-down"
-                    and iteration + 1 < num_iterations.value):
+                    and (training is not None or iteration + 1 < num_iterations.value)):
                 # Snapshot the completed writer before the next route can publish
                 # new counts into the same host tensor. Its clear stays before down.
                 down.finish_iteration()
@@ -3201,22 +3260,13 @@ def proxy_iterations(
                 down_timings.append((iteration, down.flops, reset_ms, mapping_ms, down_ms,
                                      elapsed_ms.value + tail_ms))
 
-            if backward is not None:
-                backward_inputs = {}
-                if training is not None:
-                    inputs = yield output, grouped_gemm.saved_h[:down.routes]
-                    del output
-                    if inputs is training.close_request:
-                        success = True
-                        return
-                    grad_output, gradients = inputs
-                    del inputs
-                    backward_inputs = {"grad_output": grad_output, "outputs": gradients}
+            if training is not None:
+                backward_call("release_forward", iteration)
+                outstanding += int(save)
+            elif backward is not None:
                 backward_ms, dw2_ms, dw1_ms, dx_gemm_ms, dx_combine_ms = backward.run(
                     iteration, kernel_stream, down, coordinator, backward_call,
-                    validate=down_options.check_projections, **backward_inputs)
-                if training is not None:
-                    del grad_output, backward_inputs
+                    validate=down_options.check_projections)
                 if report_timings:
                     print(f"Backward dispatch + Down-proj act grad: node={node_rank} gpu={local_gpu_index} "
                           f"iteration={iteration} routes={down.routes} elapsed_ms={backward_ms:.3f}", flush=True)
@@ -3234,7 +3284,7 @@ def proxy_iterations(
                 kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
                 with torch.cuda.stream(kernel_stream):
                     benchmark_ready_up_gemm(grouped_gemm, int(computation_tokens.value))
-            if uniform_iterations:
+            if uniform_iterations or training is not None:
                 retire_started_ns = time.perf_counter_ns()
                 torch.cuda.synchronize(cuda_device_id)
                 benchmark_metadata.retire_completed(iteration)
@@ -3245,13 +3295,14 @@ def proxy_iterations(
                 pipeline_timings.append((iteration, pipeline_ms))
                 if benchmark_metadata is not None:
                     benchmark_timings.append((stats, up_submitted_ns))
+            iteration += 1
 
         coordinator.shutdown(wait=True)
         coordinator = None
         require_proxy_success(library, library.rdma_proxy_finish(handle), "proxy finish")
         if not report_timings:
             success = True
-            return gradients
+            return result
         route_count_label = "" if dynamic else f"useful_routes={computation_tokens.value}, "
         print(
             "GroupedGEMM effective throughput by iteration "
@@ -3312,7 +3363,7 @@ def proxy_iterations(
                           f"detected_us={elapsed_us:.3f}", flush=True)
                     previous = ready
         success = True
-        return gradients if training is not None else 0
+        return result if training is not None else 0
     finally:
         if bind_request is not None:
             bind_request.cancel()

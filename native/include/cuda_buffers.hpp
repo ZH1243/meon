@@ -284,7 +284,9 @@ public:
     float router_computation_elapsed_ms(uint64_t iteration);
     std::size_t router_computation_num_tokens() const;
     void reserve_threaded_cpu_scatter(std::size_t address_columns, bool score_codes = false);
-    bool cpu_scatter_score_codes_enabled() const { return cpu_scatter_reserved_score_codes_; }
+    bool cpu_scatter_score_codes_enabled() const { return cpu_scatter_reserved_score_codes_ && save_forward_; }
+    void set_save_forward(bool save) { save_forward_ = save; }
+    bool save_forward() const { return save_forward_; }
     void reserve_benchmark_compute();
     std::size_t dynamic_computation_route_capacity() const;
     void configure_cpu_scatter(const RdmaProxyCpuScatterConfig& config);
@@ -332,7 +334,11 @@ public:
     // The caller controls completion boundaries and must not expose pending
     // collections to an immediate/early-local scheduling pass.
     void schedule_router_notification_completions(uint64_t iteration);
-    std::size_t prepare_backward_gather(uint64_t iteration);
+    struct SavedGather {
+        std::vector<int32_t> table, indices;
+    };
+    SavedGather save_backward_gather(uint64_t iteration);
+    std::size_t prepare_backward_gather(uint64_t iteration, const SavedGather* saved = nullptr);
     void ingest_backward_completion(int node, int gpu, uint64_t iteration, std::size_t start, std::size_t count);
     void publish_backward_gather(uint64_t iteration);
     void finish_backward_gather(uint64_t iteration, bool cancel);
@@ -463,6 +469,7 @@ private:
     CpuPinnedBuffer cpu_scatter_host_slab_;
     std::size_t cpu_scatter_reserved_columns_{0};
     bool cpu_scatter_reserved_score_codes_{false};
+    bool save_forward_{true};
     std::size_t cpu_scatter_active_bytes_{0};
     std::size_t cpu_scatter_routes_{0};
     std::size_t cpu_scatter_weight_offset_{0};

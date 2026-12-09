@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python"))
 
 import meon
+from rdma_proxy_worker import ForwardCall
 from meon.config import resolve_config
 
 try:
@@ -74,20 +75,26 @@ class SessionTests(unittest.TestCase):
 
         def engine():
             result = None
+            forwards, pending = 0, set()
             try:
-                for _ in range(2):
-                    inputs = yield result
-                    if inputs is self.ep.close_request:
+                while forwards < self.ep.num_iterations or pending:
+                    call = yield result
+                    if call is self.ep.close_request:
                         return
-                    w1, _, out = inputs
-                    self.assertEqual(w1.stride(1), 1)
-                    out.copy_(self.meta.staging.source)
-                    incoming = yield out, self.meta.staging.source
-                    if incoming is self.ep.close_request:
-                        return
-                    _, result = incoming
-                    for i, value in enumerate(result):
-                        value.fill_(i + 1)
+                    if isinstance(call, ForwardCall):
+                        self.assertEqual(call.w1.stride(1), 1)
+                        call.output.copy_(self.meta.staging.source)
+                        saved = None
+                        if call.save:
+                            saved = SimpleNamespace(h=self.meta.staging.source.clone(), w1=call.w1, w2=call.w2)
+                            pending.add(forwards)
+                        result = call.output, saved
+                        forwards += 1
+                    else:
+                        pending.remove(call.generation)
+                        result = call.outputs
+                        for i, value in enumerate(result):
+                            value.fill_(i + 1)
                 return result
             finally:
                 self.closed.append(True)
@@ -107,8 +114,6 @@ class SessionTests(unittest.TestCase):
         torch.testing.assert_close(self.meta.r, self.ids.int())
         torch.testing.assert_close(self.meta.session.weights[0], self.s)
         h = ctx.saved_h
-        with self.assertRaisesRegex(ValueError, "complete backward"):
-            self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
         with self.assertRaisesRegex(ValueError, "grad_output"):
             self.ep.backward_pass(out[:, :1], ctx)
         outputs = meon.backward_pass(self.x, ctx)
@@ -118,7 +123,7 @@ class SessionTests(unittest.TestCase):
         torch.testing.assert_close(h, self.x)
         torch.testing.assert_close(out, self.x)
         torch.testing.assert_close(out2, self.x + 1)
-        with self.assertRaisesRegex(ValueError, "current forward"):
+        with self.assertRaisesRegex(ValueError, "outstanding forward"):
             self.ep.backward_pass(out, ctx)
         self.w1.add_(1)
         with self.assertRaisesRegex(ValueError, "weights changed"):
@@ -127,6 +132,34 @@ class SessionTests(unittest.TestCase):
         self.ep.close()
         self.assertEqual(self.closed, [True])
         self.assertTrue((outputs[1] == 2).all())
+
+    def test_reverse_contexts_and_collective_selection(self):
+        self.ep.num_iterations = 3
+        contexts = [self.ep.forward_pass(self.x + i, self.ids + i, self.s, self.w1 + i, self.w2 + i)[1]
+                    for i in range(3)]
+        for i, ctx in enumerate(contexts):
+            torch.testing.assert_close(ctx.saved_h, self.x + i)
+            torch.testing.assert_close(ctx._saved.w1, self.w1 + i)
+        agree = self.meta._all
+        self.meta._all = lambda vote: [vote, (("backward", 0), vote[1], None)]
+        with self.assertRaisesRegex(RuntimeError, "different meon calls"):
+            self.ep.backward_pass(self.x, contexts[2])
+        self.meta._all = agree
+        for ctx in reversed(contexts):
+            self.ep.backward_pass(self.x, ctx)
+            with self.assertRaisesRegex(RuntimeError, "retired"):
+                _ = ctx.saved_h
+        self.assertEqual(self.closed, [True])
+
+    def test_forward_only_between_saved_forward_and_backward(self):
+        _, ctx = self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        output, empty = meon.forward_pass(self.ep, self.x + 1, self.ids + 1, self.s, self.w1, self.w2,
+                                         save_for_backward=False)
+        self.assertIsNone(empty)
+        torch.testing.assert_close(output, self.x + 1)
+        torch.testing.assert_close(ctx.saved_h, self.x)
+        self.ep.backward_pass(self.x, ctx)
+        self.assertEqual(self.closed, [True])
 
     def test_autograd_and_final_gradient_ownership(self):
         with self.assertRaisesRegex(ValueError, "autograd enabled"):
@@ -145,6 +178,23 @@ class SessionTests(unittest.TestCase):
         next_grads = self.ep.backward_pass(torch.ones_like(out), ctx)
         for previous, current in zip(grads, next_grads):
             self.assertNotEqual(previous.data_ptr(), current.data_ptr())
+        self.assertEqual(self.closed, [True])
+
+    def test_autograd_chain_selects_each_layers_context(self):
+        self.ep.num_iterations = 3
+        x = self.x.requires_grad_()
+        leaves = [x]
+        expected_gradients = [1]
+        for layer in range(3):
+            w1, w2, scores = (t.clone().requires_grad_() for t in (self.w1, self.w2, self.s))
+            leaves.extend((w1, w2, scores))
+            expected_gradients.extend((2, 3, 4))
+            x = self.ep.moe(x, self.ids + layer, scores, w1, w2)
+        with patch.object(self.ep, "backward_pass", wraps=self.ep.backward_pass) as backward:
+            grads = torch.autograd.grad(x.sum(), leaves)
+        self.assertEqual([call.args[1]._generation for call in backward.call_args_list], [2, 1, 0])
+        for grad, expected in zip(grads, expected_gradients):
+            self.assertTrue((grad == expected).all())
         self.assertEqual(self.closed, [True])
 
     def test_sliced_weights_and_optimizer_updates_reach_prepared_gemms(self):

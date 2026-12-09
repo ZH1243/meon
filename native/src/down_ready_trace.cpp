@@ -56,11 +56,11 @@ uintptr_t DownReadyTrace::configure(int device, int groups, int timeout_ms, bool
     return reinterpret_cast<uintptr_t>(device_pointer);
 }
 
-void DownReadyTrace::reset(uint64_t iteration) {
+void DownReadyTrace::reset(uint64_t iteration, bool backward) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!host_) return;
     if (active_.load()) throw std::runtime_error("previous down-ready trace is still active");
-    if (returns_) returns_->reset(iteration % 2 != 0);
+    if (returns_) returns_->reset(backward);
     __atomic_store_n(host_, 0, __ATOMIC_RELEASE);
     observations_.clear();
     iteration_ = iteration;

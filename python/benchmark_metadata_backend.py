@@ -648,7 +648,7 @@ class BenchmarkMetadataBackend:
         """Optionally install metadata before staging completes and expose extents to an early binder."""
         if self.closed or self.failed or iteration != self.next_iteration:
             raise RuntimeError("benchmark metadata requires an active session and consecutive iterations")
-        if self.uniform_iterations and self._pending_retirement is not None:
+        if (self.uniform_iterations or self.caller_inputs) and self._pending_retirement is not None:
             raise RuntimeError("retire the completed benchmark route before generating its successor")
         split = split_staging_wait or on_metadata_installed is not None
         if split and not ((iteration or self.first_compute_reserved) and compute_extents and self.supports_metadata_before_staging):
@@ -664,7 +664,7 @@ class BenchmarkMetadataBackend:
             # Drain readers of both the peer records and our outgoing snapshot
             # before this rank or its peers can overwrite either for the next epoch.
             reuse_start = r_ready
-            if not self.uniform_iterations and iteration and self.retire_routing is not None:
+            if not self.uniform_iterations and not self.caller_inputs and iteration and self.retire_routing is not None:
                 self._check(self.retire_routing(self.handle, iteration - 1),
                             "retiring the previous benchmark routing")
                 reuse_start = time.perf_counter_ns()
@@ -741,7 +741,7 @@ class BenchmarkMetadataBackend:
                 device_indices=self.device_indices is not None, weight_storage=weight_storage,
                 forwarding_handoff=forwarding_handoff, reuse_barrier="peer_tcp" if use_peer_reuse else "gloo")
             self._last_stats = snapshot if split else snapshot.report
-            if self.uniform_iterations:
+            if self.uniform_iterations or self.caller_inputs:
                 self._pending_retirement = iteration
             self.next_iteration += 1
             return extents, released - started

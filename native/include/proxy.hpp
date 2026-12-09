@@ -18,6 +18,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -68,6 +69,10 @@ public:
     void run_iteration_payload(uint64_t iteration);
     void complete_iteration_step(uint64_t iteration);
     void complete_forward_step(uint64_t iteration);
+    void begin_training_forward(uint64_t iteration, bool save);
+    void release_forward(uint64_t iteration);
+    void activate_saved_forward(uint64_t iteration);
+    bool selected_backward(uint64_t iteration) const;
     uint64_t prepare_backward_step(uint64_t iteration);
     void run_backward_payload(uint64_t iteration);
     void start_backward_returns(uint64_t iteration);
@@ -152,7 +157,8 @@ private:
     std::unique_ptr<RdmaReturnState> rdma_returns_;
     void prepare_rdma_returns(uint64_t iteration);
     uint64_t forward_return_epoch(uint64_t iteration) const {
-        return config_.router_backward_combine_enabled ? 2 * iteration : iteration;
+        if (!config_.router_backward_combine_enabled) return iteration;
+        return config_.router_delayed_backward_enabled ? transport_epoch_.load() : 2 * iteration;
     }
     void prepare_return_epoch(uint64_t epoch);
     std::vector<std::pair<int32_t, double>> wait_return_epoch(uint64_t epoch);
@@ -383,17 +389,39 @@ private:
     void mark_local_nvlink_batch_phase_complete(
         LocalNvlinkBatchSyncPhase phase,
         uint64_t iteration) const;
-    // The route lives for one logical iteration. Each dispatch needs its own
-    // monotonically increasing transport epoch on every existing worker and QP.
+    // The benchmark pairs two dispatches per route. The training API selects
+    // an owned route independently for each consecutive transport operation.
     uint64_t forward_epoch(uint64_t iteration) const {
+        if (config_.router_delayed_backward_enabled) return transport_epoch_.load();
         return config_.router_backward_dispatch_enabled ? 2 * iteration : iteration;
     }
+    uint64_t backward_epoch(uint64_t iteration) const {
+        return config_.router_delayed_backward_enabled ? transport_epoch_.load() : forward_epoch(iteration) + 1;
+    }
     uint64_t route_iteration(uint64_t epoch) const {
+        if (config_.router_delayed_backward_enabled) return transport_route_.load();
         return config_.router_backward_dispatch_enabled ? epoch / 2 : epoch;
     }
     bool is_backward_epoch(uint64_t epoch) const {
+        if (config_.router_delayed_backward_enabled) return selected_backward_epoch_.load() == epoch;
         return config_.router_backward_dispatch_enabled && (epoch % 2);
     }
+    bool has_dispatch_budget(uint64_t epoch) const {
+        return !config_.num_iterations ||
+            (config_.router_backward_dispatch_enabled ? epoch / 2 : epoch) < config_.num_iterations;
+    }
+    struct SavedRoute {
+        std::unique_ptr<RouterRouting> source;
+        struct PeerRoute {
+            std::vector<ChunkDescriptor> chunks;
+            std::vector<uint8_t> masks;
+        };
+        std::vector<PeerRoute> peers;
+        CudaBuffers::SavedGather gather;
+    };
+    std::map<uint64_t, SavedRoute> saved_routes_;
+    std::atomic<uint64_t> transport_epoch_{0}, transport_route_{0};
+    std::atomic<uint64_t> selected_backward_epoch_{UINT64_MAX};
     void dispatch_completion(int node, int gpu, uint64_t epoch, std::size_t start, std::size_t count,
                              bool schedule);
     void run_iteration(uint64_t iteration);
@@ -649,7 +677,7 @@ private:
     std::vector<double> rdma_iteration_bandwidth_gbps_;
     std::vector<std::string> metadata_exchange_reports_;
     std::vector<std::string> rdma_bandwidth_reports_;
-    enum class PayloadState { Pending, ReadyForDone, ForwardDone, BackwardPrepared, BackwardDone,
+    enum class PayloadState { Pending, ReadyForDone, ForwardDone, SavedRouteActive, BackwardPrepared, BackwardDone,
                               BackwardReturnsActive, BackwardReturnsDone, Failed };
     PayloadState payload_state_{PayloadState::Pending};
     bool iteration_prepared_{false};

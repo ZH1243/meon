@@ -1,6 +1,7 @@
 """Hopper MoE backward dispatch, expert projections and gradient combine."""
 
 import ctypes
+from contextlib import nullcontext
 from functools import partial
 import math
 import time
@@ -22,13 +23,14 @@ def source_token_order(torch, experts, source_gpu, node, gpu, per_gpu):
     return rows[keep]
 
 
-def check_gradient_payload(torch, metadata, up, send):
+def check_gradient_payload(torch, metadata, up, send, expert_ids=None):
     # Transport a few original columns through the independent Gloo control
     # group. Check every routed token on both nodes, including remote x4 slices.
     cols = tuple(sorted({0, send.shape[1] // 3, send.shape[1] // 2, send.shape[1] - 1}))
     # Gloo deserializes these CPU tensors outside the compute thread.
     with torch.inference_mode(False):
-        originals = metadata._all((metadata.r.cpu(), send[:, cols].float().cpu()))
+        ids = metadata.r if expert_ids is None else expert_ids
+        originals = metadata._all((ids.cpu(), send[:, cols].float().cpu()))
     orders = []
     for (node, gpu), buf in zip(up.source_pairs, up.x_buffers):
         experts, values = originals[node * 8 + gpu]
@@ -124,7 +126,7 @@ class BackwardActivation:
 
     def _workspace(self, rows):
         dh = self.up.saved_h.new_empty((rows, self.up.gemm_dimension))
-        packed_x = self.send.new_empty((rows, self.send.shape[1]))
+        packed_x = self.send.new_empty((rows, self.send.shape[1])) if self.original is not None else None
         self._reserve_score_partials(rows)
         return dh, packed_x
 
@@ -151,7 +153,7 @@ class BackwardActivation:
                 self.dh_storage, self.packed_x_storage = self._workspace(len(self.up.output_storage))
             except self.torch.cuda.OutOfMemoryError:
                 pass
-            if self.packed_x_storage is None:
+            if self.dh_storage is None:
                 self.dh_storage, self.packed_x_storage = self._workspace(down.routes)
             _, launch = self.bind(down)
             launch()
@@ -166,11 +168,11 @@ class BackwardActivation:
             down.reset_outputs(down._written_output_rows)
             self.torch.cuda.current_stream(self.send.device).synchronize()
 
-    def bind(self, down):
+    def bind(self, down, up=None):
         """Compile before the barrier so every rank can immediately dispatch and compute."""
         from quack.gemm_runtime.host import run_gemm_epi_plan
 
-        up = self.up
+        up = self.up if up is None else up
         h = up.saved_h[:down.routes]
         if self.dh_storage is None or len(self.dh_storage) < down.routes:
             self.dh_storage = h.new_empty(h.shape)
@@ -203,30 +205,51 @@ class BackwardActivation:
         return rows, partial(run_gemm_epi_plan, plan, up.x_pool, down.weights, self.dh, h, args,
                              A_idx=idx, gather_table=table, gather_table_ready=up.ready_rows)
 
-    def run(self, iteration, stream, down, coordinator, native_call, *, validate, grad_output=None, outputs=None):
+    def save_forward(self, stream, down, *, validate):
+        from meon.saved_forward import SavedForward
+        with self.torch.cuda.stream(stream), self.torch.cuda.nvtx.range("meon/forward/save_for_backward"):
+            saved = SavedForward(self.metadata, down, validate=validate)
+            # Every rank joins forward_done after its last read of the receive pool.
+            stream.synchronize()
+            return saved
+
+    def run(self, iteration, stream, down, coordinator, native_call, *, validate, grad_output=None, outputs=None,
+            saved=None):
         from benchmark_metadata_backend import _generation_seed
 
         torch = self.torch
         stream.wait_stream(torch.cuda.current_stream(self.send.device))
-        with torch.inference_mode(), torch.cuda.stream(stream):
-            rows, launch = self.bind(down)
+        route = saved.replay(down) if saved is not None else nullcontext(down)
+        with torch.inference_mode(), torch.cuda.stream(stream), route as down:
+            if saved is not None and down.output_reset_policy == "before-down":
+                down.reset_outputs(down._written_output_rows)
+            up = self.up if saved is None else down.up
+            rows, launch = self.bind(down) if saved is None else self.bind(down, up)
             self._prepare_gradients(down)
             # Local staging overwrites part of the forward pool even before backward_start.
-            with torch.cuda.nvtx.range("meon/backward/pack_input"):
-                packed_x = self._pack_input(down.routes)
+            if saved is None:
+                with torch.cuda.nvtx.range("meon/backward/pack_input"):
+                    packed_x = self._pack_input(down.routes)
+            else:
+                packed_x = saved.packed_x
             batches = None
             if validate:
-                batches = reference_batches(torch, self.up, down)
-                check_packed_x(torch, self.up, packed_x, batches)
+                batches = reference_batches(torch, up, down)
+                if saved is None:
+                    check_packed_x(torch, up, packed_x, batches)
             if grad_output is None:
                 seed = _generation_seed(self.metadata.config.router_seed, self.metadata.rank, iteration)
                 self.generator.manual_seed(seed)
                 self.send.normal_(generator=self.generator)
             else:
                 self.input_grad.output, self.weight_grads.dw1, self.weight_grads.dw2, ds = outputs
-                self.input_grad.refresh_weights(self.up.weights)
+                self.input_grad.refresh_weights(up.weights)
                 self.send.copy_(grad_output)
-            self.metadata.staging.launch(stream)
+            if saved is None:
+                self.metadata.staging.launch(stream)
+            else:
+                torch.index_select(self.send, 0, saved.local_x3,
+                                   out=self.metadata.staging.destination[:len(saved.local_x3)])
             stream.synchronize()
             # Only a completed dispatch releases the registered send buffer for restoration.
             elapsed_ms = _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call)
@@ -234,20 +257,21 @@ class BackwardActivation:
                 if grad_output is not None:
                     from meon.score_gradients import packed_score_slots, scatter_score_gradients
                     with torch.cuda.nvtx.range("meon/backward/score_grad"):
-                        score_positions = packed_score_slots(self.metadata, self.up, down)
+                        score_positions = packed_score_slots(self.metadata, up, down)
                         scatter_score_gradients(down, *score_positions, self.score_partials[:down.routes])
-                self.weight_grads.launch(self.up, down, packed_x, self.dh, self.weighted_a)
+                self.weight_grads.launch(up, down, packed_x, self.dh, self.weighted_a)
                 with torch.cuda.nvtx.range("meon/backward/up_act_grad_combine"):
                     dx_times = self.input_grad.run(iteration, stream, down, self.dh, native_call,
                                                    scores=ds if grad_output is not None else None)
                 if validate:
-                    source_orders = check_gradient_payload(torch, self.metadata, self.up, self.send)
+                    source_orders = check_gradient_payload(torch, self.metadata, up, self.send,
+                                                           saved.validation[3] if saved is not None else None)
                     if down.routes:
-                        check_activation_gradient(torch, self.up, down, self.dh, self.weighted_a,
+                        check_activation_gradient(torch, up, down, self.dh, self.weighted_a,
                                                   batches=batches)
-                    check_weight_gradients(torch, self.up, packed_x, self.dh, self.weighted_a,
+                    check_weight_gradients(torch, up, packed_x, self.dh, self.weighted_a,
                                            self.weight_grads, batches)
-                    check_input_gradient(torch, self.metadata, self.up, self.dh, self.input_grad.output,
+                    check_input_gradient(torch, self.metadata, up, self.dh, self.input_grad.output,
                                          batches, source_orders)
                     print(f"Backward dX reference check passed: iteration={iteration}", flush=True)
             finally:

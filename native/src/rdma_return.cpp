@@ -84,7 +84,7 @@ uintptr_t Proxy::configure_rdma_returns(
     const auto allocation_row = product(width, element) + score_row_bytes_;
     if (allocation_row < score_row_bytes_) throw std::runtime_error("RDMA return row overflow");
     const auto groups = (width / tile + group_tiles - 1) / group_tiles;
-    const auto total_groups = product(groups, forward_return_epoch(config_.num_iterations));
+    const auto total_groups = product(groups, product(config_.num_iterations, config_.router_backward_combine_enabled ? 2 : 1));
     if (total_groups >= kReturnSequenceLimit) throw std::runtime_error("too many RDMA return groups");
     if (config_.rdma_qp_calibration_enabled && !rdma_qp_calibration_complete_)
         calibrate_rdma_qps();
@@ -207,7 +207,8 @@ void Proxy::prepare_rdma_returns(uint64_t iteration) {
     state.complete = false;
     // Rebuild group zero for the score payload on backward and remove it on the next forward.
     const bool refresh_chunks = config_.router_dynamic_routing_enabled &&
-        (score_row_bytes_ || !(config_.router_backward_combine_enabled && is_backward_epoch(iteration)));
+        (config_.router_delayed_backward_enabled || score_row_bytes_ ||
+         !(config_.router_backward_combine_enabled && is_backward_epoch(iteration)));
     for (auto& p : state.peers) {
         p.next_group = 0;
         if (refresh_chunks) {

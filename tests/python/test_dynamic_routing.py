@@ -139,6 +139,39 @@ class DynamicRoutingTests(unittest.TestCase):
             fixed = make_up(activation=None)
             self.assertIs(fixed.route_weights, fixed.weight_storage)
 
+    def test_saved_and_forward_only_launches_rebind_preactivation(self):
+        for prepared in (True, False):
+            eager, launches = Mock(), []
+
+            def new_plan(pool, weights, *, A_idx, gather_work_table, postact_out, **options):
+                def bind_launch(rows, work):
+                    def launch(**kwargs):
+                        launches.append(options.get("preact_out"))
+                    return SimpleNamespace(indices=(A_idx[:rows],), table=gather_work_table[:work],
+                                           output=postact_out[:rows], launch=launch)
+                return SimpleNamespace(bind_launch=bind_launch)
+
+            plan = SimpleNamespace(from_pooled=new_plan)
+            modules = {"quack.gemm_interface": SimpleNamespace(gemm_act=eager),
+                       "quack.hopper_swiglu_gather": SimpleNamespace(HopperSwiGLUGatherPlan=plan)}
+            with self.up_runner_factory(pooled=True, weighted=True, **modules) as make_up:
+                up = make_up(activation="swiglu", prepared_up_gemm=prepared, save_preact=True,
+                             output_dimension=256, routing_extents=(2, 1))
+                for save, rows in ((True, 2), (False, 7), (True, 2)):
+                    up.set_save_preact(save)
+                    up.bind_routing(rows, 1)
+                    up.launch()
+                    if prepared:
+                        operand = launches[-1]
+                    else:
+                        self.assertEqual(eager.call_args.kwargs["store_preact"], save)
+                        operand = eager.call_args.kwargs.get("preact_out")
+                    if save:
+                        self.assertEqual(operand.data_ptr(), up.saved_h.data_ptr())
+                    else:
+                        self.assertIsNone(operand)
+                        self.assertIsNone(up.saved_h)
+
     def test_first_reservation_keeps_exchange_slots_and_grows_paired_activations(self):
         launch = Mock()
         with self.up_runner_factory(pooled=True, weighted=True, **{

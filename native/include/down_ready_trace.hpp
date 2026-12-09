@@ -17,7 +17,7 @@ class DownReadyTrace {
 public:
     ~DownReadyTrace();
     uintptr_t configure(int device, int groups, int timeout_ms, bool mock);
-    void reset(uint64_t iteration);
+    void reset(uint64_t iteration, bool backward = false);
     void poll();
     void cancel();
     bool read(uint64_t iteration, std::vector<std::pair<int32_t, double>>& observations);

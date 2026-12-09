@@ -2202,6 +2202,8 @@ done
 
 On node 0, export both captures. The checker requires one W1 repack in warmup and one per live rank-iteration for the packed path, and zero in both places for the shared path. It correlates the NVTX launch thread and CUDA correlation ID with the GPU kernel. It also checks for report 11's BF16 `direct_copy_kernel_cuda` with 458,752 blocks of 128 threads on the compute stream between input gather and dX. [Trace checker](../scripts/backward_dx_profile.py)
 
+For current single-layer training captures, `meon/forward/pack_input` must finish before the backward API range begins. Use `api_to_final_ms` to measure the time from that call to the final combine. The checker also accepts historical captures with the input gather inside backward.
+
 ```bash
 for mode in off on; do
     stem="$dx_profiles/$mode-node0"

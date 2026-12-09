@@ -608,7 +608,8 @@ bool Proxy::routing_install_required(uint64_t iteration) const {
         (config_.num_iterations && iteration >= config_.num_iterations))
         throw std::runtime_error("iteration routing requires the next consecutive iteration");
     if (routing_iteration_ == iteration) return false;
-    if (iteration_prepared_) throw std::runtime_error("cannot replace routing for a pending iteration");
+    if (iteration_prepared_ || payload_state_ != PayloadState::Pending)
+        throw std::runtime_error("cannot replace routing for a pending iteration");
     return true;
 }
 
@@ -1293,7 +1294,7 @@ void Proxy::prepare_return_epoch(uint64_t epoch) {
         return_group_progress_.reset(epoch);
     }
     prepare_rdma_returns(epoch);
-    down_ready_trace_.reset(epoch);
+    down_ready_trace_.reset(epoch, config_.router_backward_combine_enabled && is_backward_epoch(epoch));
 }
 
 void Proxy::run_iteration_payload(uint64_t iteration) {
@@ -1335,12 +1336,71 @@ void Proxy::complete_forward_step(uint64_t iteration) {
     }
 }
 
-uint64_t Proxy::prepare_backward_step(uint64_t iteration) {
-    if (!config_.router_backward_dispatch_enabled || routing_iteration_ != iteration ||
+void Proxy::begin_training_forward(uint64_t iteration, bool save) {
+    if (!config_.router_delayed_backward_enabled || payload_state_ != PayloadState::Pending ||
+        !routing_install_required(iteration) || benchmark_expert_lists_borrowed_)
+        throw std::runtime_error("begin a training forward before installing its route");
+    cuda_buffers_.set_save_forward(save);
+}
+
+void Proxy::release_forward(uint64_t iteration) {
+    if (!config_.router_delayed_backward_enabled || routing_iteration_ != iteration ||
         payload_state_ != PayloadState::ForwardDone)
+        throw std::runtime_error("release requires the completed training forward");
+    if (config_.router_backward_combine_enabled) wait_return_epoch(forward_return_epoch(iteration));
+    std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+    if (cuda_buffers_.save_forward()) {
+        SavedRoute route;
+        route.source = active_routing().snapshot_dispatch_route();
+        for (const auto& peer : peers_) route.peers.push_back({peer.receive_chunks, peer.router_x4});
+        route.gather = cuda_buffers_.save_backward_gather(iteration);
+        saved_routes_.emplace(iteration, std::move(route));
+    }
+    iteration_prepared_ = false;
+    payload_state_ = PayloadState::Pending;
+    transport_route_.store(++completed_routing_iterations_);
+    ++transport_epoch_;
+}
+
+void Proxy::activate_saved_forward(uint64_t iteration) {
+    std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+    auto found = saved_routes_.find(iteration);
+    if (!config_.router_delayed_backward_enabled || found == saved_routes_.end() ||
+        payload_state_ != PayloadState::Pending || benchmark_expert_lists_borrowed_ ||
+        routing_iteration_ == completed_routing_iterations_.load())
+        throw std::runtime_error("backward requires an outstanding context and retired forward readers");
+    auto& saved = found->second;
+    try {
+        iteration_source_ = std::move(saved.source);
+        for (std::size_t i = 0; i < peers_.size(); ++i) {
+            peers_[i].router_x4 = std::move(saved.peers[i].masks);
+            peers_[i].receive_chunks = std::move(saved.peers[i].chunks);
+        }
+        prepare_forwarding_routing_tables();
+        routing_iteration_ = prepared_iteration_ = iteration;
+        transport_route_.store(iteration);
+        selected_backward_epoch_.store(transport_epoch_.load());
+        local_router_input_staged_ = true;
+        payload_state_ = PayloadState::SavedRouteActive;
+    } catch (...) {
+        payload_state_ = PayloadState::Failed;
+        throw;
+    }
+}
+
+bool Proxy::selected_backward(uint64_t iteration) const {
+    return config_.router_delayed_backward_enabled && is_backward_epoch(transport_epoch_.load()) &&
+           transport_route_.load() == iteration;
+}
+
+uint64_t Proxy::prepare_backward_step(uint64_t iteration) {
+    const bool delayed = config_.router_delayed_backward_enabled;
+    if (!config_.router_backward_dispatch_enabled || routing_iteration_ != iteration ||
+        payload_state_ != (delayed ? PayloadState::SavedRouteActive : PayloadState::ForwardDone))
         throw std::runtime_error("backward_start requires the matching forward_done");
     try {
-        const auto rows = cuda_buffers_.prepare_backward_gather(iteration);
+        const auto rows = cuda_buffers_.prepare_backward_gather(iteration,
+            delayed ? &saved_routes_.at(iteration).gather : nullptr);
         {
             std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
             for (auto& peer : peers_)
@@ -1348,7 +1408,8 @@ uint64_t Proxy::prepare_backward_step(uint64_t iteration) {
             reset_peer_forwarding_progress();
             prepare_local_forwarding_routing_table();
         }
-        const auto epoch = forward_epoch(iteration) + 1;
+        iteration_prepared_ = true;
+        const auto epoch = backward_epoch(iteration);
         if (forwarding_rounds_) forwarding_round_requested_.store(epoch + 1, std::memory_order_release);
         // All QP baselines and device readiness cells are reset before peers
         // leave backward_start. No gradient transfer has been enqueued yet.
@@ -1366,7 +1427,7 @@ void Proxy::run_backward_payload(uint64_t iteration) {
         payload_state_ != PayloadState::BackwardPrepared)
         throw std::runtime_error("backward dispatch requires the matching backward_start");
     try {
-        run_iteration(forward_epoch(iteration) + 1);
+        run_iteration(backward_epoch(iteration));
         cuda_buffers_.finish_backward_gather(iteration, false);
         payload_state_ = PayloadState::BackwardDone;
     } catch (...) {
@@ -1381,12 +1442,12 @@ void Proxy::start_backward_returns(uint64_t iteration) {
         payload_state_ != PayloadState::BackwardDone)
         throw std::runtime_error("backward returns require the matching completed gradient dispatch");
     try {
-        const auto forward = forward_return_epoch(iteration);
-        wait_return_epoch(forward);
-        prepare_return_epoch(forward + 1);
+        if (!config_.router_delayed_backward_enabled) wait_return_epoch(forward_return_epoch(iteration));
+        const auto epoch = backward_epoch(iteration);
+        prepare_return_epoch(epoch);
         // The pinned counts and scatter addresses still describe the forward route.
         // Per-group copies acquire the new producer's prefix before reading payload.
-        down_ready_trace_.arm_returns(forward + 1);
+        down_ready_trace_.arm_returns(epoch);
         payload_state_ = PayloadState::BackwardReturnsActive;
     } catch (...) {
         payload_state_ = PayloadState::Failed;
@@ -1400,7 +1461,7 @@ void Proxy::finish_backward_returns(uint64_t iteration) {
         throw std::runtime_error("backward return completion requires the matching active returns");
     try {
         finish_rdma_returns();
-        wait_return_epoch(forward_return_epoch(iteration) + 1);
+        wait_return_epoch(backward_epoch(iteration));
         payload_state_ = PayloadState::BackwardReturnsDone;
     } catch (...) {
         payload_state_ = PayloadState::Failed;
@@ -1416,7 +1477,7 @@ void Proxy::complete_iteration_step(uint64_t iteration) {
         throw std::runtime_error("iteration completion requires the matching finished payload");
     try {
         cuda_buffers_.check_early_up_cancelled();
-        synchronize_iteration(forward_epoch(iteration) + (config_.router_backward_dispatch_enabled ? 1 : 0));
+        synchronize_iteration(config_.router_backward_dispatch_enabled ? backward_epoch(iteration) : forward_epoch(iteration));
         cuda_buffers_.check_down_metadata_error();
     } catch (...) {
         // Some peers may already have consumed our marker.
@@ -1427,7 +1488,18 @@ void Proxy::complete_iteration_step(uint64_t iteration) {
     iteration_prepared_ = false;
     if (config_.router_dynamic_routing_enabled) {
         dynamic_payload_active_.store(false);
-        ++completed_routing_iterations_;
+        if (config_.router_delayed_backward_enabled) {
+            std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+            saved_routes_.erase(iteration);
+            iteration_source_.reset();
+            // Metadata exchange numbers only forwards. Its next reuse marker
+            // names the most recently retired exchange, even after several backwards.
+            routing_iteration_ = completed_routing_iterations_.load() - 1;
+            transport_route_.store(completed_routing_iterations_.load());
+            ++transport_epoch_;
+        } else {
+            ++completed_routing_iterations_;
+        }
     }
 }
 
@@ -1707,7 +1779,8 @@ std::shared_lock<std::shared_mutex> Proxy::lock_installed_combine_route() const 
 
 void Proxy::require_installed_combine_route() const {
     if (!initialized_ || !config_.router_dynamic_routing_enabled || iteration_prepared_ ||
-        routing_failed_ || routing_iteration_ != completed_routing_iterations_.load())
+        routing_failed_ || (payload_state_ != PayloadState::SavedRouteActive &&
+                            routing_iteration_ != completed_routing_iterations_.load()))
         throw std::runtime_error("combine rows require a freshly installed, idle dynamic route");
 }
 
@@ -1899,7 +1972,7 @@ void Proxy::arm_return_copies(uint64_t iteration) {
 
 void Proxy::finish_run() {
     if (!initialized_) throw std::runtime_error("proxy is not initialized");
-    if (payload_state_ != PayloadState::Pending || early_forward_result_.valid() ||
+    if (payload_state_ != PayloadState::Pending || !saved_routes_.empty() || early_forward_result_.valid() ||
         (prepared_forwarding_ && prepared_forwarding_->staging.epoch > forward_epoch(completed_routing_iterations_.load())))
         throw std::runtime_error("cannot finish run with an incomplete iteration");
     if (config_.num_iterations != 0) {
@@ -1978,6 +2051,9 @@ void Proxy::shutdown() {
     local_publication_binding_ = {};
     benchmark_compute_reserved_ = false;
     completed_routing_iterations_ = 0;
+    saved_routes_.clear();
+    transport_route_ = transport_epoch_ = 0;
+    selected_backward_epoch_ = UINT64_MAX;
     metadata_reuse_iteration_.reset();
     dynamic_payload_active_.store(false);
     routing_failed_ = false;
@@ -2538,6 +2614,8 @@ void Proxy::synchronize_peer_ready(const PeerAddress& peer_addr, PeerState& peer
     constexpr char backward_combine[] = "backward_combine_v1";
     if (config_.router_backward_dispatch_enabled)
         local += std::string(" ") + (config_.router_backward_combine_enabled ? backward_combine : backward_mode);
+    constexpr char delayed_mode[] = "delayed_backward_v1";
+    if (config_.router_delayed_backward_enabled) local += std::string(" ") + delayed_mode;
     const auto remote = channel ? channel->exchange(local, config_.completion_timeout_ms) :
         connection_manager_.exchange_control_message(peer_addr, local, config_.completion_timeout_ms);
     const bool mock_echo = config_.mock_mode && remote == local;
@@ -2546,15 +2624,18 @@ void Proxy::synchronize_peer_ready(const PeerAddress& peer_addr, PeerState& peer
         throw std::runtime_error("peer ready synchronization mismatch: " + remote);
     }
     if (!mock_echo) {
-        bool remote_backward = false, remote_combine = false, persistent = false;
+        bool remote_backward = false, remote_combine = false, remote_delayed = false, persistent = false;
         std::istringstream features(remote.substr(expected.size()));
         for (std::string feature; features >> feature;) {
             if (feature == backward_mode) remote_backward = true;
             if (feature == backward_combine) remote_combine = remote_backward = true;
+            if (feature == delayed_mode) remote_delayed = true;
             if (feature == capability) persistent = true;
         }
         if (remote_backward != config_.router_backward_dispatch_enabled)
             throw std::runtime_error("backward dispatch mode differs across RDMA peers");
+        if (remote_delayed != config_.router_delayed_backward_enabled)
+            throw std::runtime_error("delayed backward mode differs across RDMA peers");
         if (remote_combine != config_.router_backward_combine_enabled)
             throw std::runtime_error("backward combine mode differs across RDMA peers");
         if (persistent) peer.iteration_control = std::move(channel);
@@ -2942,7 +3023,8 @@ void Proxy::initialize_nvlink_forward_notifications() {
         (config_.nvlink_forward_notification_scheduling_diagnostics ? 16U : 0U) |
         (config_.nvlink_return_local_batch_sync_enabled ? 32U : 0U) |
         (config_.router_backward_dispatch_enabled ? 64U : 0U) |
-        (config_.router_backward_combine_enabled ? 128U : 0U);
+        (config_.router_backward_combine_enabled ? 128U : 0U) |
+        (config_.router_delayed_backward_enabled ? 256U : 0U);
 
     auto* queues = reinterpret_cast<NvlinkForwardNotificationQueue*>(
         reinterpret_cast<char*>(mapping) + sizeof(NvlinkForwardNotificationHeader));
@@ -3076,7 +3158,8 @@ void Proxy::prepare_forwarding_notification_destinations() {
         (config_.nvlink_forward_notification_scheduling_diagnostics ? 16U : 0U) |
         (config_.nvlink_return_local_batch_sync_enabled ? 32U : 0U) |
         (config_.router_backward_dispatch_enabled ? 64U : 0U) |
-        (config_.router_backward_combine_enabled ? 128U : 0U);
+        (config_.router_backward_combine_enabled ? 128U : 0U) |
+        (config_.router_delayed_backward_enabled ? 256U : 0U);
     const auto queue_count = static_cast<std::size_t>(config_.num_gpus_per_node) *
         (config_.nvlink_return_completion_notifications_enabled ? 2 : 1);
     const auto entry_bytes = sizeof(NvlinkForwardNotification);
@@ -4247,7 +4330,9 @@ void Proxy::synchronize_iteration_phase(const std::string& phase, uint64_t itera
         return;
     }
     const auto started = std::chrono::steady_clock::now();
-    exchange_peer_phase(phase, iteration, transport_only ? &early_forward_stop_ : nullptr);
+    const auto peer_phase = config_.router_delayed_backward_enabled
+        ? phase + " route=" + std::to_string(route_iteration(iteration)) : phase;
+    exchange_peer_phase(peer_phase, iteration, transport_only ? &early_forward_stop_ : nullptr);
     const auto peer_ready = std::chrono::steady_clock::now();
     synchronize_local_iteration_phase(phase, iteration, transport_only);
     const auto local_ready = std::chrono::steady_clock::now();
@@ -4303,7 +4388,10 @@ void Proxy::synchronize_local_iteration_phase(const std::string& phase, uint64_t
         throw std::runtime_error("local iteration shared memory is not initialized");
     }
 
-    const uint64_t marker = iteration + 1;
+    // Each forward ID has one start/done pair in each direction. A rank selecting
+    // another context must not satisfy this barrier at the same transport epoch.
+    const uint64_t marker = config_.router_delayed_backward_enabled
+        ? 2 * route_iteration(iteration) + 1 + is_backward_epoch(iteration) : iteration + 1;
     uint64_t Proxy::LocalIterationSyncSlot::* marker_field = nullptr;
     if (start) {
         marker_field = &LocalIterationSyncSlot::iteration_start;
@@ -6700,7 +6788,7 @@ void Proxy::prepared_forwarding_ready_loop() {
         return !cancelled();
     };
     for (uint64_t iteration = 0;
-         !cancelled() && (config_.num_iterations == 0 || route_iteration(iteration) < config_.num_iterations);
+         !cancelled() && has_dispatch_budget(iteration);
          ++iteration) {
         const auto marker = iteration + 1;
         if (config_.nvlink_forward_local_staging_prepared_enabled) {
@@ -6772,7 +6860,7 @@ void Proxy::ping_pong2_ready_loop() {
     std::vector<PreparedBatchCursor> cursors(peers_.size());
     const auto cancelled = [&] { return forwarding_stop_.load() || state.failed.load(); };
     for (uint64_t iteration = 0;
-         !cancelled() && (config_.num_iterations == 0 || route_iteration(iteration) < config_.num_iterations);
+         !cancelled() && has_dispatch_budget(iteration);
          ++iteration) {
         {
             std::unique_lock<std::mutex> lock(state.mutex);

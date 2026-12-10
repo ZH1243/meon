@@ -201,6 +201,23 @@ class DynamicRoutingTests(unittest.TestCase):
             self.assertIsNot(up.output_storage, bases[0])
             self.assertIsNot(up.preact_storage, bases[1])
 
+    def test_shared_workspace_factor_rounds_and_caps_both_activation_buffers(self):
+        with self.up_runner_factory(pooled=True, weighted=True, **{
+                "quack.gemm_interface": SimpleNamespace(gemm_act=Mock())}) as make_up:
+            # Two registered source prefixes of up to 256 rows each.
+            for factor, rows in ((0.001, 2), (0.5, 52), (2.0, 202), (1e308, 512)):
+                with self.subTest(factor=factor):
+                    up = make_up(activation="swiglu", prepared_up_gemm=False, save_preact=True,
+                                 initial_assignment_rows=101, up_gemm_workspace_capacity_factor=factor)
+                    self.assertEqual(up.output_storage.shape, (rows, 16))
+                    self.assertEqual(up.preact_storage.shape, (rows, 32))
+                    output, preact = up.output_storage, up.preact_storage
+                    up.bind_routing(rows // 2, 1)
+                    self.assertEqual(up.output.data_ptr(), output.data_ptr())
+                    self.assertEqual(up.saved_h.data_ptr(), preact.data_ptr())
+            with self.assertRaisesRegex(ValueError, "finite and positive"):
+                make_up(activation="swiglu", initial_assignment_rows=101, up_gemm_workspace_capacity_factor=-1)
+
     def test_only_gpu_scatter_and_projection_checks_read_live_weights(self):
         with self.up_runner_factory(weighted=True) as make_up:
             torch = self.torch

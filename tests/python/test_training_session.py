@@ -22,6 +22,23 @@ except ImportError:
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_shared_up_workspace_factor_reaches_compute_only(self):
+        from rdma_proxy_worker import compute_options
+
+        flag = "--up-gemm-workspace-capacity-factor"
+        key = "up_gemm_workspace_capacity_factor"
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        with patch.dict(os.environ, env):
+            for config, overrides, expected in (
+                    ([], {}, 1.5), ([flag, "2"], {}, 2), ({key: 0.5}, {}, 0.5),
+                    ([flag + "=2"], {key: 1.25}, 1.25)):
+                args, native, rank = resolve_config(config, overrides)
+                self.assertEqual(compute_options(args, rank)[key], expected)
+                self.assertFalse(any(key in arg.replace("-", "_") for arg in native))
+            for value in (0, -1, float("inf"), float("nan")):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "finite and positive"):
+                    resolve_config([], {key: value})
+
     def test_backward_dx_use_forward_w1_is_a_worker_option(self):
         env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
         flag = "--backward-dx-use-forward-w1"

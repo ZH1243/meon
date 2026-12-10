@@ -2,6 +2,7 @@
 
 import math
 import threading
+from functools import wraps
 
 import rdma_proxy_worker as worker
 from .config import resolve_config
@@ -17,6 +18,19 @@ def _aligned_contiguous(tensor):
     dense = tensor.detach().contiguous()
     # A contiguous slice may begin inside an allocation at a non-TMA-aligned offset.
     return dense.clone() if dense.data_ptr() % 16 else dense
+
+
+def _accept_saved_forward_aliases(init):
+    @wraps(init)
+    def initialize(*args, **kwargs):
+        for old, new in (("num_moe_layers", "reserve_saved_forward_slots"),
+                         ("saved_row_capacity_factor", "saved_for_backward_slot_capacity_factor")):
+            if old in kwargs:
+                if new in kwargs:
+                    raise TypeError(f"pass only one of {new} and {old}")
+                kwargs[new] = kwargs.pop(old)
+        return init(*args, **kwargs)
+    return initialize
 
 
 class ForwardContext:
@@ -51,12 +65,14 @@ class Proxy:
 
     close_request = object()
 
-    def __init__(self, torch, device, warmup_weights, *, num_moe_layers=0, saved_row_capacity_factor=1.5):
+    @_accept_saved_forward_aliases
+    def __init__(self, torch, device, warmup_weights, *, reserve_saved_forward_slots=0,
+                 saved_for_backward_slot_capacity_factor=1.5):
         self._torch = torch
         self.device = torch.device("cuda", device)
         self._warmup_weights = warmup_weights
-        self._num_moe_layers = num_moe_layers
-        self._saved_row_capacity_factor = saved_row_capacity_factor
+        self._reserve_saved_forward_slots = reserve_saved_forward_slots
+        self._saved_for_backward_slot_capacity_factor = saved_for_backward_slot_capacity_factor
         self._lock = threading.Lock()
         self._engine = self._metadata = self._send = None
         self._contexts = {}
@@ -66,12 +82,12 @@ class Proxy:
 
     def bind_runtime(self, metadata, local_experts, intermediate_size, num_iterations, control=None):
         # This runs inside the collectively checked training setup.
-        if type(self._num_moe_layers) is not int or self._num_moe_layers < 0:
-            raise ValueError("num_moe_layers must be a nonnegative integer")
-        factor = self._saved_row_capacity_factor
+        if type(self._reserve_saved_forward_slots) is not int or self._reserve_saved_forward_slots < 0:
+            raise ValueError("reserve_saved_forward_slots must be a nonnegative integer")
+        factor = self._saved_for_backward_slot_capacity_factor
         if (isinstance(factor, bool) or not isinstance(factor, (int, float))
                 or not math.isfinite(factor) or factor <= 0):
-            raise ValueError("saved_row_capacity_factor must be finite and positive")
+            raise ValueError("saved_for_backward_slot_capacity_factor must be finite and positive")
         self._metadata = metadata
         self._control = control or TrainingControl(metadata)
         self._send = metadata.staging.source
@@ -89,16 +105,16 @@ class Proxy:
         return tuple(w.zero_() for w in self.first_gradients[1:3])
 
     def reserve_saved_forwards(self, down, options, async_scatter):
-        if not self._num_moe_layers:
+        if not self._reserve_saved_forward_slots:
             return None
         from down_wave_schedule import DownWaveGeometry
         from .saved_forward import SavedForwardPool
 
         metadata = self._metadata
-        rows = math.ceil(self._saved_row_capacity_factor * metadata.r.numel())
+        rows = math.ceil(self._saved_for_backward_slot_capacity_factor * metadata.r.numel())
         geometry = DownWaveGeometry.for_options(down.up, options)
         inverse = down.combine_output_to_input if async_scatter is None else async_scatter.inverse
-        return SavedForwardPool(metadata, down, geometry, inverse, self._num_moe_layers, rows,
+        return SavedForwardPool(metadata, down, geometry, inverse, self._reserve_saved_forward_slots, rows,
                                 validate=options.check_projections)
 
     def _allocate_gradients(self):
@@ -263,19 +279,26 @@ class Proxy:
         self.close()
 
 
-def initialize_proxy(config=None, *, warmup_weights=None, num_moe_layers=0, saved_row_capacity_factor=1.5, **options):
+@_accept_saved_forward_aliases
+def initialize_proxy(config=None, *, warmup_weights=None, reserve_saved_forward_slots=0,
+                     saved_for_backward_slot_capacity_factor=1.5, up_gemm_workspace_capacity_factor=None, **options):
     """Collectively initialize the H800 training profile.
 
-    num_moe_layers reserves that many simultaneously outstanding saved forwards.
-    Each slot starts with ceil(saved_row_capacity_factor * top_k * local_tokens)
-    rows. Zero keeps the per-forward allocation path.
+    reserve_saved_forward_slots sets the number of per-GPU slots allocated at
+    startup for outstanding forwards. Zero uses per-forward allocations.
+    Each slot starts with ceil(saved_for_backward_slot_capacity_factor * top_k
+    * local_tokens) rows. The independent up_gemm_workspace_capacity_factor
+    sizes the shared up-GEMM activation buffers. Omit it to inherit the worker
+    configuration (default 1.5).
     """
+    if up_gemm_workspace_capacity_factor is not None:
+        options["up_gemm_workspace_capacity_factor"] = up_gemm_workspace_capacity_factor
     args, native_args, rank = resolve_config(config, options)
     device = int(rank["cuda_device_id"])
     torch = worker.import_torch_for_proxy(device)
     library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)
-    proxy = Proxy(torch, device, warmup_weights, num_moe_layers=num_moe_layers,
-                  saved_row_capacity_factor=saved_row_capacity_factor)
+    proxy = Proxy(torch, device, warmup_weights, reserve_saved_forward_slots=reserve_saved_forward_slots,
+                  saved_for_backward_slot_capacity_factor=saved_for_backward_slot_capacity_factor)
     proxy._engine = worker.proxy_iterations(library, native_args, device, training=proxy,
                                             **worker.compute_options(args, rank))
     with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():

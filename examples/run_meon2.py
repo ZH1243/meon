@@ -9,6 +9,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from meon import initialize_proxy
+from rdma_proxy_worker import add_up_gemm_workspace_argument
 from run_meon import gather
 
 
@@ -140,10 +141,14 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--report-peak-memory", action="store_true",
                         help="report per-rank peak allocated and reserved PyTorch CUDA bytes, including setup")
-    parser.add_argument("--num-moe-layers", type=int, default=3, metavar="SLOTS",
-                        help="saved-forward slots to reserve for the three-layer stack (0 disables reservation)")
-    parser.add_argument("--saved-row-capacity-factor", type=float, default=1.5,
-                        help="initial assignment capacity per slot, relative to the balanced load")
+    parser.add_argument("--reserve-saved-forward-slots", "--num-moe-layers", type=int, default=3, metavar="SLOTS",
+                        help="saved-forward buffer slots to reserve on each GPU at startup "
+                             "(default %(default)s, 0 uses per-forward allocations)")
+    parser.add_argument("--saved-for-backward-slot-capacity-factor", "--saved-row-capacity-factor",
+                        type=float, default=1.5, metavar="FACTOR",
+                        help="initial row capacity of each context saved for backward, as a multiple "
+                             "of top_k times local tokens (default %(default)s)")
+    add_up_gemm_workspace_argument(parser, default=None)
     options, worker_options = parser.parse_known_args()
     if options.num_iterations <= 0:
         parser.error("--num_iterations must be positive")
@@ -156,9 +161,12 @@ def main():
     try:
         if options.report_peak_memory:
             torch.cuda.reset_peak_memory_stats()
-        with initialize_proxy(worker_options, num_iterations=3 * options.num_iterations,
-                              num_moe_layers=options.num_moe_layers,
-                              saved_row_capacity_factor=options.saved_row_capacity_factor) as ep:
+        with initialize_proxy(
+            worker_options, num_iterations=3 * options.num_iterations,
+            reserve_saved_forward_slots=options.reserve_saved_forward_slots,
+            saved_for_backward_slot_capacity_factor=options.saved_for_backward_slot_capacity_factor,
+            up_gemm_workspace_capacity_factor=options.up_gemm_workspace_capacity_factor,
+        ) as ep:
             e, d, h = ep.local_experts, ep.token_dimension, ep.intermediate_size
             kw = dict(device=ep.device, dtype=ep.dtype)
             parameters = [(torch.randn(e, 2 * h, d, **kw).mul_(1 / math.sqrt(d)).mT,

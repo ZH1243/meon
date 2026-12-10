@@ -139,7 +139,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
                    benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False,
                    first_reserved=False, ready_replay=False, fail_scatter_reservation=False, training_driver=None,
-                   native_training_control=False):
+                   native_training_control=False, up_gemm_workspace_capacity_factor=1.5):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -401,8 +401,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 if first_reserved:
                     test.assertIsNone(routing_extents)
                     test.assertEqual(kwargs["initial_assignment_rows"], 65536)
+                    test.assertEqual(kwargs["up_gemm_workspace_capacity_factor"], up_gemm_workspace_capacity_factor)
                     self.epoch = -1
-                    self.output_storage = SimpleNamespace(shape=(98304, 4))
+                    self.output_storage = SimpleNamespace(shape=(int(65536 * up_gemm_workspace_capacity_factor), 4))
                     self.weights = [object()]
                     self.ready_rows = Mock()
                 else:
@@ -647,7 +648,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     expert_gemm_m_tile=128, expert_gemm_n_tile=128,
                     expert_gemm_k_tile=None, expert_gemm_cluster_m=2, expert_gemm_max_swizzle_size=1,
                     quack_root=Path("."), down_options=options, trace_up_launch=trace_up_launch,
-                    up_gemm_bind_thread=up_gemm_bind_thread)
+                    up_gemm_bind_thread=up_gemm_bind_thread,
+                    up_gemm_workspace_capacity_factor=up_gemm_workspace_capacity_factor)
                 if training_driver:
                     training = Mock(close_request=object(), first_gradients=(1, 2, 3, 4))
                     training.bind_runtime.return_value = ("warm-w1", "warm-w2")
@@ -784,7 +786,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             with self.subTest(thread=thread, rows=rows), patch(
                     "down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=waves):
                 events, report = self.run_worker(
-                    compute=True, rows_per_epoch=rows, first_reserved=True, early=True,
+                    compute=True, rows_per_epoch=rows, first_reserved=True, early=True, up_gemm_workspace_capacity_factor=2,
                     native_publication=True, metadata_before_staging=True, up_gemm_bind_thread=thread,
                     scatter_publication="threaded", native_returns=True, inter_combine=True,
                     down_factory=self.down_factory)

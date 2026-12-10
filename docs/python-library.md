@@ -70,7 +70,17 @@ Pass `save_for_backward=False` on all ranks to receive `(output, None)`. This ca
 
 `initialize_proxy(num_iterations=N)` budgets **N forward calls**, including forward-only calls. All ranks must use the same budget. The session closes automatically after the final forward and consumption of all its outstanding contexts. A collective early close retires any remaining contexts. The application retains ownership of an existing default process group, such as NCCL. With no existing group, meon creates and owns a Gloo default group.
 
-`initialize_proxy(num_moe_layers=3, saved_row_capacity_factor=1.5)` reserves storage on each rank for three **simultaneously outstanding saved forwards** before initialization returns. Both are training API keywords. Omitting `num_moe_layers` or setting it to zero uses the original per-forward allocations. The factor defaults to 1.5 and accepts any finite positive value. Each slot initially holds `ceil(factor * top_k * T)` rows of packed X with width `D` and interleaved SwiGLU H with width `2*I`.
+The following settings reserve three saved-forward slots and a shared up-GEMM workspace per GPU.
+
+```python
+ep = initialize_proxy(reserve_saved_forward_slots=3,
+                      saved_for_backward_slot_capacity_factor=1.5,
+                      up_gemm_workspace_capacity_factor=1.25)
+```
+
+`reserve_saved_forward_slots` sets how many **simultaneously outstanding saved forwards** have a slot ready at startup. The API default of zero uses per-forward allocations. `saved_for_backward_slot_capacity_factor` sets each slot's initial capacity to `ceil(factor * top_k * T)` rows of packed X with width `D` and interleaved SwiGLU H with width `2*I`. The older keywords `num_moe_layers` and `saved_row_capacity_factor` are aliases for these two settings.
+
+`up_gemm_workspace_capacity_factor` sizes the **shared** up-GEMM output A and working preactivation H, which successive layers reuse. The worker rounds the scaled balanced load up to equal per-source prefixes and caps each prefix at its registered index capacity. Backward warmup also uses this workspace's row count for its shared activation-gradient scratch. Both capacity factors default to 1.5 and accept finite positive values. At 8,192 tokens per GPU and top-8 routing, the example above reserves 98,304 rows per saved slot and 81,920 shared workspace rows. The startup log's `output_capacity_rows` reports the shared workspace. [Up-GEMM reservation and growth](architecture.md#up-scatter-and-down)
 
 A saved forward copies its live H prefix and gathers X directly into the corresponding slot prefix in the committed GEMM row order. The slot also holds the packed scores, source/slot codes and scatter addresses. Its local dispatch list holds up to `T` tokens. The down-GEMM table and prefixes use the expert-block, column-group and wave counts. Return counts use one entry per source and optional inverse maps use the per-source token capacity. Enabling `--check-projections` also reserves the independent reference's source lists, up table and expert IDs. Registered transport buffers and backward workspaces stay shared. Each context retains its bound weights and native route snapshot.
 
@@ -101,7 +111,7 @@ The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilog
 
 ## Three-layer training on H800
 
-One training step submits F1, F2 and F3 through the same proxy. F2 and F3 take the preceding output. B3 takes a supplied gradient, B2 takes B3's dX, and B1 takes B2's dX. Each layer has its own parameters, expert IDs and independently supplied scores. The example updates all six parameter tensors after B1. Its `--num_iterations` counts complete training steps and it budgets three forwards per step. It defaults to `--num-moe-layers=3 --saved-row-capacity-factor=1.5`. Set `--num-moe-layers=0` for the allocation baseline. [Three-layer example](../examples/run_meon2.py)
+One training step submits F1, F2 and F3 through the same proxy. F2 and F3 take the preceding output. B3 takes a supplied gradient, B2 takes B3's dX, and B1 takes B2's dX. Each layer has its own parameters, expert IDs and independently supplied scores. The example updates all six parameter tensors after B1. Its `--num_iterations` counts complete training steps and it budgets three forwards per step. It defaults to `--reserve-saved-forward-slots=3 --saved-for-backward-slot-capacity-factor=1.5 --up-gemm-workspace-capacity-factor=1.5`. Set `--reserve-saved-forward-slots=0` for the per-forward allocation baseline. The shared workspace is reserved in both modes and the example always trains three layers. Existing commands using `--num-moe-layers` and `--saved-row-capacity-factor` remain valid. [Three-layer example](../examples/run_meon2.py)
 
 On both H800 nodes, use the installation and fabric settings above, set `QUACK_ROOT` to the compatible checkout (tested interfaces at `d57a58d`), and rebuild the shared library. Export `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. Both shells need node 0's `MASTER_ADDR` and the opposite node's `PEER_HOST`. In Bash, run the following block concurrently on both nodes.
 
@@ -115,16 +125,26 @@ for slots in 3 0; do
     for flag in --backward-dx-use-forward-w1 --no-backward-dx-use-forward-w1; do
         "${launch[@]}" --check --num_iterations=3 --num_tokens=1024 \
             --token_dimension=1024 --grouped-gemm-output-dimension=2048 \
-            --num-moe-layers="$slots" --saved-row-capacity-factor=1.5 "$flag" || exit 1
+            --reserve-saved-forward-slots="$slots" --saved-for-backward-slot-capacity-factor=1.5 \
+            --up-gemm-workspace-capacity-factor=1.5 "$flag" || exit 1
     done
 done
 ```
 
 The reference composes three dense PyTorch layers from the original tokens, IDs, scores and parameters. It uses FP32 matrix products and rounds gated activations and scatter contributions to the model dtype. Each rank sums its experts' contributions. Collectives reconstruct the output and the autograd dX used by the next reference layer. The check compares every layer's output, dX, both expert gradients and all eight dScores slots. It scales token comparisons per row and checks the relative RMS and largest entry errors in every 32-by-32 expert gradient tile. The routes include duplicate compact destinations in distinct slots, zero scores and empty expert ranks. Concentrating assignments on half the ranks can grow a slot in this check. Width 1,024 exercises two 512-column return groups.
 
+To exercise different initial capacities, run this command in the same shells on both nodes. At this shape, the startup target is `output_capacity_rows=10240` for the shared workspace and 12,288 rows per saved slot.
+
+```bash
+"${launch[@]}" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024 \
+    --grouped-gemm-output-dimension=2048 --backward-dx-use-forward-w1 \
+    --reserve-saved-forward-slots=3 --saved-for-backward-slot-capacity-factor=1.5 \
+    --up-gemm-workspace-capacity-factor=1.25
+```
+
 ### Compare saved-forward allocations and peak memory
 
-Report 3 (the capture ending in `run_meon2_3.nsys-rep`) recorded 120 saves on node 0, across eight H800 GPUs and five three-layer steps. Its largest H copy held 66,047 rows. There were 62 raw `cudaMalloc` calls inside `meon/forward/save_for_backward`, including 38 inside the packed-X gather. The recorded script argument enabled forward W1 for dX. The checked-in launch profile supplies eight in-flight chunks per QP. At these dimensions the 1.5× reservation holds 98,304 rows per slot. Three BF16 H/X pairs occupy `3 * 98304 * (4096 + 7168) * 2` bytes, or **6.1875 GiB per GPU**, plus routing storage.
+At 8,192 tokens per GPU and top-8 routing, the 1.5× reservation holds 98,304 rows per slot. Three BF16 H/X pairs occupy `3 * 98304 * (4096 + 7168) * 2` bytes, or **6.1875 GiB per GPU**, plus routing storage. Reports 3 and 4 used forward W1 for dX and the launch profile's eight in-flight chunks per QP. [Measured H800 results](#saved-forward-reservation-on-h800)
 
 Run the following in the same Bash shells on both nodes. Each mode starts a fresh set of 16 workers. Each rank reports peak allocated and peak reserved PyTorch allocator bytes from before proxy initialization through the last parameter update. The per-node logs retain both values for comparison by rank.
 
@@ -135,8 +155,9 @@ for slots in 0 3; do
     nsys profile --trace=cuda,nvtx --sample=none --cuda-memory-usage=true -o "$stem" \
         "${launch[@]}" --num_iterations=5 --num_tokens=8192 --token_dimension=7168 \
         --grouped-gemm-output-dimension=2048 --max_in_flight_chunks_per_qp=8 \
-        --backward-dx-use-forward-w1 --num-moe-layers="$slots" \
-        --saved-row-capacity-factor=1.5 --report-peak-memory 2>&1 | tee "$stem.log" || exit 1
+        --backward-dx-use-forward-w1 --reserve-saved-forward-slots="$slots" \
+        --saved-for-backward-slot-capacity-factor=1.5 --up-gemm-workspace-capacity-factor=1.5 \
+        --report-peak-memory 2>&1 | tee "$stem.log" || exit 1
     nsys export --type=sqlite --output="$stem.sqlite" "$stem.nsys-rep" || exit 1
     sqlite3 -header -column "$stem.sqlite" < scripts/saved_forward_allocations.sql || exit 1
     grep -oE 'rank=[0-9]+ peak_allocated_bytes=[0-9]+ peak_reserved_bytes=[0-9]+' "$stem.log"
@@ -155,14 +176,68 @@ With the Bash `launch` array above, run this block on both H800 hosts. Use match
 for mode in gloo auto; do
     MEON_TRAINING_CONTROL="$mode" nsys profile --trace=cuda,nvtx --sample=none \
         -o "meon-control-${mode}-node${NODE_RANK}" "${launch[@]}" \
-        --trace-up-launch --backward-dx-use-forward-w1 --num-moe-layers=0 --num_iterations=5 \
+        --trace-up-launch --backward-dx-use-forward-w1 --reserve-saved-forward-slots=0 --num_iterations=5 \
         --num_tokens=8192 --token_dimension=7168 --grouped-gemm-output-dimension=2048 || exit 1
 done
 ```
 
-`meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. The H800 captures below predate the native vote implementation.
+`meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Buffer capacity options on the Mac
+
+The option changes were tested on an Apple M1 Max with 10 CPU cores, 32 GB of memory, arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The meon changes used `as_lib` at `83e97bd` as their base and QuACK at `d57a58d`. From the meon root, the commands were
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+PYTHONPATH=tests/python "$py" -B -m unittest -q \
+    test_delayed_backward test_dynamic_routing test_training_session test_benchmark_routing_worker
+"$py" -B -m unittest discover -s tests/python -q
+GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python \
+    torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29966 --module unittest -q \
+    test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
+```
+
+The full Python suite passed 233 tests and skipped 15. The four affected modules passed 90 tests and skipped five. The Debug native suite passed 49 tests and skipped eight CUDA tests. The distributed dense reference passed on both Gloo ranks. The option regressions cover the three-layer example's forward budget, the current and previous option names, independent sizing, per-source rounding, the registered capacity bound and invalid factors. The H800 check with a custom shared workspace factor is pending. [Two-node check](#three-layer-training-on-h800)
+
+### Saved-forward reservation on H800
+
+The operator reported that the two-node run passed with `--backward-dx-use-forward-w1 --num-moe-layers=3 --num_iterations=3 --num_tokens=1024 --token_dimension=1024 --grouped-gemm-output-dimension=2048 --check`. This checks every layer's output, dX, dW1, dW2 and dScores against the independent dense reference over three updates. [Numerical check commands](#three-layer-training-on-h800)
+
+The full-size captures ending in `run_meon2_3.nsys-rep` (reservation off) and `run_meon2_4.nsys-rep` (three slots) each cover the eight H800 GPUs on node 0 of a 16-rank job. Both runs selected native training control and completed five steps. Each trace contains 120 saves, three per GPU per step. Matching the H copy size by GPU, step and layer gave identical live row counts for all 120 saves, from 64,914 to 66,047. Even the largest route left 32,257 rows free in its slot.
+
+| Node 0 measurement | Report 3, reservation off | Report 4, three slots |
+| --- | ---: | ---: |
+| Raw `cudaMalloc` calls inside `meon/forward/save_for_backward` | 62 | 0 |
+| Raw calls inside the packed-X gather | 38 | 0 |
+| Raw calls inside the H copy | No separate range | 0 |
+| Raw calls before each worker's first step, summed over eight workers | 392 | 440 |
+| Raw calls from the start of step 1 through the end of step 5, summed over eight workers | 118 | 56 |
+| Median save per layer in step 1 | 3.731 ms | 1.281 ms |
+| Median save per layer in steps 2–4 | 1.204 ms | 1.249 ms |
+| Median of the slowest local rank's step time in steps 2–4 | 140.065 ms | 138.092 ms |
+
+Report 4 recorded zero `meon/forward/allocate_saved_slot` ranges inside the saves. Every save used an available slot at its existing capacity. Both traces have one H device-to-device copy and one X gather kernel per save. Over steps 2–4 their median GPU times were 0.35 ms and 0.67 ms respectively in both runs. The save and step times in the table use host NVTX durations. Step 1 includes first-use allocations in the baseline, and step 5 includes teardown. The whole-step comparison has three observations per run.
+
+After F3, the live rows in the three H/X pairs occupied 4.109–4.141 GiB per GPU across the 40 rank-steps in each trace. The three reserved pairs have 6.1875 GiB of capacity per GPU. Both full-size runs omitted `--report-peak-memory`, so per-rank PyTorch peak allocated and peak reserved bytes remain unmeasured. The paired commands enable this measurement before proxy initialization. [Full-size comparison commands](#compare-saved-forward-allocations-and-peak-memory)
+
+Nsight Systems 2026.6.1 exported both captures on the Mac. From the meon root, run
+
+```bash
+report_dir=$(mktemp -d /private/tmp/meon-saved-forward-comparison.XXXXXX)
+nsys="/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys"
+for id in 3 4; do
+    "$nsys" export --type=sqlite --output="$report_dir/report$id.sqlite" \
+        "$HOME"/Downloads/*run_meon2_"$id".nsys-rep || exit 1
+    sqlite3 -readonly -header -column "$report_dir/report$id.sqlite" < scripts/saved_forward_allocations.sql || exit 1
+done
+```
 
 ### Saved-forward buffers on the Mac
 
@@ -205,17 +280,6 @@ torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=299
 ```
 
 The meon Python suite passed 229 tests and skipped 15. All six focused saved-buffer tests passed. They include dense-autograd comparisons for dX, dW1, dW2 and dScores after intervening forwards, pointer reuse across two steps, growth with a live context, an empty overflow context and partial allocation failures. The final run of the five affected modules passed 110 tests and skipped five. The proxy passed 49 Debug tests and skipped eight CUDA tests. Each Gloo reference passed on both ranks. The CPU exchange passed its codec test and all 38 Python tests. The GPU exchange host build passed all 11 CTests, and its Python suite passed 25 tests and skipped two. The four metadata reference tests passed. QuACK passed its host layout test and skipped seven GPU cases.
-
-Nsight Systems 2026.6.1 exported the original H800 report on the Mac. To reproduce its allocation counts, run
-
-```bash
-report_dir=$(mktemp -d /private/tmp/meon-saved-report.XXXXXX)
-"/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys" export --type=sqlite \
-    --output="$report_dir/report3.sqlite" "$HOME"/Downloads/*run_meon2_3.nsys-rep
-sqlite3 -readonly -header -column "$report_dir/report3.sqlite" < scripts/saved_forward_allocations.sql
-```
-
-The updated two-node numerical checks, per-rank allocator peaks and H/X allocation counts require an H800 run. [Numerical commands](#three-layer-training-on-h800) · [Paired capture commands](#compare-saved-forward-allocations-and-peak-memory)
 
 ### Native training control on the Mac
 

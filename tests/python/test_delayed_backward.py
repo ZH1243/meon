@@ -41,6 +41,32 @@ def batched_experts(x, ids, w1, w2, scores):
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class DelayedBackwardTests(unittest.TestCase):
+    def test_example_reservations_reach_proxy_setup_independently(self):
+        from meon import session
+        from run_meon2 import main
+
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        cases = (
+            ([], (3, 1.5, 1.5)),
+            (["--reserve-saved-forward-slots=2", "--saved-for-backward-slot-capacity-factor=0.75",
+              "--up-gemm-workspace-capacity-factor=2"], (2, 0.75, 2.0)),
+            (["--num-moe-layers=0", "--saved-row-capacity-factor=1.25"], (0, 1.25, 1.5)),
+        )
+        with patch.dict(os.environ, env), patch.object(torch.cuda, "set_device"), patch.object(torch, "manual_seed"), \
+                patch.object(session.worker, "import_torch_for_proxy", return_value=torch), \
+                patch.object(session.worker, "load_proxy_library"), \
+                patch.object(session.worker, "proxy_iterations", side_effect=RuntimeError("stop before CUDA")) as launch:
+            for flags, expected in cases:
+                with self.subTest(flags=flags), patch.object(sys, "argv", ["run_meon2.py", "--num_iterations=3", *flags]):
+                    with self.assertRaisesRegex(RuntimeError, "stop before CUDA"):
+                        main()
+                    argv, settings = launch.call_args.args[1], launch.call_args.kwargs
+                    proxy = settings["training"]
+                    self.assertEqual((proxy._reserve_saved_forward_slots, proxy._saved_for_backward_slot_capacity_factor,
+                                      settings["up_gemm_workspace_capacity_factor"]), expected)
+                    self.assertEqual([arg for arg in argv if arg.startswith("--num_iterations=")][-1],
+                                     "--num_iterations=9")
+
     def test_reference_tolerance_covers_cancellation_and_detects_a_missing_small_token(self):
         from run_meon2 import check_values
 
@@ -304,7 +330,7 @@ class SavedBufferTests(unittest.TestCase):
         self.capture = BackwardActivation.__new__(BackwardActivation)
         self.capture.torch, self.capture.metadata = torch, self.meta
 
-    def start_proxy(self, slots, factor, *, validate=False):
+    def start_proxy(self, slots=None, factor=None, *, validate=False, **options):
         from down_wave_schedule import DownWaveGeometry
         from meon import initialize_proxy
         from meon import session
@@ -331,7 +357,11 @@ class SavedBufferTests(unittest.TestCase):
                 patch.object(session.worker, "load_proxy_library"), patch.object(session.worker, "compute_options", return_value={}), \
                 patch.object(session.worker, "proxy_iterations", engine), \
                 patch.object(DownWaveGeometry, "for_options", return_value=DownWaveGeometry(0, 2, 1, 1, 2)):
-            self.ep = initialize_proxy(num_moe_layers=slots, saved_row_capacity_factor=factor)
+            if slots is not None:
+                options["reserve_saved_forward_slots"] = slots
+            if factor is not None:
+                options["saved_for_backward_slot_capacity_factor"] = factor
+            self.ep = initialize_proxy(**options)
         self.addCleanup(self.ep.close)
         return self.capture.saved_forward_pool
 
@@ -416,6 +446,17 @@ class SavedBufferTests(unittest.TestCase):
     def pointers(slot):
         return tuple(getattr(slot, key).data_ptr() for key in (
             "h", "packed_x", "weights", "codes", "addresses", "table", "prefix", "local_x3", "counts"))
+
+    def test_legacy_reservation_keywords_and_default(self):
+        self.assertIsNone(self.start_proxy())
+        pool = self.start_proxy(num_moe_layers=2, saved_row_capacity_factor=0.125)
+        self.assertEqual([len(slot.h) for slot in pool.slots], [8, 8])
+        _, entry = self.checked_forward(8)
+        self.checked_backward(entry, torch.randn(8, 3))
+        with self.assertRaisesRegex(TypeError, "reserve_saved_forward_slots"):
+            self.start_proxy(0, num_moe_layers=2)
+        with self.assertRaisesRegex(TypeError, "saved_for_backward_slot_capacity_factor"):
+            self.start_proxy(factor=1.5, saved_row_capacity_factor=2)
 
     def test_three_outstanding_reuse_all_buffers_across_steps(self):
         pool = self.start_proxy(3, 0.08)  # ceil(0.08 * 8 * 8) = 6

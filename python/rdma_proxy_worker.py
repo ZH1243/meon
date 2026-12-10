@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 
 EXPECTED_ABI_VERSION = 1
+DEFAULT_UP_GEMM_WORKSPACE_CAPACITY_FACTOR = 1.5
 
 # Keep CLI parsing (including --dry-run) independent of CUDA/QuACK imports.
 ORDINARY_ACTIVATIONS = ("silu", "silu-tanh", "relu", "relu_sq", "gelu_tanh_approx", "tanh")
@@ -58,6 +59,11 @@ def validate_up_sm_count(sm_count: int | None, cluster_m: int) -> None:
         raise ValueError("--grouped-gemm-cluster-m must be positive with --up-sm-count")
     if sm_count <= 0 or sm_count % cluster_m:
         raise ValueError("--up-sm-count must be positive and divisible by --grouped-gemm-cluster-m")
+
+
+def validate_up_gemm_workspace_capacity_factor(factor: float) -> None:
+    if isinstance(factor, bool) or not math.isfinite(factor) or factor <= 0:
+        raise ValueError("--up-gemm-workspace-capacity-factor must be finite and positive")
 
 
 def projection_dimension(output_dimension: int, activation: str | None) -> int:
@@ -360,9 +366,11 @@ class GroupedGemmRunner:
         prepared_up_gemm: bool | None = None,
         save_preact: bool = False,
         initial_assignment_rows: int | None = None,
+        up_gemm_workspace_capacity_factor: float = DEFAULT_UP_GEMM_WORKSPACE_CAPACITY_FACTOR,
         weights=None,
     ) -> None:
         validate_up_sm_count(sm_count, cluster_m)
+        validate_up_gemm_workspace_capacity_factor(up_gemm_workspace_capacity_factor)
         self.torch = torch_module
         self.cuda_device_id = cuda_device_id
         self.sm_count = sm_count
@@ -525,9 +533,9 @@ class GroupedGemmRunner:
         self.table_storage = work_table
         if initial_assignment_rows is not None:
             sources = len(x_buffers)
-            # Round 1.5 times the balanced load up to whole per-source prefixes.
-            per_source = (3 * initial_assignment_rows + 2 * sources - 1) // (2 * sources)
-            reserve_rows = sources * min(first_a_idx.numel(), max(1, per_source))
+            # QuACK binds equally sized source prefixes within the registered index buffers.
+            per_source = up_gemm_workspace_capacity_factor * initial_assignment_rows / sources
+            reserve_rows = sources * math.ceil(min(first_a_idx.numel(), max(1, per_source)))
             self.output_storage, self.preact_storage = self._reserve_activations(reserve_rows, sources)
         self._source_index_rows = None  # Fixed routes use the full registered buffers.
         if self.x_pool is not None:
@@ -2457,6 +2465,7 @@ def proxy_iterations(
     trace_up_launch: bool = False,
     prepared_up_gemm: bool | None = None,
     up_gemm_bind_thread: str = "coordinator",
+    up_gemm_workspace_capacity_factor: float = DEFAULT_UP_GEMM_WORKSPACE_CAPACITY_FACTOR,
     training=None,
 ):
     """Suspend only at joined phase boundaries, outside all private CUDA stream contexts."""
@@ -2630,6 +2639,7 @@ def proxy_iterations(
             sm_count=up_sm_count,
             routing_extents=extents,
             initial_assignment_rows=benchmark_metadata.config.num_tokens * 8 if first_reserved else None,
+            up_gemm_workspace_capacity_factor=up_gemm_workspace_capacity_factor,
             prepared_up_gemm=prepared_up_gemm,
             **({"weights": initial_weights[0]} if initial_weights is not None else {}),
             **({"save_preact": True} if backward_enabled else {}),
@@ -3406,6 +3416,12 @@ def proxy_iterations(
                 backward.saved_forward_pool = None
 
 
+def add_up_gemm_workspace_argument(parser, *, default=DEFAULT_UP_GEMM_WORKSPACE_CAPACITY_FACTOR):
+    parser.add_argument("--up-gemm-workspace-capacity-factor", type=float, metavar="FACTOR", default=default,
+                        help="initial rows for the shared up-GEMM activation workspace per GPU, as a multiple "
+                             f"of top_k times local tokens (default {DEFAULT_UP_GEMM_WORKSPACE_CAPACITY_FACTOR})")
+
+
 def worker_parser(parser_class=argparse.ArgumentParser):
     parser = parser_class(
         description="Run one librdma_cpu_proxy.so instance in a torchrun worker",
@@ -3462,6 +3478,7 @@ def worker_parser(parser_class=argparse.ArgumentParser):
                         help="request local NVLink forwarding from the benchmark metadata exchange worker when supported")
     parser.add_argument("--benchmark-prepare-first-iteration", action=argparse.BooleanOptionalAction, default=True,
                         help="reserve pooled Hopper compute and returns before route 0 and use the split first exchange")
+    add_up_gemm_workspace_argument(parser)
     parser.add_argument("--benchmark-metadata-validation", action=argparse.BooleanOptionalAction, default=None,
                         help="scan benchmark route values during native installation (default: enabled)")
     parser.add_argument("--gemm-arch", choices=("auto", "hopper", "blackwell"), default="auto",
@@ -3542,6 +3559,7 @@ def parse_worker_options(argv, parser):
             if name.startswith("expert_gemm_"):
                 setattr(args, name, parser.get_default(name))
     try:
+        validate_up_gemm_workspace_capacity_factor(args.up_gemm_workspace_capacity_factor)
         if args.backward_dx_use_forward_w1 and not args.benchmark_backward:
             raise ValueError("--backward-dx-use-forward-w1 requires --benchmark-backward")
         if args.benchmark_backward:
@@ -3619,6 +3637,7 @@ def compute_options(args, metadata):
         trace_up_launch=args.trace_up_launch,
         prepared_up_gemm=args.prepared_up_gemm,
         up_gemm_bind_thread=args.up_gemm_bind_thread,
+        up_gemm_workspace_capacity_factor=args.up_gemm_workspace_capacity_factor,
     )
 
 

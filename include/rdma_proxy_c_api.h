@@ -551,6 +551,9 @@ RDMA_PROXY_C_API int rdma_proxy_run_iteration_payload(RdmaProxyHandle* handle, u
  * gradient GEMM. Join both before complete_iteration or buffer reuse. */
 RDMA_PROXY_C_API int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64_t iteration);
 /* Optional training control v1. Negotiate availability on ALL ranks at setup.
+ * Forward-only sessions can request the same vote storage with router_call_agreement_enabled.
+ * Use FORWARD and CLOSE for call admission, then complete_iteration after forward GPU consumers.
+ * Saved-forward and backward requests in this mode are reported through DIAGNOSE.
  * Enter one vote per attempted API call, including rejected calls and close.
  * operation counts accepted API calls. generation names the forward or saved
  * context. FINISH_SAVED joins forward_done after the last CUDA reader, even

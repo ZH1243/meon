@@ -1360,12 +1360,14 @@ int32_t Proxy::training_vote(uint32_t call, uint64_t operation, uint64_t generat
     if (!training_vote_available()) throw std::runtime_error("native training vote is unavailable");
     const bool finish = call == RDMA_PROXY_TRAINING_FINISH_SAVED;
     constexpr uint32_t invalid_state = 2; // A native protocol failure is terminal on every rank.
-    TrainingBallot local{operation, generation, call, static_cast<uint32_t>(failed)};
+    const bool unsupported = !config_.router_delayed_backward_enabled &&
+        (call == RDMA_PROXY_TRAINING_SAVED_FORWARD || call == RDMA_PROXY_TRAINING_BACKWARD);
+    TrainingBallot local{operation, generation, call, static_cast<uint32_t>(failed || unsupported)};
     if (payload_state_ == PayloadState::Failed) local.failed = invalid_state;
     if (finish) {
         local.operation = forward_epoch(generation);
-        if (prepared_iteration_ != generation || route_iteration(local.operation) != generation ||
-            payload_state_ != PayloadState::ReadyForDone)
+        if (!config_.router_delayed_backward_enabled || prepared_iteration_ != generation ||
+            route_iteration(local.operation) != generation || payload_state_ != PayloadState::ReadyForDone)
             local.failed = invalid_state;
     }
     const int gpu = config_.local_gpu_index, gpus = config_.num_gpus_per_node;
@@ -2775,9 +2777,9 @@ void Proxy::initialize_local_iteration_sync() {
     const auto slot_bytes = sizeof(LocalIterationSyncSlot) + (padding ? sizeof(LocalForwardPaddingSlot) : 0);
     const auto legacy_bytes = sizeof(LocalIterationSyncHeader) +
         static_cast<std::size_t>(config_.num_gpus_per_node) * slot_bytes;
-    const bool training = config_.router_delayed_backward_enabled;
-    const auto training_bytes = config_.num_gpus_per_node * sizeof(TrainingVoteSlot);
-    local_iteration_sync_size_ = legacy_bytes + (training ? training_bytes : 0);
+    const bool call_agreement = config_.router_call_agreement_enabled || config_.router_delayed_backward_enabled;
+    const auto vote_bytes = config_.num_gpus_per_node * sizeof(TrainingVoteSlot);
+    local_iteration_sync_size_ = legacy_bytes + (call_agreement ? vote_bytes : 0);
 
     bool created = false;
     int fd = shm_open(local_iteration_sync_name_.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -2856,7 +2858,7 @@ void Proxy::initialize_local_iteration_sync() {
         header->header_bytes = static_cast<uint32_t>(sizeof(LocalIterationSyncHeader));
         header->slot_bytes = static_cast<uint32_t>(slot_bytes);
         header->pad_first_two = pad_first_two;
-        header->training_vote_version = training ? 1 : 0;
+        header->training_vote_version = call_agreement ? 1 : 0;
         atomic_store_u32(&header->initialized, 1);
     } else {
         while (atomic_load_u32(&header->initialized) != 1) {
@@ -2884,8 +2886,8 @@ void Proxy::initialize_local_iteration_sync() {
 
     local_iteration_sync_fd_ = fd;
     local_iteration_sync_header_ = header;
-    if (training && header->training_vote_version == 1 &&
-        local_iteration_sync_size_ == legacy_bytes + training_bytes) {
+    if (call_agreement && header->training_vote_version == 1 &&
+        local_iteration_sync_size_ == legacy_bytes + vote_bytes) {
         training_vote_slots_ = reinterpret_cast<TrainingVoteSlot*>(static_cast<char*>(mapping) + legacy_bytes);
         // A previous process may have exited without unlinking this run ID.
         // All ranks negotiate capability after initializing their own records.

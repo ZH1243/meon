@@ -1,4 +1,4 @@
-"""Collective control for the explicit training API."""
+"""Collective call agreement for embedded sessions and completion of saved forwards."""
 
 import ctypes as C
 import os
@@ -16,13 +16,13 @@ class TrainingControl:
         self.scope = scope
         self.native = None
 
-    def bind(self, library, handle, prepare, *, allow_native=True):
+    def bind(self, library, handle, prepare):
         weights = None
 
         def setup():
             nonlocal weights
             weights = prepare()
-            return self._probe(library, handle) if allow_native else None
+            return self._probe(library, handle)
 
         # An older worker contributes None to this existing collective.
         # Every rank must choose the same wire protocol before its first call.

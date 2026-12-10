@@ -160,8 +160,14 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 return 0
             return write_pointer
 
+        def create(argc, argv):
+            args = argv[:argc]
+            self.assertEqual(b"--router_call_agreement_enabled=true" in args, bool(training_driver and not backward))
+            self.assertEqual(b"--router_delayed_backward_enabled=true" in args, bool(training_driver and backward))
+            return 99
+
         library = SimpleNamespace(
-            rdma_proxy_create=lambda *args: 99, rdma_proxy_initialize=status("init"),
+            rdma_proxy_create=create, rdma_proxy_initialize=status("init"),
             rdma_proxy_benchmark_metadata_enabled=write(True),
             rdma_proxy_get_num_iterations=write(len(rows_per_epoch)),
             rdma_proxy_get_computation_num_tokens=write(rows_per_epoch[0]),
@@ -182,12 +188,16 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             library.rdma_proxy_start_backward_returns = status("gradient-returns-start")
             library.rdma_proxy_finish_backward_returns = status("gradient-returns-done")
         if native_training_control:
-            from meon.control import FINISH_SAVED, PROCEED
+            from meon.control import CLOSE, CLOSE_ALL, DIAGNOSE, FINISH_SAVED, PROCEED
 
             def vote(handle, call, operation, epoch, failed, result):
-                self.assertEqual((call, failed), (FINISH_SAVED, False))
-                events.append(("saved-forward-done", epoch))
-                result._obj.value = PROCEED
+                if call == FINISH_SAVED:
+                    self.assertTrue(backward)
+                    self.assertFalse(failed)
+                    events.append(("saved-forward-done", epoch))
+                else:
+                    events.append(("call-vote", call, operation, epoch, failed))
+                result._obj.value = CLOSE_ALL if call == CLOSE else DIAGNOSE if failed else PROCEED
                 return 0
             library.rdma_proxy_training_vote_available = write(1)
             library.rdma_proxy_training_vote = vote
@@ -801,8 +811,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                 backward=True, training_driver=drive, native_training_control=True)
 
     def test_embedded_forward_only_retires_after_combine_and_closes_at_a_joined_boundary(self):
+        from meon.control import CLOSE, FORWARD, SAVED_FORWARD
+
         def drive(engine, training, events):
             next(engine)
+            control = training.bind_runtime.call_args.args[-1]
+            _, errors = control.call_votes(("forward", 0, True), 0, "saving is disabled")
+            self.assertEqual(errors, [(("forward", 0, True), 0, "saving is disabled")] * 16)
             self.assertIn(("mode", False), events)
             self.assertIn(("reserve_scatter", 2), events)
             self.assertNotIn(("reserve_score_scatter", 2), events)
@@ -810,6 +825,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             self.assertNotIn(("range-start", "meon/setup/backward_warmup"), events)
             for epoch in range(3):
                 start = len(events)
+                closed, votes = control.call_votes(("forward", epoch, False), epoch, None)
+                self.assertFalse(closed)
+                self.assertEqual(len(votes), 0 if control.native else 16)
                 call = worker.ForwardCall(f"w1-{epoch}", f"w2-{epoch}", object(), False)
                 if epoch == 2:
                     with self.assertRaises(StopIteration) as done:
@@ -827,7 +845,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
         def close_early(engine, training, events):
             next(engine)
+            control = training.bind_runtime.call_args.args[-1]
+            control.call_votes(("forward", 0, False), 0, None)
             engine.send(worker.ForwardCall("w1", "w2", object(), False))
+            closed, _ = control.call_votes("close", 1, None)
+            self.assertTrue(closed)
             with self.assertRaises(StopIteration):
                 engine.send(training.close_request)
             self.assertNotIn(("install", 1), events)
@@ -835,14 +857,28 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             self.assertLess(events.index(("close", True)), events.index(("destroy",)))
 
         waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
-        for driver in (drive, close_early):
-            with self.subTest(driver=driver), patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported",
-                                                    return_value=waves):
-                self.run_worker(compute=True, rows_per_epoch=(2, 0, 1), first_reserved=True, early=True,
-                                native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
-                                scatter_publication="threaded", native_returns=True, inter_combine=True,
-                                weighted_routes=True, down_output_reset="end-of-iteration", down_factory=self.down_factory,
-                                training_driver=driver)
+        for driver, capable, mode in ((drive, True, "auto"), (close_early, True, "auto"),
+                                      (drive, True, "gloo"), (drive, False, "auto")):
+            with self.subTest(driver=driver, capable=capable, mode=mode), \
+                    patch.dict(os.environ, MEON_TRAINING_CONTROL=mode), \
+                    patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=waves):
+                events, report = self.run_worker(
+                    compute=True, rows_per_epoch=(2, 0, 1), first_reserved=True, early=True,
+                    native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
+                    scatter_publication="threaded", native_returns=True, inter_combine=True,
+                    weighted_routes=True, down_output_reset="end-of-iteration", down_factory=self.down_factory,
+                    training_driver=driver, native_training_control=capable)
+                ballots = [e[1:] for e in events if e[0] == "call-vote"]
+                if capable and mode == "auto":
+                    self.assertIn("meon training_control=native_tcp_shm", report)
+                    if driver is drive:
+                        self.assertEqual(ballots, [(SAVED_FORWARD, 0, 0, True)] +
+                                         [(FORWARD, i, i, False) for i in range(3)])
+                    else:
+                        self.assertEqual(ballots, [(FORWARD, 0, 0, False), (CLOSE, 1, 0, False)])
+                else:
+                    self.assertIn("meon training_control=gloo", report)
+                    self.assertEqual(ballots, [])
 
     def test_reserved_first_route_uses_normal_exchange_and_return_maps(self):
         waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)

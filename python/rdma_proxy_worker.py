@@ -2517,6 +2517,8 @@ def proxy_iterations(
     proxy_argv = [*proxy_argv, f"--expert_gemm_device_capacity={capacity}"]
     if delayed_backward:
         proxy_argv.append("--router_delayed_backward_enabled=true")
+    elif training is not None:
+        proxy_argv.append("--router_call_agreement_enabled=true")
     c_argv = encode_proxy_argv(proxy_argv)
     handle = library.rdma_proxy_create(len(proxy_argv), c_argv)
     if not handle:
@@ -2622,8 +2624,7 @@ def proxy_iterations(
             control = TrainingControl(benchmark_metadata, torch.cuda.nvtx.range if trace_up_launch else nullcontext)
 
             initial_weights = control.bind(library, handle, lambda: training.bind_runtime(
-                benchmark_metadata, num_experts // world_size, expert_gemm_dimension, num_iterations.value, control),
-                allow_native=delayed_backward)
+                benchmark_metadata, num_experts // world_size, expert_gemm_dimension, num_iterations.value, control))
             if node_rank == 0 and local_gpu_index == 0:
                 print("meon training_control=" + ("native_tcp_shm" if control.native is not None else "gloo"),
                       flush=True)

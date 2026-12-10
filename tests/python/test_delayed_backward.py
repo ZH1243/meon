@@ -604,6 +604,31 @@ class SavedBufferTests(unittest.TestCase):
             self.start_proxy(enable_backward=False, warmup_weights=(w1, w2))
         self.assertEqual([w.data_ptr() for w in self.warmup], [w1.data_ptr(), w2.data_ptr()])
 
+    def test_forward_only_native_admission_retry_and_peer_close(self):
+        from meon.control import BACKWARD, CLOSE_ALL, DIAGNOSE, FORWARD, PROCEED, SAVED_FORWARD
+
+        self.start_proxy(enable_backward=False, num_iterations=4)
+        control = self.ep._control
+        control.native = Mock()
+        decisions = [DIAGNOSE, DIAGNOSE, PROCEED, PROCEED, CLOSE_ALL]
+        with patch.object(control, "_vote", side_effect=decisions) as vote, \
+                patch.object(self.meta, "_all", wraps=self.meta._all) as gloo:
+            with self.assertRaisesRegex(ValueError, "save_for_backward=True"):
+                self.checked_forward(5, save=True)
+            with self.assertRaisesRegex(ValueError, "backward_pass requires"):
+                self.ep.backward_pass(None, None)
+            self.assertEqual(gloo.call_count, 2)
+            gloo.reset_mock()
+            self.checked_forward(5)
+            self.checked_forward(0, save=False)
+            with self.assertRaisesRegex(RuntimeError, "peer closed"):
+                self.checked_forward(4)
+            gloo.assert_not_called()
+        self.assertEqual([c.args for c in vote.call_args_list], [
+            (SAVED_FORWARD, 0, 0, True), (BACKWARD, 0, 0, True),
+            (FORWARD, 0, 0, False), (FORWARD, 1, 1, False), (FORWARD, 2, 2, False)])
+        self.assertIsNone(self.ep._engine)
+
     @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
     def test_forward_only_gloo_admission_retry_and_peer_close(self):
         import torch.distributed as dist

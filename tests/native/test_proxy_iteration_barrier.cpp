@@ -39,6 +39,7 @@ struct IterationBarrierTestAccess {
     }
     static bool has_vote_storage(const Proxy& proxy) { return proxy.training_vote_slots_ != nullptr; }
     static void arm_forward_done(Proxy& proxy, uint64_t generation, uint64_t epoch) {
+        proxy.iteration_prepared_ = true;
         proxy.prepared_iteration_ = generation;
         proxy.transport_route_ = generation;
         proxy.transport_epoch_ = epoch;
@@ -218,17 +219,17 @@ void check_metadata_launch_with_late_peer(uint16_t port) {
     }
 }
 
-void check_training_layout_compatibility(uint16_t port) {
+void check_vote_layout_compatibility(uint16_t port, bool ProxyConfig::*vote_option) {
     for (bool new_creator : {false, true}) {
         auto c = endpoint(0, port);
         c.num_gpus_per_node = 2;
         c.local_iteration_sync_enabled = true;
         c.local_iteration_sync_run_id = "training-layout-" + std::to_string(port);
-        c.router_delayed_backward_enabled = new_creator;
+        c.*vote_option = new_creator;
         Proxy first(c);
         Access::map_local(first);
         c.local_gpu_index = 1;
-        c.router_delayed_backward_enabled = !new_creator;
+        c.*vote_option = !new_creator;
         Proxy second(c);
         Access::map_local(second);
         require(Access::has_vote_storage(first) == new_creator && !Access::has_vote_storage(second),
@@ -236,10 +237,11 @@ void check_training_layout_compatibility(uint16_t port) {
     }
 }
 
-enum class TrainingFailure { Save, Disconnect, Epoch };
+enum class VoteScenario { Save, Disconnect, Epoch, ForwardOnly, ForwardOnlyFinish };
 
-void check_training_votes(uint16_t port, TrainingFailure failure) {
+void check_call_votes(uint16_t port, VoteScenario scenario) {
     constexpr int gpus = 8, world = 2 * gpus;
+    const bool delayed = scenario != VoteScenario::ForwardOnly && scenario != VoteScenario::ForwardOnlyFinish;
     const auto open_ranks = [&] {
         std::array<std::unique_ptr<Proxy>, world> ranks;
         for (int rank = 0; rank < world; ++rank) {
@@ -247,7 +249,10 @@ void check_training_votes(uint16_t port, TrainingFailure failure) {
             c.num_gpus_per_node = gpus;
             c.local_gpu_index = rank % gpus;
             c.local_iteration_sync_run_id = "training-votes-" + std::to_string(port);
-            c.router_dynamic_routing_enabled = c.router_backward_dispatch_enabled = c.router_delayed_backward_enabled = true;
+            c.num_iterations = 4;
+            c.router_dynamic_routing_enabled = true;
+            c.router_backward_dispatch_enabled = c.router_delayed_backward_enabled = delayed;
+            c.router_call_agreement_enabled = !delayed;
             ranks[rank] = std::make_unique<Proxy>(c);
             Access::map_local(*ranks[rank]);
             require(!ranks[rank]->training_vote_available(), "advertised training votes without a peer channel");
@@ -261,10 +266,30 @@ void check_training_votes(uint16_t port, TrainingFailure failure) {
     for (int rank = 0; rank < world; ++rank) participants[rank] = std::async(std::launch::async, [&, rank] {
         auto& p = *ranks[rank];
         require(p.training_vote_available(), "training vote unavailable after setup");
-        if (failure != TrainingFailure::Save) {
+        const auto vote = [&](uint32_t call, uint64_t op, uint64_t gen, bool failed, int expected) {
+            require(p.training_vote(call, op, gen, failed) == expected, "different global call decision");
+        };
+        if (scenario == VoteScenario::ForwardOnly) {
+            // A rejected request consumes a vote round but leaves forward zero available.
+            vote(RDMA_PROXY_TRAINING_FORWARD, 0, 0, rank == 13, RDMA_PROXY_TRAINING_DIAGNOSE);
+            vote(RDMA_PROXY_TRAINING_FORWARD, 0, rank % gpus == 1 ? 1 : 0, false, RDMA_PROXY_TRAINING_DIAGNOSE);
+            vote(RDMA_PROXY_TRAINING_SAVED_FORWARD, 0, 0, false, RDMA_PROXY_TRAINING_DIAGNOSE);
+            vote(RDMA_PROXY_TRAINING_BACKWARD, 0, 0, false, RDMA_PROXY_TRAINING_DIAGNOSE);
+            for (uint64_t i = 0; i < 3; ++i) {
+                vote(RDMA_PROXY_TRAINING_FORWARD, i, i, false, RDMA_PROXY_TRAINING_PROCEED);
+                Access::phase(p, true, i);
+                Access::arm_forward_done(p, i, i);
+                p.complete_iteration_step(i); // Ordinary iteration_done shares the TCP channel with admission.
+            }
+            vote(rank == 14 ? RDMA_PROXY_TRAINING_CLOSE : RDMA_PROXY_TRAINING_FORWARD,
+                 3, 3, false, RDMA_PROXY_TRAINING_CLOSE_ALL);
+            return;
+        }
+        if (scenario != VoteScenario::Save) {
             uint32_t call = RDMA_PROXY_TRAINING_FORWARD;
-            if (failure == TrainingFailure::Epoch) {
-                Access::arm_forward_done(p, 0, rank % gpus == 1 ? 7 : 6);
+            if (scenario == VoteScenario::Epoch || scenario == VoteScenario::ForwardOnlyFinish) {
+                const uint64_t epoch = delayed ? 6 + (rank % gpus == 1) : 0;
+                Access::arm_forward_done(p, 0, epoch);
                 call = RDMA_PROXY_TRAINING_FINISH_SAVED;
             } else if (rank == 9) Access::channel(p)->close();
             try { p.training_vote(call, 0, 0, false); }
@@ -274,9 +299,6 @@ void check_training_votes(uint16_t port, TrainingFailure failure) {
             }
             throw std::runtime_error("a rank proceeded after a transport failure or epoch mismatch");
         }
-        const auto vote = [&](uint32_t call, uint64_t op, uint64_t gen, bool failed, int expected) {
-            require(p.training_vote(call, op, gen, failed) == expected, "different global training decision");
-        };
         const auto op = (uint64_t{1} << 40) + 7;
         vote(RDMA_PROXY_TRAINING_SAVED_FORWARD, op, 10, false, RDMA_PROXY_TRAINING_PROCEED);
         Access::arm_forward_done(p, 10, 27);
@@ -298,7 +320,7 @@ void check_training_votes(uint16_t port, TrainingFailure failure) {
         require(Access::failed(p), "failed save permitted forward storage reuse");
     });
     for (auto& p : participants) p.get();
-    if (failure == TrainingFailure::Disconnect) {
+    if (scenario == VoteScenario::Disconnect) {
         // Reopen the same named regions after an aborted run, before unlink.
         auto restarted = open_ranks();
         for (int rank = 0; rank < world; ++rank) participants[rank] = std::async(std::launch::async, [&, rank] {
@@ -338,9 +360,11 @@ void test_proxy_iteration_barrier(uint16_t port) {
     check_repeated_barriers(port);
     check_backward_barrier(port);
     check_metadata_launch_with_late_peer(port);
-    check_training_layout_compatibility(port);
-    for (auto failure : {TrainingFailure::Save, TrainingFailure::Disconnect, TrainingFailure::Epoch})
-        check_training_votes(port, failure);
+    check_vote_layout_compatibility(port, &ProxyConfig::router_delayed_backward_enabled);
+    check_vote_layout_compatibility(port, &ProxyConfig::router_call_agreement_enabled);
+    for (auto scenario : {VoteScenario::Save, VoteScenario::Disconnect, VoteScenario::Epoch,
+                          VoteScenario::ForwardOnly, VoteScenario::ForwardOnlyFinish})
+        check_call_votes(port, scenario);
     check_legacy_peer(0, port);
     check_legacy_peer(1, port);
     check_invalid_marker(port, "iteration_done rank=1 gpu=0 iteration=1");

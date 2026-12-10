@@ -137,6 +137,7 @@ struct ProxyConfig {
     bool router_backward_dispatch_enabled{false};
     bool router_backward_combine_enabled{false};
     bool router_delayed_backward_enabled{false};
+    bool router_call_agreement_enabled{false};
     bool router_pooled_up_gemm_enabled{false};
     // Request receiver publication of the already-staged own-GPU input at
     // iteration activation, concurrently with forwarding. Other sources still

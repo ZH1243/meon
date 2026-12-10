@@ -323,6 +323,9 @@ void apply_arg(ProxyConfig& config, const std::string& key, const std::string& v
     else if (key == "router_delayed_backward_enabled") {
         config.router_delayed_backward_enabled = (value == "1" || value == "true" || value == "yes");
     }
+    else if (key == "router_call_agreement_enabled") {
+        config.router_call_agreement_enabled = (value == "1" || value == "true" || value == "yes");
+    }
     else if (key == "router_benchmark_metadata_enabled") {
         config.router_benchmark_metadata_enabled = (value == "1" || value == "true" || value == "yes");
     }
@@ -739,6 +742,8 @@ static ProxyConfig parse_config_file(const std::string& path) {
         object, "router_backward_combine_enabled", config.router_backward_combine_enabled);
     config.router_delayed_backward_enabled = get_bool(
         object, "router_delayed_backward_enabled", config.router_delayed_backward_enabled);
+    config.router_call_agreement_enabled = get_bool(
+        object, "router_call_agreement_enabled", config.router_call_agreement_enabled);
     config.router_benchmark_metadata_enabled = get_bool(
         object, "router_benchmark_metadata_enabled", config.router_benchmark_metadata_enabled);
     config.router_benchmark_metadata_validation_enabled = get_bool(
@@ -1534,6 +1539,7 @@ std::string config_summary(const ProxyConfig& config) {
         << " router_backward_dispatch_enabled=" << (config.router_backward_dispatch_enabled ? "true" : "false")
         << " router_backward_combine_enabled=" << (config.router_backward_combine_enabled ? "true" : "false")
         << " router_delayed_backward_enabled=" << (config.router_delayed_backward_enabled ? "true" : "false")
+        << " router_call_agreement_enabled=" << (config.router_call_agreement_enabled ? "true" : "false")
         << " router_benchmark_metadata_enabled=" << (config.router_benchmark_metadata_enabled ? "true" : "false")
         << " router_benchmark_metadata_validation_enabled="
         << (config.router_benchmark_metadata_validation_enabled ? "true" : "false")

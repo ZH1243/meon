@@ -43,7 +43,9 @@ with initialize_proxy(enable_backward=False, num_iterations=3) as ep:
 
 The module-level `forward_pass(ep, ...)` follows the same defaults. A forward-only proxy rejects `ep.backward_pass(...)` and the autograd entry point `ep.moe(...)`. Use `forward_pass` even if a caller's weights require gradients. The returned output belongs to the caller and has no autograd history. In either mode `num_iterations` counts successful forward calls per rank. A rejected call leaves the budget available for a retry.
 
-Set the initialization keyword on every rank. The ranks agree on the mode over Gloo before native transport initialization. Forward-only sessions also use Gloo for call admission and early close. They run the caller's weighted routing, up-GEMM, activated SwiGLU output, down-GEMM, payload returns and token-order combine. The token-order combine finishes before each rank signals native iteration completion. The worker joins the remaining GPU work before retiring the borrowed route.
+Set the initialization keyword on every rank. The ranks agree on the mode over Gloo before native transport initialization. With `MEON_TRAINING_CONTROL=auto` (the default), forward-only sessions use native TCP and node-local shared memory for forward and early-close votes when all 16 ranks report support. Rank 0 prints `meon training_control=native_tcp_shm` at startup. A rank requesting `MEON_TRAINING_CONTROL=gloo`, an older library or worker without forward-only votes, or an unavailable native channel selects Gloo for everyone. Validation errors and call mismatches use Gloo to report details before a retry.
+
+The forward-only proxy runs the caller's weighted routing, up-GEMM, activated SwiGLU output, down-GEMM, payload returns and token-order combine. The token-order combine finishes before each rank signals native iteration completion. The worker joins the remaining GPU work before retiring the borrowed route.
 
 The single keyword overrides the H800 profile's benchmark backward setting. It skips all three saved packed X/H slots, the shared preactivation store, gradient buffers and scratch, score-slot packing and score returns, backward warmup, and native backward dispatch and combine. The shared up-GEMM workspace capacity still applies to the activated output. [H800 comparison commands](#check-and-profile-forward-only-execution-on-h800)
 
@@ -215,16 +217,28 @@ PY
 
 `examples/run_forward2.py` runs three consecutive MoE layers through one proxy initialized with `enable_backward=False`. Each step starts with a fresh token batch. Layer 2 takes layer 1's output, and layer 3 takes layer 2's output. Each layer keeps its own W1/W2 across steps and generates its own top-8 routes. The example's `--num_iterations` counts complete steps, so `--num_iterations=3` budgets nine forward calls per rank. [Forward-only example](../examples/run_forward2.py)
 
-Use the two-node environment and build from the preceding section. Run this command concurrently on both hosts. With `--check`, a dense PyTorch reference starts from the same tokens, feeds its own output into each subsequent reference layer, and checks all nine outputs. [Host settings](#check-and-profile-forward-only-execution-on-h800)
+Use the two-node environment from the preceding section and the updated Python code on both hosts. Rebuild the native library on each host and run the following in both shells. The explicit `auto` setting overrides the single-layer comparison's Gloo setting. With `--check`, a dense PyTorch reference starts from the same tokens, feeds its own output into each subsequent reference layer, and checks all nine outputs. [Host settings](#check-and-profile-forward-only-execution-on-h800)
 
 ```bash
-torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}" \
-    --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" \
-    examples/run_forward2.py --check --num_iterations=3 --num_tokens=1024 \
+export MEON_TRAINING_CONTROL=auto
+cmake --build "${RDMA_PROXY_BUILD_DIR:-$PWD/build-hopper}" --target rdma_cpu_proxy_shared -j4
+forward2=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
+          --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" examples/run_forward2.py)
+"${forward2[@]}" --check --num_iterations=3 --num_tokens=1024 \
     --top_k=8 --token_dimension=1024 --grouped-gemm-output-dimension=2048
 ```
 
-For profiling, omit `--check` and add `--report-peak-memory` to record each rank's peak allocated and reserved bytes from setup through the final step. The `meon/forward/step` NVTX range contains the three layer ranges.
+To compare the observed `meon/control/call_agreement` time, run both captures in those same shells. Confirm that rank 0 prints `native_tcp_shm` for `auto` and `gloo` for `gloo`. Each rank submits 15 forwards. Each `meon/forward/step` contains three layer ranges. The call-agreement duration on each rank includes time waiting for other ranks to finish staging inputs.
+
+```bash
+for control in auto gloo; do
+    stem="meon-forward2-control-${control}-node${NODE_RANK}"
+    MEON_TRAINING_CONTROL="$control" nsys profile --trace=cuda,nvtx --sample=none -o "$stem" \
+        "${forward2[@]}" --trace-up-launch --report-peak-memory --num_iterations=5 --num_tokens=8192 \
+        --top_k=8 --token_dimension=7168 --grouped-gemm-output-dimension=2048 || exit 1
+    nsys stats --report nvtx_sum "$stem.nsys-rep" || exit 1
+done
+```
 
 ## Three-layer training on H800
 
@@ -301,6 +315,26 @@ done
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Forward-only native call agreement on the Mac
+
+The host tests ran on an Apple M1 Max MacBook Pro with 10 CPU cores and 32 GB, arm64 macOS 15.6.1, Apple Clang 14.0.3, CMake 3.25.3, Python 3.9.12 and CPU PyTorch 1.13.1. The Debug native suite passed 49 tests and skipped eight CUDA tests. Python discovery passed 245 tests and skipped 17. The two-rank Gloo fallback regression also passed on both ranks.
+
+The native regression exercised 16 proxy instances, eight loopback TCP connections and two POSIX shared-memory regions. It interleaved successful votes with ordinary iteration completion and covered invalid calls, retries, peer close and compatibility with an older shared-memory creator. The Python regressions covered automatic native selection, Gloo fallback and forward-only output ownership. H800 numerical results and the native-versus-Gloo timing for this change are pending. [H800 comparison](#three-layer-forward-only-execution-on-h800)
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock -R '^test_(iteration_control|config|c_api)$' --output-on-failure
+ctest --test-dir build/mock --output-on-failure
+"$py" -B -m unittest discover -s tests/python -q
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python torchrun --nnodes=1 --nproc_per_node=2 \
+    --master_addr=127.0.0.1 --master_port=29970 --module unittest -q \
+    test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+```
 
 ### Three-layer forward-only example on the Mac
 

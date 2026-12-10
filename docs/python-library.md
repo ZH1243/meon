@@ -1,4 +1,4 @@
-# Use meon from a PyTorch training process
+# Use meon from a PyTorch process
 
 Each torchrun rank owns one GPU, one proxy and eight local experts. The training profile uses 16 ranks across two Hopper nodes, 128 global experts and top-8 SwiGLU routing. Its defaults reproduce the five-iteration H800 configuration with 8,192 tokens per rank, model width 7,168 and expert intermediate width 2,048. [Base launcher settings](../config/two_node_torchrun.args) · [H800 overrides](../config/h800_training.args)
 
@@ -23,7 +23,31 @@ The API loads `librdma_cpu_proxy.so` and its sibling `librouter_metadata_exchang
 
 Call initialization, forward, backward and close in the same order on all 16 ranks. Initialization registers transport buffers, establishes the RDMA and IPC connections, captures the exchange and staging graphs and warms the compute path before the application submits its first route. The proxy retains these resources across calls. The application owns its model parameters and chooses its router and loss.
 
-The default warmup borrows the first backward's gradient workspaces. If the parameters already exist during initialization, `initialize_proxy(warmup_weights=(w1, w2))` uses them for warmup. Every real forward binds the parameters passed to that call.
+With the default `enable_backward=True`, warmup borrows the first backward's gradient workspaces. A forward-only proxy creates a temporary pair of forward weights for warmup. In either mode, `initialize_proxy(warmup_weights=(w1, w2))` uses the supplied parameters for warmup. Every real forward binds the parameters passed to that call.
+
+### Forward-only execution
+
+```python
+from meon import initialize_proxy
+
+with initialize_proxy(enable_backward=False, num_iterations=3) as ep:
+    for x, expert_ids, scores in three_batches:
+        output, _ = ep.forward_pass(x, expert_ids, scores, w1, w2)
+        consume(output)
+```
+
+| Initialization | Omit `save_for_backward` | Pass `False` | Pass `True` |
+| --- | --- | --- | --- |
+| `enable_backward=True` (default) | `(output, ctx)` | `(output, None)` | `(output, ctx)` |
+| `enable_backward=False` | `(output, None)` | `(output, None)` | Collective error |
+
+The module-level `forward_pass(ep, ...)` follows the same defaults. A forward-only proxy rejects `ep.backward_pass(...)` and the autograd entry point `ep.moe(...)`. Use `forward_pass` even if a caller's weights require gradients. The returned output belongs to the caller and has no autograd history. In either mode `num_iterations` counts successful forward calls per rank. A rejected call leaves the budget available for a retry.
+
+Set the initialization keyword on every rank. The ranks agree on the mode over Gloo before native transport initialization. Forward-only sessions also use Gloo for call admission and early close. They run the caller's weighted routing, up-GEMM, activated SwiGLU output, down-GEMM, payload returns and token-order combine. The token-order combine finishes before each rank signals native iteration completion. The worker joins the remaining GPU work before retiring the borrowed route.
+
+The single keyword overrides the H800 profile's benchmark backward setting. It skips all three saved packed X/H slots, the shared preactivation store, gradient buffers and scratch, score-slot packing and score returns, backward warmup, and native backward dispatch and combine. The shared up-GEMM workspace capacity still applies to the activated output. [H800 comparison commands](#check-and-profile-forward-only-execution-on-h800)
+
+### Training
 
 With forward-packed score codes enabled, each rank runs the backward decoder once during initialization. It widens 1,024 scratch codes to int64, shifts right by three for the source index and masks the low three bits for the original top-k slot. The scratch tensor uses the same dtype and CUDA device as the forward codes. The existing backward warmup synchronizes the compute stream before the first route.
 
@@ -88,7 +112,7 @@ A saved forward copies its live H prefix and gathers X directly into the corresp
 
 Backward releases the slot after its readers finish. An oversized route grows one free slot, and an additional outstanding context gets another slot when all are busy. The proxy retains both kinds of allocation until close. An empty local route holds a context with zero live H/X rows. A forward-only call uses zero slots.
 
-The explicit API accepts a worker argument list, a mapping, a node JSON path and keyword overrides. For example, `initialize_proxy(num_tokens=1024, token_dimension=512, grouped_gemm_output_dimension=256)` runs a smaller layer. Command-line flags, paths and environment variables follow the worker's parsing rules. Arguments apply over the shared launch profile and the H800 overrides. Native options still follow the worker's JSON and command-line precedence. The weighted, pooled Hopper backward pipeline determines which feature combinations are valid. [Worker flags](features.md) · [Native options](native-configuration.md)
+The explicit API accepts a worker argument list, a mapping, a node JSON path and keyword overrides. For example, `initialize_proxy(num_tokens=1024, token_dimension=512, grouped_gemm_output_dimension=256)` runs a smaller layer. Command-line flags, paths and environment variables follow the worker's parsing rules. Arguments apply over the shared launch profile and the H800 overrides. Native options follow the worker's JSON and command-line precedence. Both modes require the weighted, pooled Hopper forward pipeline with inter-node combine. [Worker flags](features.md) · [Native options](native-configuration.md)
 
 ## Run the example on both nodes
 
@@ -110,6 +134,82 @@ Set `initialize_proxy(backward_dx_use_forward_w1=True)` or pass `--backward-dx-u
 During forward dispatch, the training metadata exchange supplies one original top-k slot byte per expert-list entry. For a saved forward, each GPU's `rdma-scatter` thread packs a uint16 source-and-slot code alongside the forward scatter address and FP32 weight for each live GEMM row. The scatter upload and completion event cover all three arrays. With the exchange fallback, the worker resolves slots from the original expert lists while saving the forward. Rebuild the native proxy and its sibling metadata exchange on both nodes before running the training API.
 
 The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilogue uses that accumulator and the unweighted SwiGLU activation recomputed from saved `H` to write one FP32 dot-product partial per packed row and N tile. With intermediate width 2,048 and tile width 256, each row has eight partials. Immediately after the activation gradient, `meon/backward/score_grad` decodes the source and slot on the GPU, obtains the compact token row from the forward scatter address and stores the FP32 sum of the partials. The first dX column group carries the live score rows on both NVLink and reverse RDMA. The two dX combine kernels sum the scores into the caller’s original token and slot order. A zero route weight still receives its score derivative. Recomputing from model-dtype `H` can give slightly different rounding from using the stored forward activation.
+
+## Check and profile forward-only execution on H800
+
+Install the updated meon checkout and the matching QuACK checkout on both H800 hosts using the build commands above. Run the following in Bash from the meon root. These addresses come from the shipped Hopper configuration. Substitute your fabric's addresses if they differ. [Installation](#install-on-both-hosts)
+
+```bash
+# Node 0
+export NODE_RANK=0 MASTER_ADDR=28.59.80.49 PEER_HOST=29.162.224.226
+```
+
+```bash
+# Node 1
+export NODE_RANK=1 MASTER_ADDR=28.59.80.49 PEER_HOST=28.59.80.49
+```
+
+Run this block concurrently in both shells. The baseline enables backward at initialization and passes `save_for_backward=False` on every call. Both jobs use Gloo call agreement, the same seeded application weights and batches, and the H800 profile with three configured slots. Step two sends every assignment to even expert ranks. Odd expert ranks still receive their token-order outputs. Step three restores mixed routing and replaces the parameter storage. Each rank compares every output with a dense PyTorch sum over the original expert IDs and scores. [Driver](../examples/run_forward.py)
+
+```bash
+export QUACK_ROOT="$(cd ../quack_for_communication_overlap && pwd)"
+export RDMA_PROXY_BUILD_DIR="$PWD/build-hopper" MEON_TRAINING_CONTROL=gloo
+launch=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
+        --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" examples/run_forward.py)
+for mode in forward-only backward-enabled; do
+    "${launch[@]}" --mode="$mode" --check --num_iterations=3 --num_tokens=1024 \
+        --top_k=8 --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
+done
+```
+
+Run the full-size pair in the same two shells. Each capture starts before proxy initialization and covers five unsaved forwards in fresh processes with a fresh QuACK kernel cache per mode. The driver resets PyTorch peak statistics before setup and reports **setup** and **whole-run** peak allocated and reserved bytes for each rank. Nsight also traces CUDA allocations made outside PyTorch. At this shape the three BF16 saved X/H reservations alone account for 6.1875 GiB per GPU in the backward-enabled baseline.
+
+```bash
+set -o pipefail
+cache_root=$(mktemp -d)
+for mode in forward-only backward-enabled; do
+    stem="meon-${mode}-node${NODE_RANK}"
+    QUACK_CACHE_DIR="$cache_root/$mode" nsys profile --trace=cuda,nvtx --sample=none --cuda-memory-usage=true -o "$stem" \
+        "${launch[@]}" --mode="$mode" --report-peak-memory --num_iterations=5 --num_tokens=8192 \
+        --top_k=8 --token_dimension=7168 --grouped-gemm-output-dimension=2048 \
+        2>&1 | tee "$stem.log" || exit 1
+done
+for mode in forward-only backward-enabled; do
+    nsys stats --report nvtx_sum "meon-${mode}-node${NODE_RANK}.nsys-rep" || exit 1
+done
+grep -hE 'setup_peak_allocated_bytes=| peak_allocated_bytes=' meon-{forward-only,backward-enabled}-node"${NODE_RANK}".log
+```
+
+Compare the same rank across modes and report the largest per-rank peak across both nodes. Use the `meon/initialize_proxy` NVTX range and `setup_ms` for startup. The backward-enabled capture should contain `meon/setup/backward_warmup` and `meon/setup/score_decode_warmup` with the current libraries. Both ranges should have zero occurrences in the forward-only capture. Use `meon/forward_pass` to locate the identical unsaved workload in each trace. The final forward includes collective teardown.
+
+With the four logs in one directory, this command compares the maximum across all 16 ranks for each metric. A positive delta is the reduction from enabling forward-only execution.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+def maxima(mode):
+    metrics = {k: {} for k in ("setup_ms", "setup_peak_allocated_bytes", "setup_peak_reserved_bytes",
+                                "peak_allocated_bytes", "peak_reserved_bytes")}
+    for node in (0, 1):
+        for line in Path(f"meon-{mode}-node{node}.log").read_text().splitlines():
+            if line.startswith("rank=") and f" mode={mode} " in line:
+                fields = dict(item.split("=", 1) for item in line.split())
+                for key in metrics.keys() & fields.keys():
+                    metrics[key][int(fields["rank"])] = float(fields[key])
+    for key, values in metrics.items():
+        if values.keys() != set(range(16)):
+            raise ValueError(f"{mode} {key} missing ranks {sorted(set(range(16)) - values.keys())}")
+    return {key: max(values.values()) for key, values in metrics.items()}
+
+forward, baseline = maxima("forward-only"), maxima("backward-enabled")
+print("metric                      unit    forward-only    backward-enabled    delta")
+for key in forward:
+    unit, scale = ("ms", 1) if key == "setup_ms" else ("GiB", 2**30)
+    fwd, base = forward[key] / scale, baseline[key] / scale
+    print(f"{key:27} {unit:3} {fwd:15.3f} {base:19.3f} {base - fwd:8.3f}")
+PY
+```
 
 ## Three-layer training on H800
 
@@ -186,6 +286,47 @@ done
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Forward-only execution on the Mac
+
+The local run used an Apple M1 Max MacBook Pro with 10 CPU cores and 32 GB, arm64 macOS 15.6.1, Apple Clang 14.0.3, CMake 3.25.3, Python 3.9.12 and CPU PyTorch 1.13.1. The working tree was based on meon `as_lib` at `4627f5a` with QuACK at `d57a58d`. Run the following from the meon root.
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake -S benchmarks/router_metadata_exchange2 -B build/exchange-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+cmake -S benchmarks/router_metadata_exchange -B build/exchange-cpu -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/exchange-cpu -j4
+ctest --test-dir build/exchange-cpu --output-on-failure
+"$py" -B -m unittest discover -s tests/python -q
+"$py" -B -m unittest discover -s metadata -p test_metadata_cute.py -q
+RME2_ABI_BIN="$PWD/build/exchange-host/test_native_abi" RME2_REFERENCE_BIN="$PWD/build/exchange-host/test_metadata_view" \
+    "$py" -B -m unittest discover -s benchmarks/router_metadata_exchange2 -q
+ROUTER_METADATA_BENCH_LIBRARY="$PWD/build/exchange-cpu/librouter_metadata_bench.dylib" \
+    "$py" -m unittest discover -s benchmarks/router_metadata_exchange -p test_benchmark.py -v
+(cd "$QUACK_ROOT" && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$py" -B -m pytest --noconftest -p no:cacheprovider -q \
+    tests/test_hopper_dx_layout.py tests/test_hopper_backward_gather.py)
+
+export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python
+gloo_test() {
+    torchrun --nnodes=1 --nproc_per_node="$1" --master_addr=127.0.0.1 --master_port="$2" --module unittest -q "$3"
+}
+gloo_test 2 29964 test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks
+gloo_test 2 29965 test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
+gloo_test 2 29966 test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
+gloo_test 2 29967 test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+gloo_test 16 29968 test_benchmark_metadata_backend.ProviderTests.test_mode_disagreement_across_same_index_pairs_on_gloo
+```
+
+The meon Python suite passed 242 tests and skipped 17 in single-process discovery. All four two-rank Gloo tests passed on both ranks. The 16-rank test rejected mixed modes even though each same-index pair agreed, then used the application's original process group again.
+
+The main Debug native suite passed 49 tests and skipped eight CUDA cases. The exchange host suites passed 11 CTests for the GPU metadata backend and one for the CPU backend. The four metadata reference tests and all 27 GPU-exchange host Python tests passed with the Debug reference and ABI executables. The CPU exchange passed all 38 tests on the final run. Two earlier runs each had a TCP timeout in a different case. QuACK passed its host regression and skipped seven GPU cases. The H800 numerical results, traces and allocator peaks are pending. [H800 commands](#check-and-profile-forward-only-execution-on-h800)
 
 ### Buffer capacity options on the Mac
 

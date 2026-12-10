@@ -9,6 +9,9 @@ from .config import resolve_config
 from .control import TrainingControl
 
 
+_DEFAULT_SAVE = object()
+
+
 def _version(tensor):
     # Inference tensors can still be supplied under the ordinary no-mutation contract.
     return None if tensor.is_inference() else tensor._version
@@ -66,11 +69,12 @@ class Proxy:
     close_request = object()
 
     @_accept_saved_forward_aliases
-    def __init__(self, torch, device, warmup_weights, *, reserve_saved_forward_slots=0,
+    def __init__(self, torch, device, warmup_weights, *, enable_backward=True, reserve_saved_forward_slots=0,
                  saved_for_backward_slot_capacity_factor=1.5):
         self._torch = torch
         self.device = torch.device("cuda", device)
         self._warmup_weights = warmup_weights
+        self._enable_backward = enable_backward
         self._reserve_saved_forward_slots = reserve_saved_forward_slots
         self._saved_for_backward_slot_capacity_factor = saved_for_backward_slot_capacity_factor
         self._lock = threading.Lock()
@@ -79,6 +83,11 @@ class Proxy:
         self.first_gradients = None
         self._iteration = 0
         self._operation = 0
+
+    @property
+    def enable_backward(self):
+        """Whether the session can save contexts and run backward."""
+        return self._enable_backward
 
     def bind_runtime(self, metadata, local_experts, intermediate_size, num_iterations, control=None):
         # This runs inside the collectively checked training setup.
@@ -92,16 +101,18 @@ class Proxy:
         self.local_experts = local_experts
         self.intermediate_size = intermediate_size
         self.num_iterations = num_iterations
-        self.first_gradients = self._allocate_gradients()
+        if self.enable_backward:
+            self.first_gradients = self._allocate_gradients()
         weights, self._warmup_weights = self._warmup_weights, None
         if weights is not None:
             return self._weight_views(*weights)
-        # Warm with the already required dW workspaces. The first real route binds
-        # the caller's parameters before it can publish a gather descriptor.
-        return tuple(w.zero_() for w in self.first_gradients[1:3])
+        # A training session can borrow dW1/dW2. Forward-only warmup needs just
+        # the two forward operands, replaced when the first caller binds its weights.
+        warmup = self.first_gradients[1:3] if self.enable_backward else self._allocate_weight_pair()
+        return tuple(w.zero_() for w in warmup)
 
     def reserve_saved_forwards(self, down, options, async_scatter):
-        if not self._reserve_saved_forward_slots:
+        if not self.enable_backward or not self._reserve_saved_forward_slots:
             return None
         from down_wave_schedule import DownWaveGeometry
         from .saved_forward import SavedForwardPool
@@ -113,11 +124,13 @@ class Proxy:
         return SavedForwardPool(metadata, down, geometry, inverse, self._reserve_saved_forward_slots, rows,
                                 validate=options.check_projections)
 
-    def _allocate_gradients(self):
+    def _allocate_weight_pair(self):
         e, d, h = self.local_experts, self.token_dimension, self.intermediate_size
-        return (self._torch.empty_like(self._send), self._send.new_empty((e, 2 * h, d)).mT,
-                self._send.new_empty((e, h, d)), self._metadata.r.new_empty(
-                    self._metadata.r.shape, dtype=self._torch.float32))
+        return self._send.new_empty((e, 2 * h, d)).mT, self._send.new_empty((e, h, d))
+
+    def _allocate_gradients(self):
+        return (self._torch.empty_like(self._send), *self._allocate_weight_pair(),
+                self._metadata.r.new_empty(self._metadata.r.shape, dtype=self._torch.float32))
 
     def _check_tensor(self, name, tensor, shape, dtypes):
         if (not isinstance(tensor, self._torch.Tensor) or tensor.device != self.device
@@ -155,6 +168,8 @@ class Proxy:
         return (*weights, output)
 
     def _validate_backward(self, grad_output, ctx):
+        if not self.enable_backward:
+            raise ValueError("backward_pass requires enable_backward=True")
         if not isinstance(ctx, ForwardContext) or self._contexts.get(ctx._generation) is not ctx:
             raise RuntimeError("backward requires an outstanding forward context from this proxy")
         if any(_version(w) != version for w, version in ctx._weights):
@@ -166,7 +181,8 @@ class Proxy:
     def _agree(self, phase, prepare):
         # Fail before any rank enters a peer marker or the graph's eight-rank barrier.
         if self._engine is None:
-            raise RuntimeError("proxy is closed")
+            raise RuntimeError("proxy is closed" if self.enable_backward else
+                               "forward-only proxy is closed (enable_backward=False)")
         result = error = None
         try:
             result = prepare()
@@ -213,21 +229,27 @@ class Proxy:
         self._engine = self._metadata = self._control = self._send = self.first_gradients = None
         self._warmup_weights = None
 
-    def forward_pass(self, x, expert_ids, scores, w1, w2, save_for_backward=True):
-        """Return owned O and an optional single-use context for this specific forward."""
+    def forward_pass(self, x, expert_ids, scores, w1, w2, save_for_backward=_DEFAULT_SAVE):
+        """Return owned O and a single-use context or None. Saving defaults to enable_backward."""
+        if save_for_backward is _DEFAULT_SAVE:
+            save_for_backward = self.enable_backward
         return self._forward(x, expert_ids, scores, w1, w2, True, save_for_backward)
 
     def _forward(self, x, expert_ids, scores, w1, w2, can_backward, save_for_backward=True):
         def prepare():
-            if not can_backward:
-                raise ValueError("moe requires autograd enabled and a differentiable input on every rank")
             if not isinstance(save_for_backward, bool):
                 raise ValueError("save_for_backward must be a bool")
+            if save_for_backward and not self.enable_backward:
+                raise ValueError("moe and save_for_backward=True require enable_backward=True. "
+                                 "Use forward_pass on a forward-only proxy.")
+            if not can_backward:
+                raise ValueError("moe requires autograd enabled and a differentiable input on every rank")
             return self._stage_forward(x, expert_ids, scores, w1, w2)
 
         torch = self._torch
         with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
-            inputs = self._agree(("forward", self._iteration, save_for_backward), prepare)
+            vote_save = save_for_backward if isinstance(save_for_backward, bool) else None
+            inputs = self._agree(("forward", self._iteration, vote_save), prepare)
             with torch.autocast("cuda", enabled=False):
                 output, saved = self._resume(worker.ForwardCall(*inputs, save_for_backward))
             ctx = None
@@ -242,7 +264,7 @@ class Proxy:
         """Return owned dX, dW1, dW2 and FP32 dScores in the original top-k slot order."""
         torch = self._torch
         with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
-            generation = getattr(ctx, "_generation", None)
+            generation = ctx._generation if isinstance(ctx, ForwardContext) else None
             grad, outputs = self._agree(("backward", generation), lambda: self._validate_backward(grad_output, ctx))
             self.first_gradients = None
             with torch.autocast("cuda", enabled=False):
@@ -276,17 +298,19 @@ class Proxy:
 
 
 @_accept_saved_forward_aliases
-def initialize_proxy(config=None, *, warmup_weights=None, **options):
-    """Collectively initialize the H800 training profile.
+def initialize_proxy(config=None, *, enable_backward=True, warmup_weights=None, **options):
+    """Collectively initialize the H800 profile for training or forward-only execution.
 
+    Set enable_backward=False on every rank to reserve and warm only the forward path.
     Worker arguments and mappings override the launch profiles. Worker options
     passed as keywords override those settings.
     """
-    args, native_args, rank = resolve_config(config, options)
+    args, native_args, rank = resolve_config(config, options, enable_backward=enable_backward)
     device = int(rank["cuda_device_id"])
     torch = worker.import_torch_for_proxy(device)
     library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)
-    proxy = Proxy(torch, device, warmup_weights, reserve_saved_forward_slots=args.reserve_saved_forward_slots,
+    proxy = Proxy(torch, device, warmup_weights, enable_backward=enable_backward,
+                  reserve_saved_forward_slots=args.reserve_saved_forward_slots,
                   saved_for_backward_slot_capacity_factor=args.saved_for_backward_slot_capacity_factor)
     proxy._engine = worker.proxy_iterations(library, native_args, device, training=proxy,
                                             **worker.compute_options(args, rank))
@@ -295,7 +319,7 @@ def initialize_proxy(config=None, *, warmup_weights=None, **options):
     return proxy
 
 
-def forward_pass(proxy, x, expert_ids, scores, w1, w2, save_for_backward=True):
+def forward_pass(proxy, x, expert_ids, scores, w1, w2, save_for_backward=_DEFAULT_SAVE):
     return proxy.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward)
 
 

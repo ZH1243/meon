@@ -1,6 +1,7 @@
 """CPU regressions for the benchmark session's rank, epoch, ABI and owner handoff."""
 import ctypes as C
 import itertools
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -53,12 +54,15 @@ class ProviderTests(unittest.TestCase):
     def test_caller_routes_capture_graphs_without_a_synthetic_generator(self):
         for payload, exchange in ((True, True), (False, True), (True, False)):
             with self.subTest(payload=payload, exchange=exchange):
-                self.check_capture(weighted=True, caller_inputs=True, score_payload=payload, score_exchange=exchange)
+                self.check_capture(weighted=True, caller_inputs=True, score_slots=True,
+                                   score_payload=payload, score_exchange=exchange)
+        self.check_capture(weighted=True, caller_inputs=True, score_slots=False, score_payload=True, score_exchange=True)
 
-    def check_capture(self, weighted, caller_inputs=False, score_payload=False, score_exchange=False):
+    def check_capture(self, weighted, caller_inputs=False, score_slots=False, score_payload=False, score_exchange=False):
         p = self.provider()
         p.weighted = weighted
         p.caller_inputs = caller_inputs
+        p.score_slots = score_slots
         p.node, p.local, p.rank = 1, 3, 11
         p.torch, p.session, p.device_buffers = MagicMock(), MagicMock(), MagicMock()
         p.library = SimpleNamespace()
@@ -66,7 +70,7 @@ class ProviderTests(unittest.TestCase):
             p.library.rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes = MagicMock()
         if not score_exchange:
             del p.session.lib.rme2_benchmark_score_route_views
-        p.session.expert_slots = MagicMock() if caller_inputs else None
+        p.session.expert_slots = MagicMock() if score_slots else None
         p.session.weights = (MagicMock(), MagicMock()) if weighted else None
         p.install_host_routing = MagicMock()
         p.session.lib.rme2_enable_source_snapshot.return_value = 0
@@ -81,7 +85,7 @@ class ProviderTests(unittest.TestCase):
             p._capture()
         cute_metadata.MetadataPlan.assert_called_once_with(
             p.r, 3, rdma_x3_x4_payload=2**40, remote_output_node=0, weights=p.session.weights, expert_slots=p.session.expert_slots)
-        score_views = caller_inputs and score_payload and score_exchange
+        score_views = score_slots and score_payload and score_exchange
         record_type = backend.BenchmarkScoreRouting if score_views else (
             backend.BenchmarkWeightedRouting if weighted else backend.BenchmarkRouting)
         self.assertIs(type(p.route_view_buffers[1]), record_type)
@@ -900,6 +904,67 @@ class ProviderTests(unittest.TestCase):
         p.close()
         self.assertEqual(events, ["world", "disconnect", "world", "free"])
         dist.destroy_process_group.assert_called_once_with(dist.new_group.return_value)
+
+    def test_embedded_mode_vote_includes_every_rank_and_cleans_up_partial_setup(self):
+        for local, peer, error in ((True, True, None), (False, False, None),
+                                   (True, False, "agree"), (False, None, "bool"), (1, True, "bool")):
+            with self.subTest(local=local, peer=peer):
+                p = self.provider()
+                dist = MagicMock()
+                p.torch = SimpleNamespace(distributed=dist)
+                dist.is_initialized.return_value = True
+                dist.get_world_size.return_value = 16
+                dist.get_rank.return_value = 3
+                def gather(out, value, group):
+                    out[:] = [value] * 15 + [peer]
+                dist.all_gather_object.side_effect = gather
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        p.agree_backward_mode(local)
+                else:
+                    p.agree_backward_mode(local)
+                    self.assertIs(p.score_slots, local)
+                p.close(clean=False)
+                dist.destroy_process_group.assert_called_once_with(dist.new_group.return_value)
+
+    def test_forward_only_metadata_connect_allocates_weights_without_score_slots(self):
+        p = self.provider()
+        p.node = p.local = p.rank = 0
+        p.config.rdma_device_name = b"test-nic"
+        p.library = SimpleNamespace(_name="libproxy.so")
+        p.torch, p.dist, p.group, p.device_buffers = MagicMock(), MagicMock(), object(), MagicMock()
+        p.torch.cuda.device_count.return_value = 8
+        p.torch.cuda.get_device_capability.return_value = (9, 0)
+        payload = SimpleNamespace(shape=(20, 16), dtype="bf16")
+        p.device_buffers.benchmark_staging_buffers.return_value = (payload, payload)
+        p._all = lambda value: [value] * 16
+        p._enable_device_indices = MagicMock(return_value=False)
+        p._capture_and_negotiate_reuse = MagicMock()
+        p.caller_inputs = p.weighted = True
+        module = MagicMock()
+        with patch.object(backend, "_load_module", return_value=module):
+            p.connect(True)
+        p.dist.new_group.assert_not_called()
+        self.assertNotIn("expert_slots", module.Proxy.call_args.kwargs)
+        self.assertEqual(len(module.Proxy.call_args.kwargs["weights"]), 2)
+        self.assertEqual([call.args[0] for call in p.torch.empty.call_args_list], [(20, 8), 160])
+
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "16", "requires sixteen torchrun ranks")
+    def test_mode_disagreement_across_same_index_pairs_on_gloo(self):
+        import torch
+        import torch.distributed as dist
+
+        dist.init_process_group("gloo")
+        self.addCleanup(dist.destroy_process_group)
+        p = self.provider()
+        p.torch = torch
+        try:
+            # Every same-index inter-node pair agrees. The full set of ranks differs.
+            with self.assertRaisesRegex(ValueError, "all ranks must agree on enable_backward"):
+                p.agree_backward_mode(dist.get_rank() % 2 == 0)
+        finally:
+            p.close(clean=False)
+        dist.barrier()  # The application's default group survives the rejected setup.
 
     def test_communication_only_installs_epoch_without_querying_compute_extents(self):
         p = self.provider()

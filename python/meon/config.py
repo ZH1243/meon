@@ -40,7 +40,7 @@ def _apply_options(argv, options, parser):
             argv.append(f"{name}={value}")
 
 
-def resolve_config(config, overrides):
+def resolve_config(config, overrides, *, enable_backward=True):
     root = Path(__file__).resolve().parents[2]
     data = data_root() / "config"
     local_size = worker.environment_integer("LOCAL_WORLD_SIZE")
@@ -77,10 +77,18 @@ def resolve_config(config, overrides):
     elif config is not None:
         raise TypeError("config must be an option mapping, worker argument sequence, or node JSON path")
     _apply_options(argv, overrides, parser)
+    if enable_backward is False:
+        # benchmark_backward controls native dispatch. Override the other native
+        # backward switches too, including values inherited from a node JSON.
+        _apply_options(argv, {"benchmark_backward": False, "backward_dx_use_forward_w1": False,
+                              "router_backward_combine_enabled": False, "router_delayed_backward_enabled": False}, parser)
     args, native_args, rank = worker.parse_worker_options(argv, parser)
-    if (args.dry_run or not args.benchmark_backward or not args.weighted_contributions
+    if (args.dry_run or not args.benchmark_metadata_exchange or not args.pooled_up_gemm
+            or args.grouped_gemm_activation != "swiglu" or not args.inter_node_combine or not args.weighted_contributions
             or not args.benchmark_prepare_first_iteration or not args.cpu_scatter_preparation
             or args.cpu_scatter_publication != "threaded"):
-        raise ValueError("the training API requires weighted pooled Hopper backward with prepared "
+        raise ValueError("the embedded API requires weighted pooled Hopper SwiGLU and inter-node combine with prepared "
                          "first-iteration compute and threaded CPU scatter")
+    if enable_backward is True and not args.benchmark_backward:
+        raise ValueError("enable_backward=True requires the benchmark backward pipeline")
     return args, native_args, rank

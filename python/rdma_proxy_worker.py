@@ -2220,14 +2220,14 @@ def run_proxy(
         require_proxy_success(library, initialize_status, "proxy initialization")
         initialized = True
         device_buffers.finish_initialization()
-        benchmark_metadata = open_benchmark_metadata(library, handle, proxy_argv, torch, device_buffers,
-                                                     peer_reuse=benchmark_peer_reuse)
+        benchmark_metadata = open_benchmark_metadata(library, handle, proxy_argv, torch, device_buffers)
         if benchmark_metadata is None:
             dynamic_routing_enabled(library, handle, proxy_argv)
             require_proxy_success(library, library.rdma_proxy_run(handle), "proxy run")
         else:
             # The external backend supplies the route consumed by prepare/run.
             # The monolithic native loop cannot call back into Python to supply it.
+            benchmark_metadata.connect(benchmark_peer_reuse)
             iterations = ctypes.c_uint64()
             require_proxy_success(library, library.rdma_proxy_get_num_iterations(handle, ctypes.byref(iterations)),
                                   "querying num_iterations")
@@ -2330,13 +2330,12 @@ def dynamic_routing_enabled(library, handle, proxy_argv):
                                 "router_dynamic_routing_enabled", "dynamic routing")
 
 
-def open_benchmark_metadata(library, handle, argv, torch, buffers, *, concurrent_compute=False, weighted=False,
-                            peer_reuse=True):
+def open_benchmark_metadata(library, handle, argv, torch, buffers, *, concurrent_compute=False, weighted=False):
     if optional_router_mode(library, handle, argv, "rdma_proxy_benchmark_metadata_enabled",
                             "router_benchmark_metadata_enabled", "benchmark metadata exchange"):
         from benchmark_metadata_backend import BenchmarkMetadataBackend
         return BenchmarkMetadataBackend(library, handle, torch, buffers, concurrent_compute=concurrent_compute,
-                                        weighted=weighted, peer_reuse=peer_reuse)
+                                        weighted=weighted)
     return None
 
 
@@ -2482,13 +2481,20 @@ def proxy_iterations(
     # hardware-aware cluster capacity; this is not physical SM reservation.
     validate_up_sm_count(up_sm_count, expert_gemm_cluster_m)
     backward_enabled = getattr(down_options, "benchmark_backward", False)
+    delayed_backward = training is not None and backward_enabled
     if down_options is not None:
-        down_options.score_returns = training is not None
+        down_options.score_returns = delayed_backward
     report_timings = training is None or trace_up_launch or down_options.trace_down_ready
-    if backward_enabled and not all(hasattr(library, "rdma_proxy_" + name) for name in
-                                    ("prepare_backward", "run_backward_payload", "complete_forward",
-                                     "start_backward_returns", "finish_backward_returns")):
-        raise RuntimeError("--benchmark-backward requires the rebuilt native proxy on every rank")
+
+    def check_backward_api():
+        if backward_enabled and not all(hasattr(library, "rdma_proxy_" + name) for name in
+                                        ("prepare_backward", "run_backward_payload", "complete_forward",
+                                         "start_backward_returns", "finish_backward_returns")):
+            raise RuntimeError("--benchmark-backward requires the rebuilt native proxy on every rank")
+        if delayed_backward and not all(hasattr(library, "rdma_proxy_" + name) for name in
+                                        ("begin_training_forward", "release_forward", "activate_saved_forward")):
+            raise RuntimeError("the training API requires a native build with delayed backward support")
+
     run_payload = library.rdma_proxy_run_iteration
     complete_iteration = None
     if down_options.inter_node_combine:
@@ -2509,10 +2515,7 @@ def proxy_iterations(
                               down_options.down_gather_table_wave_barrier)
     # Resolve before C++ allocates tables: SM100 MMA M is not per-CTA M.
     proxy_argv = [*proxy_argv, f"--expert_gemm_device_capacity={capacity}"]
-    if training is not None:
-        if not all(hasattr(library, "rdma_proxy_" + name) for name in
-                   ("begin_training_forward", "release_forward", "activate_saved_forward")):
-            raise RuntimeError("the training API requires a native build with delayed backward support")
+    if delayed_backward:
         proxy_argv.append("--router_delayed_backward_enabled=true")
     c_argv = encode_proxy_argv(proxy_argv)
     handle = library.rdma_proxy_create(len(proxy_argv), c_argv)
@@ -2546,6 +2549,17 @@ def proxy_iterations(
             local_gpu_index=local_gpu_index,
             **({"caller_inputs": True} if training is not None else {}),
         )
+        benchmark_metadata = open_benchmark_metadata(
+            library, handle, proxy_argv, torch, device_buffers, concurrent_compute=True,
+            weighted=getattr(down_options, "weighted_contributions", False))
+        if training is not None:
+            if benchmark_metadata is None:
+                raise RuntimeError("the embedded API requires native benchmark metadata exchange")
+            benchmark_metadata.agree_backward_mode(training.enable_backward)
+            if delayed_backward:
+                benchmark_metadata._setup_step("checking native backward support", check_backward_api)
+        elif backward_enabled:
+            check_backward_api()
         initialize_status = library.rdma_proxy_initialize(handle)
         if initialize_status != 0 and device_buffers.allocation_error is not None:
             raise RuntimeError(
@@ -2571,12 +2585,10 @@ def proxy_iterations(
                 "--concurrent-kernel requires a finite, nonzero --num_iterations"
             )
 
-        benchmark_metadata = open_benchmark_metadata(
-            library, handle, proxy_argv, torch, device_buffers, concurrent_compute=True,
-            weighted=getattr(down_options, "weighted_contributions", False),
-            peer_reuse=getattr(down_options, "benchmark_peer_reuse", True))
+        if benchmark_metadata is not None:
+            benchmark_metadata.connect(getattr(down_options, "benchmark_peer_reuse", True))
         dynamic = benchmark_metadata is not None or dynamic_routing_enabled(library, handle, proxy_argv)
-        down_options.pack_score_codes = (training is not None and down_options.cpu_scatter_preparation
+        down_options.pack_score_codes = (delayed_backward and down_options.cpu_scatter_preparation
                                          and down_options.cpu_scatter_publication == "threaded"
                                          and getattr(benchmark_metadata, "has_score_slot_views", False))
         prepare_epoch = (benchmark_metadata.prepare if benchmark_metadata is not None
@@ -2610,7 +2622,8 @@ def proxy_iterations(
             control = TrainingControl(benchmark_metadata, torch.cuda.nvtx.range if trace_up_launch else nullcontext)
 
             initial_weights = control.bind(library, handle, lambda: training.bind_runtime(
-                benchmark_metadata, num_experts // world_size, expert_gemm_dimension, num_iterations.value, control))
+                benchmark_metadata, num_experts // world_size, expert_gemm_dimension, num_iterations.value, control),
+                allow_native=delayed_backward)
             if node_rank == 0 and local_gpu_index == 0:
                 print("meon training_control=" + ("native_tcp_shm" if control.native is not None else "gloo"),
                       flush=True)
@@ -2779,7 +2792,7 @@ def proxy_iterations(
                                   and bind_native is not None and query_native is not None)
         if first_reserved:
             def finish_reservation():
-                if training is not None:
+                if delayed_backward:
                     backward.saved_forward_pool = training.reserve_saved_forwards(down, down_options, async_scatter)
                 return use_native_publication
 
@@ -3008,13 +3021,14 @@ def proxy_iterations(
                     outstanding -= 1
                     del call
                     continue
-                grouped_gemm.set_save_preact(call.save)
                 grouped_gemm.bind_weights(call.w1)
                 down.weights, output, save = call.w2, call.output, call.save
-                down_options.pack_score_codes = score_codes_supported and save
-                if async_scatter is not None:
-                    async_scatter.pack_score_codes = down_options.pack_score_codes
-                backward_call("begin_training_forward", iteration, int(save))
+                if delayed_backward:
+                    grouped_gemm.set_save_preact(save)
+                    down_options.pack_score_codes = score_codes_supported and save
+                    if async_scatter is not None:
+                        async_scatter.pack_score_codes = down_options.pack_score_codes
+                    backward_call("begin_training_forward", iteration, int(save))
                 del call
             pipeline_started_ns = time.perf_counter_ns()
             reference_setup_ns = 0
@@ -3201,12 +3215,11 @@ def proxy_iterations(
                 kernel_finished.synchronize()
                 early_up_iteration = None
             log_startup("GPU iteration complete")
-            if training is not None:
+            saved = None
+            if delayed_backward:
                 save_context = partial(backward.save_forward, kernel_stream, down,
                                        validate=down_options.check_projections) if save else None
                 saved = control.complete_forward(iteration, save_context, partial(backward_call, "complete_forward"))
-                result = output, saved
-                del output, saved
             elif complete_iteration is not None:
                 # InterNodeCombine.run joins its CUDA stream before returning.
                 if backward is not None:
@@ -3214,6 +3227,9 @@ def proxy_iterations(
                 else:
                     require_proxy_success(library, complete_iteration(handle, iteration),
                                           f"post-combine iteration_done for iteration {iteration}")
+            if training is not None:
+                result = output, saved
+                del output, saved
             if trace is not None and report_timings:
                 down_traces.append((iteration, trace.read(iteration)))
             if return_exchange is not None and return_exchange.needs_return_counts:
@@ -3285,7 +3301,7 @@ def proxy_iterations(
                 down_timings.append((iteration, down.flops, reset_ms, mapping_ms, down_ms,
                                      elapsed_ms.value + tail_ms))
 
-            if training is not None:
+            if delayed_backward:
                 backward_call("release_forward", iteration)
                 outstanding += int(save)
             elif backward is not None:

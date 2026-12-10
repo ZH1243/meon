@@ -301,13 +301,20 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             def retire_completed(self, epoch):
                 events.append(("retire", epoch))
 
-            def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute, weighted, peer_reuse):
+            def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute, weighted):
                 self.handle = handle
                 self._check = lambda status, msg: test.assertEqual(status, 0, msg)
                 self.device_indices = object() if native_publication else None
                 test.assertIs(device_buffers, buffers)
                 test.assertEqual(concurrent_compute, compute)
                 test.assertEqual(weighted, weighted_routes)
+
+            def agree_backward_mode(self, enabled):
+                test.assertNotIn(("init",), events)
+                test.assertIs(enabled, backward)
+                events.append(("mode", enabled))
+
+            def connect(self, peer_reuse):
                 test.assertEqual(peer_reuse, benchmark_peer_reuse)
                 events.append(("provider",))
 
@@ -398,6 +405,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
             def __init__(self, *args, routing_extents, **kwargs):
                 self.cached_extents = set()
+                if training_driver:
+                    test.assertEqual(kwargs.get("save_preact", False), backward)
+                    test.assertEqual(kwargs["weights"], "warm-w1")
                 if first_reserved:
                     test.assertIsNone(routing_extents)
                     test.assertEqual(kwargs["initial_assignment_rows"], 65536)
@@ -548,7 +558,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     return "saved", epoch_installed
                 controller.save_forward.side_effect = save_forward
                 stack.enter_context(patch("backward_activation.BackwardActivation", return_value=controller))
-            stack.enter_context(patch.object(worker, "install_python_device_buffers", return_value=buffers))
+            elif training_driver:
+                stack.enter_context(patch("backward_activation.BackwardActivation",
+                                          side_effect=AssertionError("backward allocation on forward-only proxy")))
+            install_buffers = stack.enter_context(patch.object(worker, "install_python_device_buffers", return_value=buffers))
             stack.enter_context(patch.object(worker, "import_torch_for_proxy", return_value=torch))
             stack.enter_context(patch.object(worker, "GroupedGemmRunner", Up))
             stack.enter_context(patch.object(worker, "get_expert_counts",
@@ -560,6 +573,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
                 def setup_exchange(*args, post_combine_local_done):
                     self.assertEqual(post_combine_local_done, inter_combine)
+                    if training_driver:
+                        self.assertIs(options.score_returns, backward)
+                        self.assertIs(options.pack_score_codes, backward)
                     done = returns._readers_done_at_iteration_done(options, post_combine_local_done)
                     settings = [{"optional_return_counts": True, "readers_done_at_iteration_done": done}] * 8
                     exchange.needs_return_counts, exchange.needs_combine_done = returns._completion_barriers(
@@ -651,12 +667,16 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     up_gemm_bind_thread=up_gemm_bind_thread,
                     up_gemm_workspace_capacity_factor=up_gemm_workspace_capacity_factor)
                 if training_driver:
-                    training = Mock(close_request=object(), first_gradients=(1, 2, 3, 4))
+                    training = Mock(close_request=object(), enable_backward=backward, first_gradients=(1, 2, 3, 4))
                     training.bind_runtime.return_value = ("warm-w1", "warm-w2")
                     with contextlib.closing(worker.proxy_iterations(
                             library, ["worker"], 0, training=training, **compute_options)) as engine:
                         training_driver(engine, training, events)
-                    self.assertIsNone(controller.saved_forward_pool)
+                    self.assertTrue(install_buffers.call_args.kwargs["caller_inputs"])
+                    if backward:
+                        self.assertIsNone(controller.saved_forward_pool)
+                    else:
+                        training.reserve_saved_forwards.assert_not_called()
                 else:
                     worker.run_proxy_with_concurrent_kernel(library, ["worker"], 0, **compute_options)
             else:
@@ -779,6 +799,50 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                 scatter_publication="threaded", native_returns=True, inter_combine=True,
                                 weighted_routes=True, down_output_reset="end-of-iteration", down_factory=self.down_factory,
                                 backward=True, training_driver=drive, native_training_control=True)
+
+    def test_embedded_forward_only_retires_after_combine_and_closes_at_a_joined_boundary(self):
+        def drive(engine, training, events):
+            next(engine)
+            self.assertIn(("mode", False), events)
+            self.assertIn(("reserve_scatter", 2), events)
+            self.assertNotIn(("reserve_score_scatter", 2), events)
+            self.assertIn(("up-warmup",), events)
+            self.assertNotIn(("range-start", "meon/setup/backward_warmup"), events)
+            for epoch in range(3):
+                start = len(events)
+                call = worker.ForwardCall(f"w1-{epoch}", f"w2-{epoch}", object(), False)
+                if epoch == 2:
+                    with self.assertRaises(StopIteration) as done:
+                        engine.send(call)
+                    result = done.exception.value
+                else:
+                    result = engine.send(call)
+                self.assertEqual(result, (call.output, None))
+                current = events[start:]
+                ordered = [("weights", call.w1), ("install", epoch), ("forward-output", call.output),
+                           ("inter-gpu-finished",), ("iteration-done", epoch), ("retire", epoch)]
+                positions = [current.index(event) for event in ordered]
+                self.assertEqual(positions, sorted(positions))
+            self.assertIn(("close", True), events)
+
+        def close_early(engine, training, events):
+            next(engine)
+            engine.send(worker.ForwardCall("w1", "w2", object(), False))
+            with self.assertRaises(StopIteration):
+                engine.send(training.close_request)
+            self.assertNotIn(("install", 1), events)
+            self.assertLess(events.index(("retire", 0)), events.index(("shutdown",)))
+            self.assertLess(events.index(("close", True)), events.index(("destroy",)))
+
+        waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
+        for driver in (drive, close_early):
+            with self.subTest(driver=driver), patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported",
+                                                    return_value=waves):
+                self.run_worker(compute=True, rows_per_epoch=(2, 0, 1), first_reserved=True, early=True,
+                                native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
+                                scatter_publication="threaded", native_returns=True, inter_combine=True,
+                                weighted_routes=True, down_output_reset="end-of-iteration", down_factory=self.down_factory,
+                                training_driver=driver)
 
     def test_reserved_first_route_uses_normal_exchange_and_return_maps(self):
         waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)

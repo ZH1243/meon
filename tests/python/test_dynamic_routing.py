@@ -201,6 +201,25 @@ class DynamicRoutingTests(unittest.TestCase):
             self.assertIsNot(up.output_storage, bases[0])
             self.assertIsNot(up.preact_storage, bases[1])
 
+    def test_forward_only_warmup_and_growth_keep_only_the_activated_output(self):
+        launch = Mock()
+        with self.up_runner_factory(pooled=True, weighted=True, **{
+                "quack.gemm_interface": SimpleNamespace(gemm_act=launch)}) as make_up:
+            up = make_up(activation="swiglu", prepared_up_gemm=False, save_preact=False,
+                         output_dimension=256, initial_assignment_rows=101)
+            up.warmup_pooled()
+            self.assertIsNone(up.preact_storage)
+            for per_source, rows in ((1, 0), (100, 2), (2, 1)):
+                up.bind_routing(per_source, rows)
+                up.launch()
+                self.assertIsNone(up.preact_storage)
+                self.assertIsNone(up.saved_h)
+                self.assertEqual(up.output.shape, (2 * per_source, 256))
+                self.assertEqual(up.output.data_ptr(), up.output_storage.data_ptr())
+            for call in launch.call_args_list:
+                self.assertFalse(call.kwargs["store_preact"])
+                self.assertNotIn("preact_out", call.kwargs)
+
     def test_shared_workspace_factor_rounds_and_caps_both_activation_buffers(self):
         with self.up_runner_factory(pooled=True, weighted=True, **{
                 "quack.gemm_interface": SimpleNamespace(gemm_act=Mock())}) as make_up:

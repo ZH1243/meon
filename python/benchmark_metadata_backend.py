@@ -154,10 +154,10 @@ class BenchmarkMetadataBackend:
     uniform_iterations_supported = False
     uniform_iterations = False
     caller_inputs = False
+    score_slots = False
     has_score_slot_views = False
 
-    def __init__(self, library, handle, torch, device_buffers, *, concurrent_compute=False, weighted=False,
-                 peer_reuse=True):
+    def __init__(self, library, handle, torch, device_buffers, *, concurrent_compute=False, weighted=False):
         self.library = library
         self.handle = handle
         self.torch = torch
@@ -189,14 +189,6 @@ class BenchmarkMetadataBackend:
         self._bind(concurrent_compute=concurrent_compute)
         self._check(library.rdma_proxy_get_benchmark_routing_config(handle, C.byref(self.config)),
                     "querying benchmark metadata configuration")
-        try:
-            self._setup(peer_reuse)
-        except BaseException:
-            try:
-                self.close(clean=False)
-            except Exception as cleanup_error:
-                print(f"Benchmark metadata setup cleanup failed: {cleanup_error}", file=sys.stderr, flush=True)
-            raise
 
     def _bind(self, *, concurrent_compute=False):
         install = getattr(self.library, "rdma_proxy_install_borrowed_benchmark_routing", None)
@@ -297,10 +289,19 @@ class BenchmarkMetadataBackend:
         if dist.get_world_size(group=self.group) != 16:
             raise ValueError("benchmark metadata requires two torchrun nodes with eight ranks each")
 
-    def _setup(self, peer_reuse):
-        import torch.distributed as dist
+    def agree_backward_mode(self, enabled):
+        """Join all application ranks before native initialization chooses its transport layout."""
+        self._open_group(self.torch.distributed)
+        modes = self._all(enabled if isinstance(enabled, bool) else None)
+        if None in modes:
+            raise ValueError("enable_backward must be a bool on every rank")
+        if len(set(modes)) != 1:
+            raise ValueError(f"all ranks must agree on enable_backward, got {modes}")
+        self.score_slots = enabled
 
-        self._open_group(dist)
+    def connect(self, peer_reuse):
+        if self.group is None:
+            self._open_group(self.torch.distributed)
         c = self.config
         def local_setup():
             if (c.num_nodes, c.num_gpus_per_node, c.node_rank, c.local_gpu_index, c.cuda_device_id) != (
@@ -319,7 +320,7 @@ class BenchmarkMetadataBackend:
                 raise ValueError("local staging buffers disagree with the routed workload")
             shape = (c.num_tokens, c.router_seed, tuple(source.shape), str(source.dtype))
             if self.caller_inputs:
-                shape += ("score_slots_v1",)
+                shape += ("score_slots_v1" if self.score_slots else "caller_inputs",)
             return socket.gethostname(), shape + (("weighted",) if self.weighted else ())
 
         shapes = self._all(self._setup_step("checking benchmark topology", local_setup))
@@ -328,7 +329,7 @@ class BenchmarkMetadataBackend:
             raise ValueError("benchmark metadata shape, seed, dtype, weight mode or node rank grouping differs across ranks")
 
         names = ["/meon_rme2_" + uuid.uuid4().hex if self.rank == 0 else None]
-        dist.broadcast_object_list(names, src=0, group=self.group)
+        self.dist.broadcast_object_list(names, src=0, group=self.group)
         shm_name = f"{names[0]}_n{self.node}"
         library_path = os.environ.get("MEON_BENCHMARK_METADATA_LIBRARY",
                                       Path(self.library._name).resolve().with_name("librouter_metadata_exchange2.so"))
@@ -342,7 +343,7 @@ class BenchmarkMetadataBackend:
                 weights = (torch.empty((c.num_tokens, 8), device=device, dtype=torch.float32),
                            torch.empty(c.num_tokens * 8, device=device, dtype=torch.float32))
             slot_options = {}
-            if self.caller_inputs:
+            if self.score_slots:
                 slot_options["expert_slots"] = torch.empty(c.num_tokens * 8, device=device, dtype=torch.uint8)
             self.session = proxy_cls(library_path, self.local, self.local, c.num_tokens, shm_name,
                                      c.completion_timeout_ms / 1000, False, -1, nodes=2, node=self.node,
@@ -458,7 +459,7 @@ class BenchmarkMetadataBackend:
         self.source_snapshot_view = view
         batch = getattr(self.session.lib, "rme2_benchmark_route_views", None)
         record_type = BenchmarkWeightedRouting if self.weighted else BenchmarkRouting
-        if self.caller_inputs and self.weighted:
+        if self.score_slots:
             score_batch = getattr(self.session.lib, "rme2_benchmark_score_route_views", None)
             if score_batch is not None and hasattr(
                     self.library, "rdma_proxy_reserve_threaded_cpu_scatter_with_score_codes"):

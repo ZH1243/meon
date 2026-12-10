@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 import weakref
 
 try:
@@ -41,6 +41,29 @@ def batched_experts(x, ids, w1, w2, scores):
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class DelayedBackwardTests(unittest.TestCase):
+    def test_profile_driver_submits_identical_unsaved_forwards_in_both_modes(self):
+        import run_forward
+
+        def run(mode):
+            ep = MagicMock(local_experts=8, token_dimension=4, intermediate_size=3, num_tokens=7, num_iterations=3,
+                           device=torch.device("cpu"), dtype=torch.float32)
+            ep.forward_pass.return_value = (None, None)
+            with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
+                    patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), \
+                    patch.object(sys, "argv", ["run_forward.py", "--mode", mode, "--num_iterations=3"]), \
+                    patch.object(run_forward, "initialize_proxy", return_value=ep) as initialize:
+                run_forward.main()
+            initialize.assert_called_once_with(["--num_iterations=3"], enable_backward=mode == "backward-enabled")
+            ep.backward_pass.assert_not_called()
+            self.assertEqual(ep.forward_pass.call_count, 3)
+            return ep.forward_pass.call_args_list
+
+        for forward, baseline in zip(run("forward-only"), run("backward-enabled")):
+            self.assertEqual(forward.kwargs, {})
+            self.assertEqual(baseline.kwargs, {"save_for_backward": False})
+            for actual, expected in zip(forward.args, baseline.args):
+                torch.testing.assert_close(actual, expected)
+
     def test_example_reservations_reach_proxy_setup_independently(self):
         from meon import session
         import run_meon2
@@ -247,6 +270,7 @@ class DelayedBackwardTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
     def test_sharded_reference_matches_a_single_composed_autograd_graph(self):
+        import run_forward
         import run_meon2 as example
         import torch.distributed as dist
 
@@ -286,6 +310,9 @@ class DelayedBackwardTests(unittest.TestCase):
 
         with patch.object(example, "gather", gather):
             example.check_stack(layers[0][0].detach()[local], routes, parameters, dy[local], outputs, gradients)
+        with patch.object(run_forward, "gather", gather):
+            for (x, *_), (ids, scores), (w1, w2), output in zip(layers, routes, parameters, outputs):
+                run_forward.check_forward(x.detach()[local], ids, scores, w1, w2, output)
 
 
 @unittest.skipIf(torch is None, "requires PyTorch")
@@ -339,7 +366,7 @@ class SavedBufferTests(unittest.TestCase):
 
         def engine(*args, training, down_options, **kwargs):
             training.device = torch.device("cpu")
-            training.bind_runtime(self.meta, 1, 2, 30)
+            self.warmup = training.bind_runtime(self.meta, 1, 2, options.get("num_iterations", 30))
             self.validate = down_options.check_projections
             self.capture.saved_forward_pool = training.reserve_saved_forwards(self.down, down_options, None)
             result = None
@@ -414,7 +441,8 @@ class SavedBufferTests(unittest.TestCase):
         ds.zero_()[tokens, slots] = (da * a).sum(1)
         return call.outputs
 
-    def checked_forward(self, rows, x=None, *, save=True):
+    def checked_forward(self, rows, x=None, *, save=None, module=False):
+        from meon import forward_pass
         from run_meon2 import dense_partial
 
         x = (torch.randn(8, 3) if x is None else x.detach()).requires_grad_()
@@ -423,10 +451,12 @@ class SavedBufferTests(unittest.TestCase):
         ids = torch.arange(8, 16).repeat(8, 1)
         chosen = torch.randperm(8)[:rows]
         ids[chosen, torch.arange(rows) % 8] = 0
-        out, ctx = self.ep.forward_pass(x, ids, scores, w1, w2, save_for_backward=save)
+        inputs = (x, ids, scores, w1, w2)
+        flags = {} if save is None else {"save_for_backward": save}
+        out, ctx = forward_pass(self.ep, *inputs, **flags) if module else self.ep.forward_pass(*inputs, **flags)
         ref = dense_partial(x, ids, scores, w1, w2, 0, torch.float32)
         torch.testing.assert_close(out, ref)
-        if save:
+        if save is True or (save is None and self.ep.enable_backward):
             packed = x[chosen.sort(descending=True).values]
             gate, other = (packed @ w1[0]).chunk(2, 1)
             torch.testing.assert_close(ctx._saved.packed_x, packed)
@@ -458,6 +488,79 @@ class SavedBufferTests(unittest.TestCase):
             self.start_proxy(0, num_moe_layers=2)
         with self.assertRaisesRegex(TypeError, "saved_for_backward_slot_capacity_factor"):
             self.start_proxy(factor=1.5, saved_row_capacity_factor=2)
+
+    def test_forward_only_api_uses_the_profile_without_reserving_backward_storage(self):
+        from meon import Proxy, forward_pass
+
+        with patch.object(Proxy, "_allocate_gradients", side_effect=AssertionError("gradient allocation")), \
+                patch("meon.saved_forward.SavedForwardPool", side_effect=AssertionError("saved slot allocation")):
+            self.assertIsNone(self.start_proxy(enable_backward=False, num_iterations=3))
+        self.assertEqual(self.ep._reserve_saved_forward_slots, 3)
+        self.assertIsNone(self.ep.first_gradients)
+        w1, w2 = self.warmup
+        self.assertEqual((w1.shape, w1.stride(1), w2.shape), ((1, 3, 4), 1, (1, 2, 3)))
+        x = torch.randn(8, 3, requires_grad=True)
+        inputs = (x, self.meta.r, self.meta.session.weights[0], w1, w2)
+        with patch.object(self.meta, "_all", wraps=self.meta._all) as votes:
+            with self.assertRaisesRegex(ValueError, "save_for_backward=True"):
+                forward_pass(self.ep, *inputs, save_for_backward=True)
+            with self.assertRaisesRegex(ValueError, "backward_pass requires enable_backward=True"):
+                self.ep.backward_pass(x, None)
+            with self.assertRaisesRegex(ValueError, "moe.*enable_backward=True"):
+                self.ep.moe(*inputs)
+            with self.assertRaisesRegex(ValueError, "must be a bool"):
+                self.ep.forward_pass(*inputs, save_for_backward=None)
+            self.assertEqual(votes.call_count, 4)
+            self.assertTrue(all(call.args[0][1] == 0 and call.args[0][2] for call in votes.call_args_list))
+        outputs = []
+        for rows, save, module in ((5, None, False), (0, False, False), (6, None, True)):
+            out, (_, ref, _) = self.checked_forward(rows, save=save, module=module)
+            self.assertFalse(out.requires_grad)
+            outputs.append((out, ref.detach()))
+        for out, ref in outputs:
+            torch.testing.assert_close(out, ref)
+        with self.assertRaisesRegex(ValueError, "all configured forwards"):
+            self.ep.forward_pass(*inputs)
+
+    def test_forward_only_warmup_uses_supplied_weights(self):
+        from meon import Proxy
+
+        w1, w2 = torch.randn(1, 4, 3).mT, torch.randn(1, 2, 3)
+        with patch.object(Proxy, "_allocate_weight_pair", side_effect=AssertionError("extra weights")), \
+                patch.object(Proxy, "_allocate_gradients", side_effect=AssertionError("gradient allocation")):
+            self.start_proxy(enable_backward=False, warmup_weights=(w1, w2))
+        self.assertEqual([w.data_ptr() for w in self.warmup], [w1.data_ptr(), w2.data_ptr()])
+
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
+    def test_forward_only_gloo_admission_retry_and_peer_close(self):
+        import torch.distributed as dist
+
+        dist.init_process_group("gloo")
+        self.addCleanup(dist.destroy_process_group)
+        rank = dist.get_rank()
+
+        def votes(value):
+            result = [None] * dist.get_world_size()
+            dist.all_gather_object(result, value)
+            return result
+
+        self.meta._all = votes
+        self.start_proxy(enable_backward=False)
+        with self.assertRaisesRegex(RuntimeError, "different meon calls"):
+            if rank == 0:
+                self.ep.backward_pass(None, None)
+            else:
+                self.checked_forward(4)
+        with self.assertRaisesRegex(RuntimeError, "save_for_backward=True"):
+            self.checked_forward(4, save=(rank == 0))
+        for rows in (5, 0, 7):
+            self.checked_forward(rows)
+        if rank == 0:
+            self.ep.close()
+        else:
+            with self.assertRaisesRegex(RuntimeError, "peer closed"):
+                self.checked_forward(3)
+        self.assertIsNone(self.ep._engine)
 
     def test_three_outstanding_reuse_all_buffers_across_steps(self):
         pool = self.start_proxy(3, 0.08)  # ceil(0.08 * 8 * 8) = 6

@@ -24,6 +24,23 @@ except ImportError:
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_forward_only_overrides_h800_backward_settings_on_both_nodes(self):
+        for rank in (0, 15):
+            env = dict(RANK=str(rank), GROUP_RANK=str(rank // 8), LOCAL_RANK=str(rank % 8),
+                       WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+            with patch.dict(os.environ, env):
+                for config in ([], ["--benchmark-backward", "--backward-dx-use-forward-w1",
+                                    "--router_backward_dispatch_enabled=true", "--router_backward_combine_enabled=true",
+                                    "--router_delayed_backward_enabled=true"]):
+                    args, native, _ = resolve_config(config, {"num_iterations": 3}, enable_backward=False)
+                    flags = dict(arg[2:].split("=", 1) for arg in native if arg.startswith("--") and "=" in arg)
+                    self.assertFalse(args.benchmark_backward or args.backward_dx_use_forward_w1)
+                    self.assertEqual(args.reserve_saved_forward_slots, 3)
+                    self.assertEqual(flags["num_iterations"], "3")
+                    for key in ("router_backward_dispatch", "router_backward_combine", "router_delayed_backward"):
+                        self.assertEqual(flags[key + "_enabled"], "false")
+                    self.assertTrue(args.inter_node_combine and args.pooled_up_gemm and args.weighted_contributions)
+
     def test_reservations_follow_worker_profiles_and_overrides(self):
         keys = ("reserve_saved_forward_slots", "saved_for_backward_slot_capacity_factor",
                 "up_gemm_workspace_capacity_factor")

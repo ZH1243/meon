@@ -64,6 +64,77 @@ class DelayedBackwardTests(unittest.TestCase):
             for actual, expected in zip(forward.args, baseline.args):
                 torch.testing.assert_close(actual, expected)
 
+    def test_forward2_runs_three_chained_layers_per_step_on_one_forward_only_proxy(self):
+        import run_forward2
+
+        ep = MagicMock(local_experts=8, token_dimension=5, intermediate_size=3, num_tokens=9,
+                       device=torch.device("cpu"), dtype=torch.float32)
+        ep.__enter__.return_value = ep
+        outputs, versions = [], []
+
+        def forward(x, ids, scores, w1, w2):
+            self.assertFalse(torch.is_grad_enabled())
+            outputs.append(x + 1)
+            versions.append((w1._version, w2._version))
+            return outputs[-1], None
+
+        ep.forward_pass.side_effect = forward
+        argv = ["run_forward2.py", "--num_iterations=2", "--num_tokens=9"]
+        with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
+                patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), patch.object(sys, "argv", argv), \
+                patch.object(run_forward2, "initialize_proxy", return_value=ep) as initialize:
+            run_forward2.main()
+        initialize.assert_called_once_with(["--num_tokens=9"], enable_backward=False, num_iterations=6)
+        ep.backward_pass.assert_not_called()
+        calls = ep.forward_pass.call_args_list
+        self.assertEqual(len(calls), 6)
+        for i, call in enumerate(calls):
+            x, ids, scores, w1, w2 = call.args
+            self.assertEqual(call.kwargs, {})
+            if i % 3:
+                self.assertIs(x, outputs[i - 1])
+                self.assertFalse(torch.equal(ids, calls[i - 1].args[1]))
+                self.assertFalse(torch.equal(scores, calls[i - 1].args[2]))
+            if i >= 3:
+                self.assertIs(w1, calls[i - 3].args[3])
+                self.assertIs(w2, calls[i - 3].args[4])
+            self.assertEqual((w1._version, w2._version), versions[i])
+        for index in (3, 4):
+            self.assertEqual(len({call.args[index].data_ptr() for call in calls}), 3)
+        self.assertIsNot(calls[3].args[0], outputs[2])
+        self.assertFalse(torch.equal(calls[3].args[0], calls[0].args[0]))
+
+    def test_forward2_checks_each_layer_against_the_composed_dense_reference(self):
+        import run_forward
+        import run_forward2
+
+        torch.manual_seed(42)
+        ep = Mock(local_experts=128, num_tokens=9, token_dimension=5, intermediate_size=3,
+                  dtype=torch.float32, device="cpu")
+        parameters = run_forward2.make_parameters(ep, check=True)
+        corrupt = False
+
+        def forward(x, ids, scores, w1, w2):
+            output = batched_experts(x, ids, w1, w2, scores)
+            if w1 is parameters[0][0]:
+                output = output * 1.001  # A tolerated difference should stay out of the dense reference chain.
+            if corrupt and w1 is parameters[1][0]:
+                output = output + 1
+            return output, None
+
+        ep.forward_pass.side_effect = forward
+        with patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), \
+                patch.object(run_forward, "gather", lambda x: x.clone()), \
+                patch.object(run_forward.dist, "get_rank", return_value=0), patch.object(run_forward.dist, "all_reduce"), \
+                patch.object(run_forward2, "check_forward", wraps=run_forward.check_forward) as checks:
+            run_forward2.forward_step(ep, parameters, step=0, check=True)
+            first, second, third = checks.call_args_list
+            self.assertFalse(torch.equal(first.args[5], second.args[0]))
+            self.assertFalse(torch.equal(second.args[5], third.args[0]))
+            corrupt = True
+            with self.assertRaisesRegex(AssertionError, "layer 2 output"):
+                run_forward2.forward_step(ep, parameters, step=1, check=True)
+
     def test_example_reservations_reach_proxy_setup_independently(self):
         from meon import session
         import run_meon2
@@ -311,8 +382,10 @@ class DelayedBackwardTests(unittest.TestCase):
         with patch.object(example, "gather", gather):
             example.check_stack(layers[0][0].detach()[local], routes, parameters, dy[local], outputs, gradients)
         with patch.object(run_forward, "gather", gather):
-            for (x, *_), (ids, scores), (w1, w2), output in zip(layers, routes, parameters, outputs):
-                run_forward.check_forward(x.detach()[local], ids, scores, w1, w2, output)
+            reference = layers[0][0].detach()[local]
+            for (ids, scores), (w1, w2), output in zip(routes, parameters, outputs):
+                reference = run_forward.check_forward(reference, ids, scores, w1, w2, output).to(output.dtype)
+            torch.testing.assert_close(reference, outputs[-1])
 
 
 @unittest.skipIf(torch is None, "requires PyTorch")

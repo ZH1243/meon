@@ -12,6 +12,33 @@ from meon import initialize_proxy
 from run_meon import gather
 
 
+NUM_LAYERS = 3
+
+
+def make_parameters(ep, check):
+    e, d, h = ep.local_experts, ep.token_dimension, ep.intermediate_size
+    kw = dict(device=ep.device, dtype=ep.dtype)
+    parameters = [(torch.randn(e, 2 * h, d, **kw).mul_(1 / math.sqrt(d)).mT,
+                   torch.randn(e, h, d, **kw).mul_(1 / math.sqrt(h))) for _ in range(NUM_LAYERS)]
+    if check:
+        # Layer two exercises forward's aligned layout copy throughout the stack.
+        parameters[1] = parameters[1][0].contiguous(), parameters[1][1]
+    return parameters
+
+
+def layer_route(ep, step, layer, check):
+    logits = torch.randn(ep.num_tokens, 128, device=ep.device)
+    if check and (layer + step) % NUM_LAYERS == 1:
+        logits.view(ep.num_tokens, 16, 8)[:, 1::2].fill_(-torch.inf)
+    selected, ids = logits.topk(8)
+    scores = selected.softmax(dim=-1)
+    if check:
+        # Eight distinct slots with a shared return row, including a zero score.
+        ids[:2] = (torch.arange(8, device=ep.device) + layer).remainder(8) + 16 * layer
+        scores[:2, layer] = 0
+    return ids, scores
+
+
 def dense_partial(x, ids, scores, w1, w2, rank, model_dtype):
     """This rank's experts applied to the original tokens from every source."""
     output = torch.zeros_like(x, dtype=model_dtype)
@@ -104,15 +131,7 @@ def training_step(ep, parameters, step, check):
     routes, outputs, contexts = [], [], []
     for layer, (w1, w2) in enumerate(parameters):
         # Router scores are independent inputs, so each layer passes only dX upstream.
-        logits = torch.randn(ep.num_tokens, 128, device=ep.device)
-        if check and (layer + step) % 3 == 1:
-            logits.view(ep.num_tokens, 16, 8)[:, 1::2].fill_(-torch.inf)
-        selected, ids = logits.topk(8)
-        scores = selected.softmax(dim=-1)
-        if check:
-            # Eight distinct slots with a shared return row, including a zero score.
-            ids[:2] = (torch.arange(8, device=ep.device) + layer).remainder(8) + 16 * layer
-            scores[:2, layer] = 0
+        ids, scores = layer_route(ep, step, layer, check)
         value, ctx = ep.forward_pass(value, ids, scores, w1, w2)
         contexts.append(ctx)
         if check:
@@ -154,14 +173,8 @@ def main():
     try:
         if options.report_peak_memory:
             torch.cuda.reset_peak_memory_stats()
-        with initialize_proxy(worker_options, num_iterations=3 * options.num_iterations) as ep:
-            e, d, h = ep.local_experts, ep.token_dimension, ep.intermediate_size
-            kw = dict(device=ep.device, dtype=ep.dtype)
-            parameters = [(torch.randn(e, 2 * h, d, **kw).mul_(1 / math.sqrt(d)).mT,
-                           torch.randn(e, h, d, **kw).mul_(1 / math.sqrt(h))) for _ in range(3)]
-            if options.check:
-                # Layer two exercises forward's aligned layout copy throughout the stack.
-                parameters[1] = parameters[1][0].contiguous(), parameters[1][1]
+        with initialize_proxy(worker_options, num_iterations=NUM_LAYERS * options.num_iterations) as ep:
+            parameters = make_parameters(ep, options.check)
             for step in range(options.num_iterations):
                 with torch.cuda.nvtx.range("meon/training/step"):
                     training_step(ep, parameters, step, options.check)

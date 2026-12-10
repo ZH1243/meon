@@ -211,6 +211,21 @@ for key in forward:
 PY
 ```
 
+## Three-layer forward-only execution on H800
+
+`examples/run_forward2.py` runs three consecutive MoE layers through one proxy initialized with `enable_backward=False`. Each step starts with a fresh token batch. Layer 2 takes layer 1's output, and layer 3 takes layer 2's output. Each layer keeps its own W1/W2 across steps and generates its own top-8 routes. The example's `--num_iterations` counts complete steps, so `--num_iterations=3` budgets nine forward calls per rank. [Forward-only example](../examples/run_forward2.py)
+
+Use the two-node environment and build from the preceding section. Run this command concurrently on both hosts. With `--check`, a dense PyTorch reference starts from the same tokens, feeds its own output into each subsequent reference layer, and checks all nine outputs. [Host settings](#check-and-profile-forward-only-execution-on-h800)
+
+```bash
+torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}" \
+    --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" \
+    examples/run_forward2.py --check --num_iterations=3 --num_tokens=1024 \
+    --top_k=8 --token_dimension=1024 --grouped-gemm-output-dimension=2048
+```
+
+For profiling, omit `--check` and add `--report-peak-memory` to record each rank's peak allocated and reserved bytes from setup through the final step. The `meon/forward/step` NVTX range contains the three layer ranges.
+
 ## Three-layer training on H800
 
 One training step submits F1, F2 and F3 through the same proxy. F2 and F3 take the preceding output. B3 takes a supplied gradient, B2 takes B3's dX, and B1 takes B2's dX. Each layer has its own parameters, expert IDs and independently supplied scores. The example updates all six parameter tensors after B1. Its `--num_iterations` counts complete training steps and it budgets three forwards per step. It inherits the buffer reservations from the H800 training profile and forwards command-line overrides to the worker. Set `--reserve-saved-forward-slots=0` for the per-forward allocation baseline. The shared workspace is reserved in both modes and the example always trains three layers. [Three-layer example](../examples/run_meon2.py)
@@ -286,6 +301,21 @@ done
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Three-layer forward-only example on the Mac
+
+The local run used an Apple M1 Max with 32 GB, arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. Single-process discovery passed 244 tests and skipped 17. The example regressions checked two complete steps, separate routes and fixed weights for each layer, and detection of an incorrect second-layer output. The Gloo check passed on both ranks, including a layer with an empty expert rank. The two-node H800 run is pending. [H800 command](#three-layer-forward-only-execution-on-h800)
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+"$py" -B -m unittest discover -s tests/python -q
+PYTHONPATH=tests/python "$py" -B -m unittest -q test_delayed_backward
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python torchrun --nnodes=1 --nproc_per_node=2 \
+    --master_addr=127.0.0.1 --master_port=29969 --module unittest -q \
+    test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
+```
 
 ### Forward-only execution on the Mac
 

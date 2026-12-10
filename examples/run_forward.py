@@ -13,19 +13,22 @@ from run_meon import gather
 from run_meon2 import check_values, dense_partial
 
 
-def check_forward(x, ids, scores, w1, w2, output):
+def check_forward(x, ids, scores, w1, w2, output, label="forward output"):
+    """Check this rank's output and return its dense reference rows for the next layer."""
     rank = dist.get_rank()
     total = dense_partial(gather(x), gather(ids), gather(scores), w1.float(), w2.float(), rank, x.dtype)
     dist.all_reduce(total)
+    expected = total.narrow(0, rank * len(x), len(x))
     error = None
     try:
-        check_values(output, total.narrow(0, rank * len(x), len(x)), "forward output")
+        check_values(output, expected, label)
     except AssertionError as exc:
         error = str(exc)
     failed = torch.tensor(int(error is not None), device=x.device)
     dist.all_reduce(failed, op=dist.ReduceOp.MAX)
     if failed.item():
         raise AssertionError(error or "a peer failed the dense forward check")
+    return expected
 
 
 def main():

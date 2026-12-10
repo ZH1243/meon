@@ -160,7 +160,8 @@ def main():
                 # Layer two exercises forward's aligned layout copy throughout the stack.
                 parameters[1] = parameters[1][0].contiguous(), parameters[1][1]
             for step in range(options.num_iterations):
-                training_step(ep, parameters, step, options.check)
+                with torch.cuda.nvtx.range("meon/training/step"):
+                    training_step(ep, parameters, step, options.check)
                 if rank == 0:
                     print(f"Completed three-layer step {step + 1}/{options.num_iterations}", flush=True)
         if options.report_peak_memory:

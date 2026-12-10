@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "python"))
 import meon
 from rdma_proxy_worker import ForwardCall
 from meon.config import resolve_config
+from meon.control import BACKWARD, CLOSE_ALL, DIAGNOSE, FINISH_SAVED, PROCEED, SAVED_FORWARD, TrainingControl
 
 try:
     import torch
@@ -50,6 +51,51 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(values["router_benchmark_metadata_validation_enabled"], "true")
             self.assertEqual((args.expert_gemm_dimension, args.down_sm_count, args.trace_up_launch),
                              (2048, 120, False))
+
+
+class TrainingControlTests(unittest.TestCase):
+    def setUp(self):
+        self.meta = SimpleNamespace(rank=3, handle=19, _check=lambda status, msg: self.assertEqual(status, 0, msg),
+                                    _all=Mock(side_effect=lambda value: [value]))
+        self.control = TrainingControl(self.meta)
+
+    def test_setup_negotiates_without_an_extra_collective(self):
+        def available(handle, value):
+            value._obj.value = 1
+            return 0
+        lib = SimpleNamespace(rdma_proxy_training_vote_available=Mock(side_effect=available),
+                              rdma_proxy_training_vote=Mock())
+        for mode, peer, capable in (("auto", 0, True), ("auto", None, False), ("gloo", 0, False)):
+            self.meta._setup_step = Mock(side_effect=lambda name, work, gather_status: [work(), peer])
+            control = TrainingControl(self.meta)
+            with patch.dict(os.environ, MEON_TRAINING_CONTROL=mode):
+                self.assertEqual(control.bind(lib, 19, lambda: "weights"), "weights")
+            self.assertEqual(control.native is not None, capable)
+            self.meta._setup_step.assert_called_once()
+        self.meta._all.assert_not_called()
+
+    def test_fused_save_success_failure_and_forward_only(self):
+        complete = Mock()
+        saved = object()
+        self.control._vote = Mock(return_value=PROCEED)
+        self.control.native = Mock()
+        self.assertIs(self.control.complete_forward(7, lambda: saved, complete), saved)
+        self.control._vote.assert_called_once_with(FINISH_SAVED, 0, 7, False)
+        self.meta._all.assert_not_called()
+        complete.assert_not_called()
+        self.assertIsNone(self.control.complete_forward(8, None, complete))
+        complete.assert_called_once_with(8)
+        self.control._vote.assert_called_once()
+
+        self.control._vote.return_value = DIAGNOSE
+        with self.assertRaisesRegex(RuntimeError, "rank 3: MemoryError: saving H"):
+            self.control.complete_forward(9, Mock(side_effect=MemoryError("saving H")), complete)
+        self.control._vote.assert_called_with(FINISH_SAVED, 0, 9, True)
+        self.meta._all.side_effect = lambda status: [status, "rank 15: MemoryError: saving X"]
+        with self.assertRaisesRegex(RuntimeError, "rank 15: MemoryError: saving X"):
+            self.control.complete_forward(9, lambda: saved, complete)
+        self.control._vote.assert_called_with(FINISH_SAVED, 0, 9, False)
+        complete.assert_called_once_with(8)
 
 
 @unittest.skipIf(torch is None, "requires PyTorch")
@@ -149,6 +195,43 @@ class SessionTests(unittest.TestCase):
             self.ep.backward_pass(self.x, ctx)
             with self.assertRaisesRegex(RuntimeError, "retired"):
                 _ = ctx.saved_h
+        self.assertEqual(self.closed, [True])
+
+    def test_native_call_votes_through_public_api(self):
+        self.ep.num_iterations = 3
+        self.meta.handle = 19
+        self.meta._check = lambda status, message: self.assertEqual(status, 0, message)
+        votes = []
+
+        def vote(handle, call, operation, generation, failed, result):
+            votes.append((call, operation, generation, failed))
+            result._obj.value = DIAGNOSE if failed else PROCEED
+            return 0
+
+        self.ep._control.native = vote
+        self.meta._all = Mock(side_effect=lambda value: [value])
+        with self.assertRaisesRegex(ValueError, "finite"):
+            self.ep.forward_pass(self.x, self.ids, self.s * float("nan"), self.w1, self.w2)
+        self.meta._all.assert_called_once()
+        self.meta._all.reset_mock()
+        x, contexts = self.x, []
+        for _ in range(3):
+            x, ctx = self.ep.forward_pass(x, self.ids, self.s, self.w1, self.w2)
+            contexts.append(ctx)
+        for ctx in reversed(contexts):
+            x, *_ = self.ep.backward_pass(x, ctx)
+        self.assertEqual(votes, [(SAVED_FORWARD, 0, 0, True)] +
+                         [(SAVED_FORWARD, i, i, False) for i in range(3)] +
+                         [(BACKWARD, 3 + i, 2 - i, False) for i in range(3)])
+        self.meta._all.assert_not_called()
+
+    def test_native_peer_close_unwinds_without_gloo(self):
+        self.ep._control.native = Mock()
+        self.ep._control._vote = Mock(return_value=CLOSE_ALL)
+        self.meta._all = Mock()
+        with self.assertRaisesRegex(RuntimeError, "peer closed"):
+            self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        self.meta._all.assert_not_called()
         self.assertEqual(self.closed, [True])
 
     def test_forward_only_between_saved_forward_and_backward(self):

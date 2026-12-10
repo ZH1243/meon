@@ -69,6 +69,8 @@ public:
     void run_iteration_payload(uint64_t iteration);
     void complete_iteration_step(uint64_t iteration);
     void complete_forward_step(uint64_t iteration);
+    bool training_vote_available() const;
+    int32_t training_vote(uint32_t call, uint64_t operation, uint64_t generation, bool failed);
     void begin_training_forward(uint64_t iteration, bool save);
     void release_forward(uint64_t iteration);
     void activate_saved_forward(uint64_t iteration);
@@ -254,6 +256,7 @@ private:
 
     struct LocalIterationSyncHeader;
     struct LocalIterationSyncSlot;
+    struct TrainingVoteSlot;
     static constexpr std::size_t kMaxPaddedForwardSlots = 6; // Cyclic slots before the final peer on eight GPUs.
     using ForwardPaddingBytes = std::array<uint64_t, kMaxPaddedForwardSlots>;
     struct ForwardPaddingTail {
@@ -428,6 +431,7 @@ private:
     void synchronize_iteration_start(uint64_t iteration, bool transport_only = false) const;
     void synchronize_iteration(uint64_t iteration) const;
     void synchronize_iteration_phase(const std::string& phase, uint64_t iteration, bool transport_only = false) const;
+    void mark_forward_done();
     void exchange_peer_phase(const std::string& phase, uint64_t iteration, const std::atomic<bool>* cancelled) const;
     bool needs_local_payload_start_barrier() const;
     void synchronize_local_iteration_phase(const std::string& phase, uint64_t iteration, bool transport_only = false) const;
@@ -683,6 +687,8 @@ private:
     bool iteration_prepared_{false};
     uint64_t prepared_iteration_{0};
     LocalIterationSyncHeader* local_iteration_sync_header_{nullptr};
+    TrainingVoteSlot* training_vote_slots_{nullptr};
+    uint64_t training_vote_round_{0};
     std::size_t local_iteration_sync_size_{0};
     int local_iteration_sync_fd_{-1};
     std::string local_iteration_sync_name_;

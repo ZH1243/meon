@@ -53,7 +53,17 @@ struct alignas(64) Proxy::LocalIterationSyncHeader {
     uint32_t header_bytes{0};
     uint32_t slot_bytes{0};
     uint32_t pad_first_two{0}; // Used only by the remaining-batch padding protocol.
-    char padding[28]{};
+    uint32_t training_vote_version{0}; // Optional trailer. Legacy readers ignore these padding bytes.
+    uint32_t training_vote_aborted{0};
+    char padding[20]{};
+};
+
+struct alignas(64) Proxy::TrainingVoteSlot {
+    struct alignas(64) Round {
+        uint64_t sequence;
+        TrainingBallot pair[2];
+    } rounds[2];
+    static_assert(sizeof(Round) == 64, "training vote v1 slot layout");
 };
 
 struct alignas(64) Proxy::LocalIterationSyncSlot {
@@ -1322,15 +1332,90 @@ void Proxy::run_iteration_payload(uint64_t iteration) {
     payload_state_ = PayloadState::ReadyForDone;
 }
 
+void Proxy::mark_forward_done() {
+    dynamic_payload_active_.store(false);
+    payload_state_ = PayloadState::ForwardDone;
+}
+
 void Proxy::complete_forward_step(uint64_t iteration) {
     if (!config_.router_backward_dispatch_enabled || prepared_iteration_ != iteration ||
         payload_state_ != PayloadState::ReadyForDone)
         throw std::runtime_error("forward_done requires the matching completed forward payload");
     try {
         synchronize_iteration_phase("forward_done", forward_epoch(iteration));
-        dynamic_payload_active_.store(false);
-        payload_state_ = PayloadState::ForwardDone;
+        mark_forward_done();
     } catch (...) {
+        payload_state_ = PayloadState::Failed;
+        throw;
+    }
+}
+
+bool Proxy::training_vote_available() const {
+    return initialized_ && training_vote_slots_ && config_.num_nodes == 2 && peers_.size() == 1 &&
+           peers_[0].iteration_control && peers_[0].remote_gpu_index == config_.local_gpu_index &&
+           peers_[0].peer_rank == 1 - config_.node_rank;
+}
+
+int32_t Proxy::training_vote(uint32_t call, uint64_t operation, uint64_t generation, bool failed) {
+    if (!training_vote_available()) throw std::runtime_error("native training vote is unavailable");
+    const bool finish = call == RDMA_PROXY_TRAINING_FINISH_SAVED;
+    constexpr uint32_t invalid_state = 2; // A native protocol failure is terminal on every rank.
+    TrainingBallot local{operation, generation, call, static_cast<uint32_t>(failed)};
+    if (payload_state_ == PayloadState::Failed) local.failed = invalid_state;
+    if (finish) {
+        local.operation = forward_epoch(generation);
+        if (prepared_iteration_ != generation || route_iteration(local.operation) != generation ||
+            payload_state_ != PayloadState::ReadyForDone)
+            local.failed = invalid_state;
+    }
+    const int gpu = config_.local_gpu_index, gpus = config_.num_gpus_per_node;
+    auto& channel = *peers_[0].iteration_control;
+    try {
+        if (atomic_load_u32(&local_iteration_sync_header_->training_vote_aborted))
+            throw std::runtime_error("native training control was aborted");
+        // Count attempted votes, including retries of the same API operation.
+        const auto round = ++training_vote_round_;
+        if (!round) throw std::runtime_error("training vote control round exhausted");
+        const auto remote = channel.exchange_training_vote(local, round, config_.node_rank * gpus + gpu,
+            peers_[0].peer_rank * gpus + gpu, config_.completion_timeout_ms, &early_forward_stop_);
+        auto& slot = training_vote_slots_[gpu].rounds[round % 2];
+        slot.pair[0] = local;
+        slot.pair[1] = remote;
+        atomic_store_u64(&slot.sequence, round);
+
+        // Round n+2 cannot publish until every local reader has entered n+1.
+        // The second slot lets a fast caller retry without overwriting n's votes.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.completion_timeout_ms);
+        bool close_requested = false, has_error = false, invalid = false, mismatch = false;
+        for (int i = 0; i < gpus; ++i) {
+            const auto& arrival = training_vote_slots_[i].rounds[round % 2];
+            while (atomic_load_u64(&arrival.sequence) != round) {
+                if (early_forward_stop_ || atomic_load_u32(&local_iteration_sync_header_->training_vote_aborted))
+                    throw std::runtime_error("native training vote cancelled");
+                if (std::chrono::steady_clock::now() >= deadline)
+                    throw std::runtime_error("local training vote timed out waiting for GPU " + std::to_string(i));
+                std::this_thread::yield();
+            }
+            for (const auto& vote : arrival.pair) {
+                invalid |= vote.call < RDMA_PROXY_TRAINING_FORWARD || vote.call > RDMA_PROXY_TRAINING_FINISH_SAVED ||
+                           vote.failed > 1 || finish != (vote.call == RDMA_PROXY_TRAINING_FINISH_SAVED);
+                close_requested |= vote.call == RDMA_PROXY_TRAINING_CLOSE;
+                has_error |= vote.failed != 0;
+                mismatch |= vote.call != local.call || vote.operation != local.operation ||
+                            vote.generation != local.generation;
+            }
+        }
+        if (invalid || (finish && mismatch))
+            throw std::runtime_error("invalid training vote phase, forward state or transport epoch");
+        if (finish) {
+            if (has_error) payload_state_ = PayloadState::Failed;
+            else mark_forward_done();
+        }
+        if (close_requested) return RDMA_PROXY_TRAINING_CLOSE_ALL;
+        return has_error || mismatch ? RDMA_PROXY_TRAINING_DIAGNOSE : RDMA_PROXY_TRAINING_PROCEED;
+    } catch (...) {
+        atomic_store_u32(&local_iteration_sync_header_->training_vote_aborted, 1);
+        channel.close();
         payload_state_ = PayloadState::Failed;
         throw;
     }
@@ -2688,8 +2773,11 @@ void Proxy::initialize_local_iteration_sync() {
     // Versions 7 and 8 leave this header field zero.
     const uint32_t pad_first_two = remaining && config_.nvlink_forward_prepared_first_two_batch_padding_enabled;
     const auto slot_bytes = sizeof(LocalIterationSyncSlot) + (padding ? sizeof(LocalForwardPaddingSlot) : 0);
-    local_iteration_sync_size_ = sizeof(LocalIterationSyncHeader) +
+    const auto legacy_bytes = sizeof(LocalIterationSyncHeader) +
         static_cast<std::size_t>(config_.num_gpus_per_node) * slot_bytes;
+    const bool training = config_.router_delayed_backward_enabled;
+    const auto training_bytes = config_.num_gpus_per_node * sizeof(TrainingVoteSlot);
+    local_iteration_sync_size_ = legacy_bytes + (training ? training_bytes : 0);
 
     bool created = false;
     int fd = shm_open(local_iteration_sync_name_.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -2723,7 +2811,13 @@ void Proxy::initialize_local_iteration_sync() {
             throw std::runtime_error("failed to stat local iteration shared memory " +
                                      local_iteration_sync_name_ + ": errno=" + std::to_string(error));
         }
-        if (st.st_size >= static_cast<off_t>(local_iteration_sync_size_)) break;
+        if (st.st_size >= static_cast<off_t>(legacy_bytes)) {
+            // An older creator only allocated the original prefix. Such a node
+            // declines the optional vote during the collective capability check.
+            if (st.st_size < static_cast<off_t>(local_iteration_sync_size_))
+                local_iteration_sync_size_ = legacy_bytes;
+            break;
+        }
         if (st.st_size != 0) {
             close(fd);
             throw std::runtime_error("local iteration shared memory size mismatch; check the GPU count, "
@@ -2762,6 +2856,7 @@ void Proxy::initialize_local_iteration_sync() {
         header->header_bytes = static_cast<uint32_t>(sizeof(LocalIterationSyncHeader));
         header->slot_bytes = static_cast<uint32_t>(slot_bytes);
         header->pad_first_two = pad_first_two;
+        header->training_vote_version = training ? 1 : 0;
         atomic_store_u32(&header->initialized, 1);
     } else {
         while (atomic_load_u32(&header->initialized) != 1) {
@@ -2789,6 +2884,15 @@ void Proxy::initialize_local_iteration_sync() {
 
     local_iteration_sync_fd_ = fd;
     local_iteration_sync_header_ = header;
+    if (training && header->training_vote_version == 1 &&
+        local_iteration_sync_size_ == legacy_bytes + training_bytes) {
+        training_vote_slots_ = reinterpret_cast<TrainingVoteSlot*>(static_cast<char*>(mapping) + legacy_bytes);
+        // A previous process may have exited without unlinking this run ID.
+        // All ranks negotiate capability after initializing their own records.
+        for (auto& round : training_vote_slots_[config_.local_gpu_index].rounds)
+            atomic_store_u64(&round.sequence, 0);
+        if (config_.local_gpu_index == 0) atomic_store_u32(&header->training_vote_aborted, 0);
+    }
 
     auto* slot = local_iteration_sync_slot(config_.local_gpu_index);
     atomic_store_i32(&slot->gpu_index, config_.local_gpu_index);
@@ -2829,6 +2933,8 @@ void Proxy::initialize_local_iteration_sync() {
 }
 
 void Proxy::release_local_iteration_sync() {
+    training_vote_slots_ = nullptr;
+    training_vote_round_ = 0;
 #if defined(__unix__) || defined(__APPLE__)
     if (local_iteration_sync_header_) {
         shm_unlink(local_iteration_sync_name_.c_str());

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import ctypes
 from functools import cached_property, partial
 import inspect
@@ -2589,9 +2589,14 @@ def proxy_iterations(
                         down_options.down_max_swizzle_size)
             if len(set(benchmark_metadata._all(geometry))) != 1:
                 raise ValueError("training ranks disagree on iteration count or layer geometry")
-            initial_weights = benchmark_metadata._setup_step(
-                "preparing training tensors", lambda: training.bind_runtime(
-                    benchmark_metadata, num_experts // world_size, expert_gemm_dimension, num_iterations.value))
+            from meon.control import TrainingControl
+            control = TrainingControl(benchmark_metadata, torch.cuda.nvtx.range if trace_up_launch else nullcontext)
+
+            initial_weights = control.bind(library, handle, lambda: training.bind_runtime(
+                benchmark_metadata, num_experts // world_size, expert_gemm_dimension, num_iterations.value, control))
+            if node_rank == 0 and local_gpu_index == 0:
+                print("meon training_control=" + ("native_tcp_shm" if control.native is not None else "gloo"),
+                      flush=True)
         if dynamic:
             if (down_options.down_projection2 and down_options.cpu_scatter_preparation
                     and down_options.cpu_scatter_publication == "threaded"):
@@ -3173,16 +3178,12 @@ def proxy_iterations(
                 early_up_iteration = None
             log_startup("GPU iteration complete")
             if training is not None:
-                saved = None
-                if save:
-                    # An allocation failure on one rank must reach its peers
-                    # before they enter the native forward_done barrier.
-                    saved = benchmark_metadata._setup_step(
-                        "saving the training forward",
-                        lambda: backward.save_forward(kernel_stream, down, validate=down_options.check_projections))
+                save_context = partial(backward.save_forward, kernel_stream, down,
+                                       validate=down_options.check_projections) if save else None
+                saved = control.complete_forward(iteration, save_context, partial(backward_call, "complete_forward"))
                 result = output, saved
                 del output, saved
-            if complete_iteration is not None:
+            elif complete_iteration is not None:
                 # InterNodeCombine.run joins its CUDA stream before returning.
                 if backward is not None:
                     backward_call("complete_forward", iteration)

@@ -839,6 +839,28 @@ extern "C" int rdma_proxy_run_iteration_payload(RdmaProxyHandle* handle, uint64_
 extern "C" int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64_t iteration) {
     return execute_iteration(handle, iteration, IterationAction::ForwardDone);
 }
+
+extern "C" int rdma_proxy_training_vote_available(RdmaProxyHandle* handle, int32_t* available) {
+    clear_error();
+    if (!handle || !handle->initialized || handle->shut_down || !available) {
+        last_error = "training vote capability requires an initialized proxy and an output";
+        return -1;
+    }
+    *available = handle->proxy.training_vote_available();
+    return 0;
+}
+
+extern "C" int rdma_proxy_training_vote(RdmaProxyHandle* handle, uint32_t call, uint64_t operation,
+                                        uint64_t generation, int32_t failed, int32_t* decision) {
+    clear_error();
+    try {
+        if (!handle || !handle->initialized || handle->shut_down || handle->finished || !decision ||
+            (failed != 0 && failed != 1))
+            throw std::runtime_error("invalid training vote arguments or inactive proxy");
+        *decision = handle->proxy.training_vote(call, operation, generation, failed != 0);
+        return 0;
+    } catch (...) { return record_current_exception(); }
+}
 extern "C" int rdma_proxy_begin_training_forward(RdmaProxyHandle* handle, uint64_t iteration, int32_t save) {
     if (save != 0 && save != 1) {
         last_error = "save must be zero or one";

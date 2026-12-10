@@ -138,7 +138,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    metadata_before_staging=False, fail_staging=False, up_gemm_bind_thread="coordinator",
                    fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
                    benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False,
-                   first_reserved=False, ready_replay=False, fail_scatter_reservation=False, training_driver=None):
+                   first_reserved=False, ready_replay=False, fail_scatter_reservation=False, training_driver=None,
+                   native_training_control=False):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -180,6 +181,16 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             library.rdma_proxy_run_backward_payload = status("gradient-dispatch")
             library.rdma_proxy_start_backward_returns = status("gradient-returns-start")
             library.rdma_proxy_finish_backward_returns = status("gradient-returns-done")
+        if native_training_control:
+            from meon.control import FINISH_SAVED, PROCEED
+
+            def vote(handle, call, operation, epoch, failed, result):
+                self.assertEqual((call, failed), (FINISH_SAVED, False))
+                events.append(("saved-forward-done", epoch))
+                result._obj.value = PROCEED
+                return 0
+            library.rdma_proxy_training_vote_available = write(1)
+            library.rdma_proxy_training_vote = vote
         if fail_done_epoch is not None:
             library.rdma_proxy_last_error = lambda: b"injected iteration_done failure"
         if fail_scatter_reservation:
@@ -269,7 +280,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             uniform_iterations = False
             config = SimpleNamespace(num_tokens=8192)
             _all = staticmethod(lambda value: [value] * 16)
-            _setup_step = staticmethod(lambda description, work: work())
+
+            @staticmethod
+            def _setup_step(description, work, *, gather_status=False):
+                result = work()
+                return [result] * 16 if gather_status else result
 
             def reserve_first_compute(self, enabled):
                 if first_reserved:
@@ -287,6 +302,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 events.append(("retire", epoch))
 
             def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute, weighted, peer_reuse):
+                self.handle = handle
+                self._check = lambda status, msg: test.assertEqual(status, 0, msg)
                 self.device_indices = object() if native_publication else None
                 test.assertIs(device_buffers, buffers)
                 test.assertEqual(concurrent_compute, compute)
@@ -720,11 +737,14 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertIs(output, call.output)
                     self.assertIn(("retire", epoch), events)
                     if save:
-                        self.assertLess(events.index(("save", epoch)), events.index(("forward-done", epoch)))
+                        self.assertLess(events.index(("save", epoch)), events.index(("saved-forward-done", epoch)))
+                        self.assertNotIn(("forward-done", epoch), events)
                         pending.append((epoch, saved))
                     else:
                         self.assertIsNone(saved)
                         self.assertNotIn(("save", epoch), events)
+                        self.assertIn(("forward-done", epoch), events)
+                        self.assertNotIn(("saved-forward-done", epoch), events)
                 self.assertEqual([event[1] for event in events if event[0] == "write-H"], list(saves))
                 for epoch, saved in reversed(pending):
                     gradients = tuple(object() for _ in range(4))
@@ -740,13 +760,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertIn(("destroy",), events)
 
             waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
-            with self.subTest(saves=saves), patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported",
-                                                   return_value=waves):
+            with self.subTest(saves=saves), patch.dict(os.environ, MEON_TRAINING_CONTROL="auto"), \
+                    patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=waves):
                 self.run_worker(compute=True, rows_per_epoch=(2, 0, 1), first_reserved=True, early=True,
                                 native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
                                 scatter_publication="threaded", native_returns=True, inter_combine=True,
                                 weighted_routes=True, down_output_reset="end-of-iteration", down_factory=self.down_factory,
-                                backward=True, training_driver=drive)
+                                backward=True, training_driver=drive, native_training_control=True)
 
     def test_reserved_first_route_uses_normal_exchange_and_return_maps(self):
         waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)

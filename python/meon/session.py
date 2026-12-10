@@ -4,6 +4,7 @@ import threading
 
 import rdma_proxy_worker as worker
 from .config import resolve_config
+from .control import TrainingControl
 
 
 def _version(tensor):
@@ -57,8 +58,9 @@ class Proxy:
         self._iteration = 0
         self._operation = 0
 
-    def bind_runtime(self, metadata, local_experts, intermediate_size, num_iterations):
+    def bind_runtime(self, metadata, local_experts, intermediate_size, num_iterations, control=None):
         self._metadata = metadata
+        self._control = control or TrainingControl(metadata)
         self._send = metadata.staging.source
         self.num_tokens, self.token_dimension = self._send.shape
         self.dtype = self._send.dtype
@@ -133,7 +135,7 @@ class Proxy:
         except Exception as exc:
             error = f"rank {self._metadata.rank}: {exc}"
         try:
-            votes = self._metadata._all((phase, self._operation, error))
+            close, votes = self._control.call_votes(phase, self._operation, error)
         except BaseException:
             # The control group can no longer agree on a clean IPC disconnect.
             # Unwind through the worker's failed-shutdown path while it owns every buffer.
@@ -142,7 +144,7 @@ class Proxy:
             finally:
                 self._release()
             raise
-        if any(submitted == "close" for submitted, _, _ in votes):
+        if close:
             # Every rank is still at a joined boundary. An application exception
             # on one rank can close cleanly while its peers enter their next call.
             self._resume(self.close_request)
@@ -170,7 +172,7 @@ class Proxy:
         for ctx in self._contexts.values():
             ctx._retire()
         self._contexts.clear()
-        self._engine = self._metadata = self._send = self.first_gradients = None
+        self._engine = self._metadata = self._control = self._send = self.first_gradients = None
         self._warmup_weights = None
 
     def forward_pass(self, x, expert_ids, scores, w1, w2, save_for_backward=True):

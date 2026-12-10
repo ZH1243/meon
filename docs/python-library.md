@@ -113,14 +113,114 @@ done
 
 The reference composes three dense PyTorch layers from the original tokens, IDs, scores and parameters. It uses FP32 matrix products and rounds gated activations and scatter contributions to the model dtype. Each rank sums its experts' contributions. Collectives reconstruct the output and the autograd dX used by the next reference layer. The check compares every layer's output, dX, both expert gradients and all eight dScores slots. It scales token comparisons per row and checks the relative RMS and largest entry errors in every 32-by-32 expert gradient tile. The routes include duplicate compact destinations in distinct slots, zero scores and empty expert ranks. Width 1,024 exercises two 512-column return groups.
 
-For peak PyTorch allocation at the original five-step dimensions, run this in the same shells. Each rank reports `peak_allocated_bytes` from before proxy initialization through the last parameter update.
+For peak PyTorch allocation at the original five-step dimensions, run this in the same shells. Each rank reports `peak_allocated_bytes` from before proxy initialization through the last parameter update. Append `--backward-dx-use-forward-w1` to measure the shared-W1 path.
 
 ```bash
 "${launch[@]}" --report-peak-memory --num_iterations=5 --num_tokens=8192 \
     --token_dimension=7168 --grouped-gemm-output-dimension=2048 --max_in_flight_chunks_per_qp=4
 ```
 
+### Compare native and Gloo training control
+
+The updated library selects native training control when all 16 ranks support it. Rank 0 prints `meon training_control=native_tcp_shm` or `meon training_control=gloo` at startup. On the native path each of the six calls checks its requested operation through TCP and node-local shared memory. The three saved forwards include their save status in the existing forward-completion handshake. Gloo handles startup, clean teardown, fallback and detailed validation or save errors. Setting `MEON_TRAINING_CONTROL=gloo` on either host selects the original path for the session. [Control protocol and buffer lifetime](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
+
+With the Bash `launch` array above, run this block on both H800 hosts. Use matching launch arguments and separate reports per node and mode.
+
+```bash
+for mode in gloo auto; do
+    MEON_TRAINING_CONTROL="$mode" nsys profile --trace=cuda,nvtx --sample=none \
+        -o "meon-control-${mode}-node${NODE_RANK}" "${launch[@]}" \
+        --trace-up-launch --backward-dx-use-forward-w1 --num_iterations=5 \
+        --num_tokens=8192 --token_dimension=7168 --grouped-gemm-output-dimension=2048 || exit 1
+done
+```
+
+`meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. The H800 captures below predate the native vote implementation.
+
 ## Verification
+
+### Native training control on the Mac
+
+The host run used an Apple M1 Max, arm64 macOS 15.6.1, Apple Clang 14.0.3, CMake 3.25.3, Python 3.9.12 and CPU PyTorch 1.13.1. The 16-rank native regression used separate proxy instances, eight real loopback TCP connections and two POSIX shared-memory regions. It covered disagreement between otherwise matching pairs, rejected calls followed by retries, peer close, failed saves, transport-epoch mismatch and compatibility with the older shared-memory layout. It also reopened the same shared-memory regions after a disconnected peer aborted the session.
+
+From the meon checkout, the verification commands were
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/mock -R '^test_(iteration_control|benchmark_routing|c_api)$' --output-on-failure
+"$py" -B -m unittest discover -s tests/python -q
+
+cmake -S benchmarks/router_metadata_exchange -B build/exchange-cpu -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/exchange-cpu -j4
+ctest --test-dir build/exchange-cpu --output-on-failure
+ROUTER_METADATA_BENCH_LIBRARY="$PWD/build/exchange-cpu/librouter_metadata_bench.dylib" \
+    PYTHONDONTWRITEBYTECODE=1 "$py" -m unittest discover -s benchmarks/router_metadata_exchange -p test_benchmark.py -v
+cmake -S benchmarks/router_metadata_exchange2 -B build/exchange-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+RME2_ABI_BIN="$PWD/build/exchange-host/test_native_abi" "$py" -B -m unittest discover -s benchmarks/router_metadata_exchange2 -q
+"$py" -B -m unittest discover -s metadata -p test_metadata_cute.py -q
+(cd "$QUACK_ROOT" && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$py" -B -m pytest --noconftest -p no:cacheprovider -q \
+    tests/test_hopper_dx_layout.py tests/test_hopper_backward_gather.py)
+
+export GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29964 --module unittest -q \
+    test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29965 --module unittest -q \
+    test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29966 --module unittest -q \
+    test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
+```
+
+The proxy passed 49 Debug native tests and skipped eight CUDA cases. The meon Python suite passed 221 tests and skipped 15. Each of the three distributed reference checks passed on both CPU ranks. The CPU exchange passed its codec test and 38 Python tests. The GPU exchange host build passed all 11 CTests, and its separate Python run passed 25 tests and skipped two. All four metadata reference tests passed. QuACK passed its host test and skipped seven GPU cases. Numerical validation and a latency comparison for the new voting path are pending on the two H800 nodes. [H800 correctness and memory commands](#three-layer-training-on-h800) · [Paired timing commands](#compare-native-and-gloo-training-control)
+
+### Two-node H800 check and full-size profile
+
+The operator reported that the three-step dense check passed on two H800 nodes in both W1 modes, with 1,024 tokens per GPU, model width 1,024 and intermediate width 2,048. The first run used the single-dash spelling `-backward-dx-use-forward-w1`. In meon `d9022df` this reaches the native parser and leaves the default packed-W1 mode active. The rerun used `--backward-dx-use-forward-w1` and exercised the shared-W1 path. [Two-node commands](#three-layer-training-on-h800)
+
+The full-size Nsight Systems captures ending in `_ds_fused_run_meon2_1.nsys-rep` and `_ds_fused_run_meon2_2.nsys-rep` cover the eight H800s on node 0 of each 16-rank job, with 8,192 tokens per GPU and model width 7,168. The two captures record the single-dash and double-dash arguments respectively. Both logs record all five completed steps. Each GPU executed three forwards followed by three backwards per step, with one X gather per saved forward. In capture 1, every GPU launched one 448 MiB W1 repack in warmup and one in each of its 15 backwards. In capture 2, the W1 repack NVTX ranges and the corresponding CUDA copy kernels both had zero occurrences across all eight GPUs. The W1 flag was the only script argument in each capture. The checked-in launch profile supplies `--max_in_flight_chunks_per_qp=8`. The filenames mention four chunks per QP, but neither launch records a four-chunk override. [Launch profile](../config/two_node_torchrun.args)
+
+| Measurement on node 0 | Packed W1 (capture 1) | Shared W1 (capture 2) |
+| --- | ---: | ---: |
+| Three forwards, from input generation to generation of the supplied gradient | 96.04 ms | 91.38 ms |
+| Three backwards, from gradient generation through B1's final dX combine | 103.55 ms | 101.47 ms |
+| Whole step, from input generation through the sixth parameter update | 201.95 ms | 197.62 ms |
+| Total W1 repack kernel time per step | 2.06 ms | 0 ms |
+| dX GEMM per layer | 7.754 ms | 7.746 ms |
+| Forward activation capture per layer, including the compute-stream join | 1.21 ms | 1.21 ms |
+| Packed-X gather per layer | 0.67 ms | 0.67 ms |
+| Saved-H device-to-device copy per layer | 0.35 ms | 0.35 ms |
+
+The first four rows are independent medians over eight ranks and steps 2–4. Per-layer rows use all 96 rank-layer observations in steps 2–5. Measurements use CUDA activity timestamps and the `meon/forward/save_for_backward` host range. The backward phase was 2.08 ms shorter with shared W1, close to the 2.06 ms previously spent repacking. Forward timing also varied between the two runs. On the final step, the median gap between B1's final dX and the first parameter update was 3.56 s in capture 1 and 1.37 s in capture 2. That gap includes proxy teardown. The six update kernels took about 2.06 ms in both runs.
+
+The live H copy sizes match between captures for every rank, step and layer. At 7,168 BF16 X columns and 4,096 BF16 H columns per assignment, the three contexts together held a median **4.12 GiB of X and H per GPU** immediately after F3 (range 4.11–4.14 GiB across 40 rank-steps per run). Sharing forward W1 removes one reusable 448 MiB dX weight workspace per GPU. A full-size run with `--report-peak-memory` is still needed to measure the PyTorch allocator peak.
+
+To inspect the recorded script arguments and count W1 copies on the Mac, export both captures with Nsight Systems 2026.6.1. The SQL counts the BF16 layout copy geometry at these dimensions for each GPU that ran kernels.
+
+```bash
+trace_dir=$(mktemp -d)
+nsys="/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys"
+for id in 1 2; do
+    "$nsys" export --type sqlite --output="$trace_dir/stack$id.sqlite" \
+        "$HOME"/Downloads/*_ds_fused_run_meon2_"$id".nsys-rep
+    sqlite3 -header -column "$trace_dir/stack$id.sqlite" <<'SQL'
+SELECT name, value FROM META_DATA_CAPTURE
+WHERE name IN ('PROCESS_0:ARGUMENT_5', 'PROCESS_0:ARGUMENT_6') ORDER BY name;
+SELECT k.deviceId,
+       sum(s.value LIKE '%direct_copy_kernel_cuda%c10::BFloat16%'
+           AND k.gridX = 458752 AND k.gridY = 1 AND k.gridZ = 1
+           AND k.blockX = 128 AND k.blockY = 1 AND k.blockZ = 1) AS w1_copies
+FROM CUPTI_ACTIVITY_KIND_KERNEL k
+JOIN StringIds s ON s.id = k.demangledName
+GROUP BY k.deviceId ORDER BY k.deviceId;
+SQL
+done
+```
 
 ### Delayed backward on the Mac
 
@@ -152,7 +252,7 @@ torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=299
 
 The native suite passed 49 tests and skipped eight CUDA cases. All 11 exchange tests and four metadata tests passed. The meon Python suite passed 217 of 232 tests, with 15 skips. All three separate Gloo runs passed on both ranks. The QuACK suite passed its host test and skipped seven Hopper cases.
 
-The native routing regression executes two training steps on the same eight local mock proxies, poisons the original exchange records and checks the saved pooled rows, received gradient payloads and both reconstructed combine maps. Its forward-only variant drops the middle context. The reverse-RDMA test covers three column groups, including an empty route and a partial final group. Python tests cover both W1 layouts, omitted preactivation stores, weight versions, reverse autograd, and score slots sharing a destination. The example's distributed dense reference also matched a single composed PyTorch graph on the two Gloo ranks. CUDA execution, two-node transport and full-size allocator peaks remain to be validated on H800. [Remote commands](#three-layer-training-on-h800)
+The native routing regression executes two training steps on the same eight local mock proxies, poisons the original exchange records and checks the saved pooled rows, received gradient payloads and both reconstructed combine maps. Its forward-only variant drops the middle context. The reverse-RDMA test covers three column groups, including an empty route and a partial final group. Python tests cover both W1 layouts, omitted preactivation stores, weight versions, reverse autograd, and score slots sharing a destination. The example's distributed dense reference also matched a single composed PyTorch graph on the two Gloo ranks. [H800 validation results](#two-node-h800-check-and-full-size-profile)
 
 ### Earlier forward-packed score checks
 

@@ -63,6 +63,11 @@ private:
     int qp_index_{-1};
 };
 
+struct TrainingBallot {
+    uint64_t operation, generation;
+    uint32_t call, failed;
+};
+
 // A single owner serializes exchanges. Any failed exchange closes the stream,
 // since the peer may already have consumed part of that frame.
 class IterationControlChannel {
@@ -72,6 +77,8 @@ public:
     IterationControlChannel& operator=(const IterationControlChannel&) = delete;
     std::string exchange(const std::string& local_payload, uint64_t timeout_ms,
                          const std::atomic<bool>* cancelled = nullptr);
+    TrainingBallot exchange_training_vote(const TrainingBallot& vote, uint64_t round, int rank, int peer,
+                                          uint64_t timeout_ms, const std::atomic<bool>* cancelled);
     void close() noexcept;
 
 private:

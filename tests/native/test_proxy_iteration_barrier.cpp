@@ -33,6 +33,22 @@ struct IterationBarrierTestAccess {
         proxy.completed_routing_iterations_ = iteration;
     }
     static void reserve_first(Proxy& proxy) { proxy.benchmark_compute_reserved_ = true; }
+    static void map_local(Proxy& proxy) {
+        proxy.initialize_local_iteration_sync();
+        proxy.initialized_ = true;
+    }
+    static bool has_vote_storage(const Proxy& proxy) { return proxy.training_vote_slots_ != nullptr; }
+    static void arm_forward_done(Proxy& proxy, uint64_t generation, uint64_t epoch) {
+        proxy.prepared_iteration_ = generation;
+        proxy.transport_route_ = generation;
+        proxy.transport_epoch_ = epoch;
+        proxy.payload_state_ = Proxy::PayloadState::ReadyForDone;
+        proxy.dynamic_payload_active_ = true;
+    }
+    static bool saved_successfully(const Proxy& proxy) {
+        return proxy.payload_state_ == Proxy::PayloadState::ForwardDone && !proxy.dynamic_payload_active_;
+    }
+    static bool failed(const Proxy& proxy) { return proxy.payload_state_ == Proxy::PayloadState::Failed; }
 };
 
 } // namespace rdma_proxy
@@ -202,6 +218,97 @@ void check_metadata_launch_with_late_peer(uint16_t port) {
     }
 }
 
+void check_training_layout_compatibility(uint16_t port) {
+    for (bool new_creator : {false, true}) {
+        auto c = endpoint(0, port);
+        c.num_gpus_per_node = 2;
+        c.local_iteration_sync_enabled = true;
+        c.local_iteration_sync_run_id = "training-layout-" + std::to_string(port);
+        c.router_delayed_backward_enabled = new_creator;
+        Proxy first(c);
+        Access::map_local(first);
+        c.local_gpu_index = 1;
+        c.router_delayed_backward_enabled = !new_creator;
+        Proxy second(c);
+        Access::map_local(second);
+        require(Access::has_vote_storage(first) == new_creator && !Access::has_vote_storage(second),
+                "optional training trailer broke mapping of the legacy prefix");
+    }
+}
+
+enum class TrainingFailure { Save, Disconnect, Epoch };
+
+void check_training_votes(uint16_t port, TrainingFailure failure) {
+    constexpr int gpus = 8, world = 2 * gpus;
+    const auto open_ranks = [&] {
+        std::array<std::unique_ptr<Proxy>, world> ranks;
+        for (int rank = 0; rank < world; ++rank) {
+            auto c = endpoint(rank / gpus, port);
+            c.num_gpus_per_node = gpus;
+            c.local_gpu_index = rank % gpus;
+            c.local_iteration_sync_run_id = "training-votes-" + std::to_string(port);
+            c.router_dynamic_routing_enabled = c.router_backward_dispatch_enabled = c.router_delayed_backward_enabled = true;
+            ranks[rank] = std::make_unique<Proxy>(c);
+            Access::map_local(*ranks[rank]);
+            require(!ranks[rank]->training_vote_available(), "advertised training votes without a peer channel");
+        }
+        for (int gpu = 0; gpu < gpus; ++gpu) negotiate(*ranks[gpu], *ranks[gpus + gpu]);
+        return ranks;
+    };
+    auto ranks = open_ranks();
+
+    std::array<std::future<void>, world> participants;
+    for (int rank = 0; rank < world; ++rank) participants[rank] = std::async(std::launch::async, [&, rank] {
+        auto& p = *ranks[rank];
+        require(p.training_vote_available(), "training vote unavailable after setup");
+        if (failure != TrainingFailure::Save) {
+            uint32_t call = RDMA_PROXY_TRAINING_FORWARD;
+            if (failure == TrainingFailure::Epoch) {
+                Access::arm_forward_done(p, 0, rank % gpus == 1 ? 7 : 6);
+                call = RDMA_PROXY_TRAINING_FINISH_SAVED;
+            } else if (rank == 9) Access::channel(p)->close();
+            try { p.training_vote(call, 0, 0, false); }
+            catch (const std::runtime_error&) {
+                require(Access::failed(p), "broken protocol left an active training control");
+                return;
+            }
+            throw std::runtime_error("a rank proceeded after a transport failure or epoch mismatch");
+        }
+        const auto vote = [&](uint32_t call, uint64_t op, uint64_t gen, bool failed, int expected) {
+            require(p.training_vote(call, op, gen, failed) == expected, "different global training decision");
+        };
+        const auto op = (uint64_t{1} << 40) + 7;
+        vote(RDMA_PROXY_TRAINING_SAVED_FORWARD, op, 10, false, RDMA_PROXY_TRAINING_PROCEED);
+        Access::arm_forward_done(p, 10, 27);
+        vote(RDMA_PROXY_TRAINING_FINISH_SAVED, 0, 10, false, RDMA_PROXY_TRAINING_PROCEED);
+        require(Access::saved_successfully(p), "successful save did not complete forward_done");
+        // Each TCP pair agrees internally. Only comparison across local slots detects the mismatch.
+        vote(RDMA_PROXY_TRAINING_BACKWARD, op + 1, rank % gpus ? 10 : 9, false, RDMA_PROXY_TRAINING_DIAGNOSE);
+        vote(RDMA_PROXY_TRAINING_BACKWARD, op + (rank == 9), 10, false, RDMA_PROXY_TRAINING_DIAGNOSE);
+        vote(rank == 1 ? RDMA_PROXY_TRAINING_FORWARD : RDMA_PROXY_TRAINING_SAVED_FORWARD,
+             op + 1, 11, false, RDMA_PROXY_TRAINING_DIAGNOSE);
+        vote(RDMA_PROXY_TRAINING_BACKWARD, op + 1, 10, rank == 13, RDMA_PROXY_TRAINING_DIAGNOSE);
+        // Consecutive attempts progress independently on each rank, with no test barrier between them.
+        for (int i = 0; i < 32; ++i)
+            vote(RDMA_PROXY_TRAINING_BACKWARD, op + 1 + i, 10, false, RDMA_PROXY_TRAINING_PROCEED);
+        vote(rank == 14 ? RDMA_PROXY_TRAINING_CLOSE : RDMA_PROXY_TRAINING_BACKWARD,
+             op + 33, 10, rank == 2, RDMA_PROXY_TRAINING_CLOSE_ALL);
+        Access::arm_forward_done(p, 11, 42);
+        vote(RDMA_PROXY_TRAINING_FINISH_SAVED, 0, 11, rank == 7, RDMA_PROXY_TRAINING_DIAGNOSE);
+        require(Access::failed(p), "failed save permitted forward storage reuse");
+    });
+    for (auto& p : participants) p.get();
+    if (failure == TrainingFailure::Disconnect) {
+        // Reopen the same named regions after an aborted run, before unlink.
+        auto restarted = open_ranks();
+        for (int rank = 0; rank < world; ++rank) participants[rank] = std::async(std::launch::async, [&, rank] {
+            require(restarted[rank]->training_vote(RDMA_PROXY_TRAINING_FORWARD, 0, 0, false) ==
+                    RDMA_PROXY_TRAINING_PROCEED, "new session inherited stale votes or cancellation");
+        });
+        for (auto& p : participants) p.get();
+    }
+}
+
 void check_invalid_marker(uint16_t port, const std::string& wrong) {
     Proxy client(endpoint(0, port)), server(endpoint(1, port));
     negotiate(client, server);
@@ -231,6 +338,9 @@ void test_proxy_iteration_barrier(uint16_t port) {
     check_repeated_barriers(port);
     check_backward_barrier(port);
     check_metadata_launch_with_late_peer(port);
+    check_training_layout_compatibility(port);
+    for (auto failure : {TrainingFailure::Save, TrainingFailure::Disconnect, TrainingFailure::Epoch})
+        check_training_votes(port, failure);
     check_legacy_peer(0, port);
     check_legacy_peer(1, port);
     check_invalid_marker(port, "iteration_done rank=1 gpu=0 iteration=1");

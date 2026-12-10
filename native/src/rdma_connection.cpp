@@ -942,6 +942,23 @@ std::string IterationControlChannel::exchange(const std::string& local_payload, 
     }
 }
 
+TrainingBallot IterationControlChannel::exchange_training_vote(const TrainingBallot& vote, uint64_t round,
+        int rank, int peer, uint64_t timeout_ms, const std::atomic<bool>* cancelled) {
+    constexpr uint64_t version = 0x4d454f4e56544531ULL; // MEONVTE1
+    uint64_t words[] = {version, round, static_cast<uint64_t>(rank), vote.operation, vote.generation,
+                        (static_cast<uint64_t>(vote.call) << 32) | vote.failed};
+    for (auto& word : words) word = host_to_be64(word);
+    const auto reply = exchange(std::string(reinterpret_cast<const char*>(words), sizeof(words)), timeout_ms, cancelled);
+    if (reply.size() == sizeof(words)) {
+        std::memcpy(words, reply.data(), sizeof(words));
+        for (auto& word : words) word = be64_to_host(word);
+        if (words[0] == version && words[1] == round && words[2] == static_cast<uint64_t>(peer))
+            return {words[3], words[4], static_cast<uint32_t>(words[5] >> 32), static_cast<uint32_t>(words[5])};
+    }
+    close();
+    throw std::runtime_error("training vote peer, version or control round mismatch");
+}
+
 std::unique_ptr<IterationControlChannel> ConnectionManager::open_iteration_control(
     const PeerAddress& peer, uint64_t timeout_ms) const {
     if (config_.mock_mode) return nullptr;

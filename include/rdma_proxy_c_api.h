@@ -550,6 +550,26 @@ RDMA_PROXY_C_API int rdma_proxy_run_iteration_payload(RdmaProxyHandle* handle, u
  * backward_start. Run the backward payload concurrently with the pooled
  * gradient GEMM. Join both before complete_iteration or buffer reuse. */
 RDMA_PROXY_C_API int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64_t iteration);
+/* Optional training control v1. Negotiate availability on ALL ranks at setup.
+ * Enter one vote per attempted API call, including rejected calls and close.
+ * operation counts accepted API calls. generation names the forward or saved
+ * context. FINISH_SAVED joins forward_done after the last CUDA reader, even
+ * when saving failed; it uses the native transport epoch instead of operation.
+ * A zero return reports a collective decision in decision. DIAGNOSE requests
+ * collective error reporting; a failed save requires teardown. A negative
+ * return indicates a broken protocol/transport and requires teardown. */
+enum RdmaProxyTrainingCall {
+    RDMA_PROXY_TRAINING_FORWARD = 1, RDMA_PROXY_TRAINING_SAVED_FORWARD = 2,
+    RDMA_PROXY_TRAINING_BACKWARD = 3, RDMA_PROXY_TRAINING_CLOSE = 4,
+    RDMA_PROXY_TRAINING_FINISH_SAVED = 5
+};
+enum RdmaProxyTrainingDecision {
+    RDMA_PROXY_TRAINING_PROCEED = 0, RDMA_PROXY_TRAINING_CLOSE_ALL = 1,
+    RDMA_PROXY_TRAINING_DIAGNOSE = 2
+};
+RDMA_PROXY_C_API int rdma_proxy_training_vote_available(RdmaProxyHandle* handle, int32_t* available);
+RDMA_PROXY_C_API int rdma_proxy_training_vote(RdmaProxyHandle* handle, uint32_t call, uint64_t operation,
+                                              uint64_t generation, int32_t failed, int32_t* decision);
 /* With router_delayed_backward_enabled, call begin_training_forward before
  * installing the route. Use save=1 to retain the live host route and committed
  * pooled gather. After all GPU readers join and complete_forward returns, call

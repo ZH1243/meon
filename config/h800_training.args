@@ -9,6 +9,9 @@
 --grouped-gemm-n-tile=256
 --grouped-gemm-output-dimension=2048
 --grouped-gemm-max-swizzle-size=1
+--reserve-saved-forward-slots=3
+--saved-for-backward-slot-capacity-factor=1.5
+--up-gemm-workspace-capacity-factor=1.5
 --down-tile-m=192
 --down-tile-n=128
 --down-cluster-m=1

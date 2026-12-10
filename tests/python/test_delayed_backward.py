@@ -43,7 +43,7 @@ def batched_experts(x, ids, w1, w2, scores):
 class DelayedBackwardTests(unittest.TestCase):
     def test_example_reservations_reach_proxy_setup_independently(self):
         from meon import session
-        from run_meon2 import main
+        import run_meon2
 
         env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
         cases = (
@@ -53,13 +53,15 @@ class DelayedBackwardTests(unittest.TestCase):
             (["--num-moe-layers=0", "--saved-row-capacity-factor=1.25"], (0, 1.25, 1.5)),
         )
         with patch.dict(os.environ, env), patch.object(torch.cuda, "set_device"), patch.object(torch, "manual_seed"), \
+                patch.object(run_meon2, "initialize_proxy", wraps=session.initialize_proxy) as initialize, \
                 patch.object(session.worker, "import_torch_for_proxy", return_value=torch), \
                 patch.object(session.worker, "load_proxy_library"), \
                 patch.object(session.worker, "proxy_iterations", side_effect=RuntimeError("stop before CUDA")) as launch:
             for flags, expected in cases:
                 with self.subTest(flags=flags), patch.object(sys, "argv", ["run_meon2.py", "--num_iterations=3", *flags]):
                     with self.assertRaisesRegex(RuntimeError, "stop before CUDA"):
-                        main()
+                        run_meon2.main()
+                    initialize.assert_called_with(flags, num_iterations=9)
                     argv, settings = launch.call_args.args[1], launch.call_args.kwargs
                     proxy = settings["training"]
                     self.assertEqual((proxy._reserve_saved_forward_slots, proxy._saved_for_backward_slot_capacity_factor,
@@ -335,12 +337,11 @@ class SavedBufferTests(unittest.TestCase):
         from meon import initialize_proxy
         from meon import session
 
-        def engine(*args, training, **kwargs):
+        def engine(*args, training, down_options, **kwargs):
             training.device = torch.device("cpu")
             training.bind_runtime(self.meta, 1, 2, 30)
-            options = SimpleNamespace(check_projections=validate)
-            self.validate = validate
-            self.capture.saved_forward_pool = training.reserve_saved_forwards(self.down, options, None)
+            self.validate = down_options.check_projections
+            self.capture.saved_forward_pool = training.reserve_saved_forwards(self.down, down_options, None)
             result = None
             while True:
                 call = yield result
@@ -352,16 +353,16 @@ class SavedBufferTests(unittest.TestCase):
                     with call.saved.replay(self.down) as down:
                         result = self.backward(call, down)
 
-        with patch.object(session, "resolve_config", return_value=(SimpleNamespace(library=ROOT), [], {"cuda_device_id": 0})), \
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        with patch.dict(os.environ, env), \
                 patch.object(session.worker, "import_torch_for_proxy", return_value=torch), \
-                patch.object(session.worker, "load_proxy_library"), patch.object(session.worker, "compute_options", return_value={}), \
-                patch.object(session.worker, "proxy_iterations", engine), \
+                patch.object(session.worker, "load_proxy_library"), patch.object(session.worker, "proxy_iterations", engine), \
                 patch.object(DownWaveGeometry, "for_options", return_value=DownWaveGeometry(0, 2, 1, 1, 2)):
             if slots is not None:
                 options["reserve_saved_forward_slots"] = slots
             if factor is not None:
                 options["saved_for_backward_slot_capacity_factor"] = factor
-            self.ep = initialize_proxy(**options)
+            self.ep = initialize_proxy(check_projections=validate, **options)
         self.addCleanup(self.ep.close)
         return self.capture.saved_forward_pool
 
@@ -447,8 +448,8 @@ class SavedBufferTests(unittest.TestCase):
         return tuple(getattr(slot, key).data_ptr() for key in (
             "h", "packed_x", "weights", "codes", "addresses", "table", "prefix", "local_x3", "counts"))
 
-    def test_legacy_reservation_keywords_and_default(self):
-        self.assertIsNone(self.start_proxy())
+    def test_legacy_reservation_keywords_and_profile_default(self):
+        self.assertEqual([len(slot.h) for slot in self.start_proxy().slots], [96, 96, 96])
         pool = self.start_proxy(num_moe_layers=2, saved_row_capacity_factor=0.125)
         self.assertEqual([len(slot.h) for slot in pool.slots], [8, 8])
         _, entry = self.checked_forward(8)

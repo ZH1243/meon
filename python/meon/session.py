@@ -82,12 +82,8 @@ class Proxy:
 
     def bind_runtime(self, metadata, local_experts, intermediate_size, num_iterations, control=None):
         # This runs inside the collectively checked training setup.
-        if type(self._reserve_saved_forward_slots) is not int or self._reserve_saved_forward_slots < 0:
-            raise ValueError("reserve_saved_forward_slots must be a nonnegative integer")
-        factor = self._saved_for_backward_slot_capacity_factor
-        if (isinstance(factor, bool) or not isinstance(factor, (int, float))
-                or not math.isfinite(factor) or factor <= 0):
-            raise ValueError("saved_for_backward_slot_capacity_factor must be finite and positive")
+        worker.validate_saved_forward_reservation(self._reserve_saved_forward_slots,
+                                                  self._saved_for_backward_slot_capacity_factor)
         self._metadata = metadata
         self._control = control or TrainingControl(metadata)
         self._send = metadata.staging.source
@@ -280,25 +276,18 @@ class Proxy:
 
 
 @_accept_saved_forward_aliases
-def initialize_proxy(config=None, *, warmup_weights=None, reserve_saved_forward_slots=0,
-                     saved_for_backward_slot_capacity_factor=1.5, up_gemm_workspace_capacity_factor=None, **options):
+def initialize_proxy(config=None, *, warmup_weights=None, **options):
     """Collectively initialize the H800 training profile.
 
-    reserve_saved_forward_slots sets the number of per-GPU slots allocated at
-    startup for outstanding forwards. Zero uses per-forward allocations.
-    Each slot starts with ceil(saved_for_backward_slot_capacity_factor * top_k
-    * local_tokens) rows. The independent up_gemm_workspace_capacity_factor
-    sizes the shared up-GEMM activation buffers. Omit it to inherit the worker
-    configuration (default 1.5).
+    Worker arguments and mappings override the launch profiles. Worker options
+    passed as keywords override those settings.
     """
-    if up_gemm_workspace_capacity_factor is not None:
-        options["up_gemm_workspace_capacity_factor"] = up_gemm_workspace_capacity_factor
     args, native_args, rank = resolve_config(config, options)
     device = int(rank["cuda_device_id"])
     torch = worker.import_torch_for_proxy(device)
     library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)
-    proxy = Proxy(torch, device, warmup_weights, reserve_saved_forward_slots=reserve_saved_forward_slots,
-                  saved_for_backward_slot_capacity_factor=saved_for_backward_slot_capacity_factor)
+    proxy = Proxy(torch, device, warmup_weights, reserve_saved_forward_slots=args.reserve_saved_forward_slots,
+                  saved_for_backward_slot_capacity_factor=args.saved_for_backward_slot_capacity_factor)
     proxy._engine = worker.proxy_iterations(library, native_args, device, training=proxy,
                                             **worker.compute_options(args, rank))
     with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():

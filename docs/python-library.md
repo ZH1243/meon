@@ -70,17 +70,19 @@ Pass `save_for_backward=False` on all ranks to receive `(output, None)`. This ca
 
 `initialize_proxy(num_iterations=N)` budgets **N forward calls**, including forward-only calls. All ranks must use the same budget. The session closes automatically after the final forward and consumption of all its outstanding contexts. A collective early close retires any remaining contexts. The application retains ownership of an existing default process group, such as NCCL. With no existing group, meon creates and owns a Gloo default group.
 
-The following settings reserve three saved-forward slots and a shared up-GEMM workspace per GPU.
+The buffer settings are ordinary worker options, like `--grouped-gemm-max-swizzle-size`. Both `initialize_proxy()` and `examples/run_meon2.py` inherit the following lines from the H800 training profile. [H800 profile](../config/h800_training.args)
 
-```python
-ep = initialize_proxy(reserve_saved_forward_slots=3,
-                      saved_for_backward_slot_capacity_factor=1.5,
-                      up_gemm_workspace_capacity_factor=1.25)
+```text
+--reserve-saved-forward-slots=3
+--saved-for-backward-slot-capacity-factor=1.5
+--up-gemm-workspace-capacity-factor=1.5
 ```
 
-`reserve_saved_forward_slots` sets how many **simultaneously outstanding saved forwards** have a slot ready at startup. The API default of zero uses per-forward allocations. `saved_for_backward_slot_capacity_factor` sets each slot's initial capacity to `ceil(factor * top_k * T)` rows of packed X with width `D` and interleaved SwiGLU H with width `2*I`. The older keywords `num_moe_layers` and `saved_row_capacity_factor` are aliases for these two settings.
+Set these options one per line in `config/two_node_torchrun.args` or `config/h800_training.args`. The H800 file takes precedence over the base file. Flags passed after `examples/run_meon2.py` override the profiles. Python callers can pass the same flags as the worker argument list, or use a mapping or keyword overrides with underscore names. For example, `initialize_proxy(["--reserve-saved-forward-slots=0"])` and `initialize_proxy(reserve_saved_forward_slots=0)` both select per-forward allocations. [Configuration resolver](../python/meon/config.py)
 
-`up_gemm_workspace_capacity_factor` sizes the **shared** up-GEMM output A and working preactivation H, which successive layers reuse. The worker rounds the scaled balanced load up to equal per-source prefixes and caps each prefix at its registered index capacity. Backward warmup also uses this workspace's row count for its shared activation-gradient scratch. Both capacity factors default to 1.5 and accept finite positive values. At 8,192 tokens per GPU and top-8 routing, the example above reserves 98,304 rows per saved slot and 81,920 shared workspace rows. The startup log's `output_capacity_rows` reports the shared workspace. [Up-GEMM reservation and growth](architecture.md#up-scatter-and-down)
+`--reserve-saved-forward-slots` sets how many **simultaneously outstanding saved forwards** have a slot ready at startup. If omitted from all configuration, the worker falls back to zero slots. `--saved-for-backward-slot-capacity-factor` sets each slot's initial capacity to `ceil(factor * top_k * T)` rows of packed X with width `D` and interleaved SwiGLU H with width `2*I`. The older flags `--num-moe-layers` and `--saved-row-capacity-factor` remain aliases.
+
+`--up-gemm-workspace-capacity-factor` sizes the **shared** up-GEMM output A and working preactivation H, which successive layers reuse. The worker rounds the scaled balanced load up to equal per-source prefixes and caps each prefix at its registered index capacity. Backward warmup also uses this workspace's row count for its shared activation-gradient scratch. Both capacity factors default to 1.5 and accept finite positive values. At 8,192 tokens per GPU and top-8 routing, 1.5 gives 98,304 rows per saved slot and 98,304 shared workspace rows. Overriding only `--up-gemm-workspace-capacity-factor=1.25` gives 81,920 shared rows. The startup log's `output_capacity_rows` reports the shared workspace. [Up-GEMM reservation and growth](architecture.md#up-scatter-and-down)
 
 A saved forward copies its live H prefix and gathers X directly into the corresponding slot prefix in the committed GEMM row order. The slot also holds the packed scores, source/slot codes and scatter addresses. Its local dispatch list holds up to `T` tokens. The down-GEMM table and prefixes use the expert-block, column-group and wave counts. Return counts use one entry per source and optional inverse maps use the per-source token capacity. Enabling `--check-projections` also reserves the independent reference's source lists, up table and expert IDs. Registered transport buffers and backward workspaces stay shared. Each context retains its bound weights and native route snapshot.
 
@@ -111,7 +113,7 @@ The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilog
 
 ## Three-layer training on H800
 
-One training step submits F1, F2 and F3 through the same proxy. F2 and F3 take the preceding output. B3 takes a supplied gradient, B2 takes B3's dX, and B1 takes B2's dX. Each layer has its own parameters, expert IDs and independently supplied scores. The example updates all six parameter tensors after B1. Its `--num_iterations` counts complete training steps and it budgets three forwards per step. It defaults to `--reserve-saved-forward-slots=3 --saved-for-backward-slot-capacity-factor=1.5 --up-gemm-workspace-capacity-factor=1.5`. Set `--reserve-saved-forward-slots=0` for the per-forward allocation baseline. The shared workspace is reserved in both modes and the example always trains three layers. Existing commands using `--num-moe-layers` and `--saved-row-capacity-factor` remain valid. [Three-layer example](../examples/run_meon2.py)
+One training step submits F1, F2 and F3 through the same proxy. F2 and F3 take the preceding output. B3 takes a supplied gradient, B2 takes B3's dX, and B1 takes B2's dX. Each layer has its own parameters, expert IDs and independently supplied scores. The example updates all six parameter tensors after B1. Its `--num_iterations` counts complete training steps and it budgets three forwards per step. It inherits the buffer reservations from the H800 training profile and forwards command-line overrides to the worker. Set `--reserve-saved-forward-slots=0` for the per-forward allocation baseline. The shared workspace is reserved in both modes and the example always trains three layers. [Three-layer example](../examples/run_meon2.py)
 
 On both H800 nodes, use the installation and fabric settings above, set `QUACK_ROOT` to the compatible checkout (tested interfaces at `d57a58d`), and rebuild the shared library. Export `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. Both shells need node 0's `MASTER_ADDR` and the opposite node's `PEER_HOST`. In Bash, run the following block concurrently on both nodes.
 
@@ -187,7 +189,7 @@ done
 
 ### Buffer capacity options on the Mac
 
-The option changes were tested on an Apple M1 Max with 10 CPU cores, 32 GB of memory, arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The meon changes used `as_lib` at `83e97bd` as their base and QuACK at `d57a58d`. From the meon root, the commands were
+The worker profile changes were tested on an Apple M1 Max with 10 CPU cores, 32 GB of memory, arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The meon changes used `as_lib` at `431c682` as their base and QuACK at `d57a58d`. From the meon root, the commands were
 
 ```bash
 export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
@@ -196,6 +198,10 @@ py=/Users/zhuhao/opt/anaconda3/bin/python3
 cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
+PYTHONPATH=tests/python "$py" -B -m unittest -v \
+    test_training_session.ConfigurationTests \
+    test_delayed_backward.DelayedBackwardTests.test_example_reservations_reach_proxy_setup_independently \
+    test_delayed_backward.SavedBufferTests
 PYTHONPATH=tests/python "$py" -B -m unittest -q \
     test_delayed_backward test_dynamic_routing test_training_session test_benchmark_routing_worker
 "$py" -B -m unittest discover -s tests/python -q
@@ -204,7 +210,7 @@ GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python \
     test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
 ```
 
-The full Python suite passed 233 tests and skipped 15. The four affected modules passed 90 tests and skipped five. The Debug native suite passed 49 tests and skipped eight CUDA tests. The distributed dense reference passed on both Gloo ranks. The option regressions cover the three-layer example's forward budget, the current and previous option names, independent sizing, per-source rounding, the registered capacity bound and invalid factors. The H800 check with a custom shared workspace factor is pending. [Two-node check](#three-layer-training-on-h800)
+All 12 focused tests passed. They exercise defaults and overrides in both `.args` files, the example's CLI, direct Python calls, and saved values and gradients during slot reuse and growth. The four affected modules passed 91 tests and skipped five. Full Python discovery passed 234 tests and skipped 15. The Debug native suite passed 49 tests and skipped eight CUDA tests. The distributed dense reference passed on both Gloo ranks. The H800 numerical and peak-memory runs with the updated profile are pending. [Two-node check](#three-layer-training-on-h800) · [Allocation and peak-memory commands](#compare-saved-forward-allocations-and-peak-memory)
 
 ### Saved-forward reservation on H800
 

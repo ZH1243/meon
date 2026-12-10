@@ -66,6 +66,13 @@ def validate_up_gemm_workspace_capacity_factor(factor: float) -> None:
         raise ValueError("--up-gemm-workspace-capacity-factor must be finite and positive")
 
 
+def validate_saved_forward_reservation(slots: int, factor: float) -> None:
+    if type(slots) is not int or slots < 0:
+        raise ValueError("--reserve-saved-forward-slots must be a nonnegative integer")
+    if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor) or factor <= 0:
+        raise ValueError("--saved-for-backward-slot-capacity-factor must be finite and positive")
+
+
 def projection_dimension(output_dimension: int, activation: str | None) -> int:
     """The table schedules projection columns, before gated activation halves them."""
     return output_dimension * (2 if activation in GATED_ACTIVATIONS else 1)
@@ -3416,12 +3423,6 @@ def proxy_iterations(
                 backward.saved_forward_pool = None
 
 
-def add_up_gemm_workspace_argument(parser, *, default=DEFAULT_UP_GEMM_WORKSPACE_CAPACITY_FACTOR):
-    parser.add_argument("--up-gemm-workspace-capacity-factor", type=float, metavar="FACTOR", default=default,
-                        help="initial rows for the shared up-GEMM activation workspace per GPU, as a multiple "
-                             f"of top_k times local tokens (default {DEFAULT_UP_GEMM_WORKSPACE_CAPACITY_FACTOR})")
-
-
 def worker_parser(parser_class=argparse.ArgumentParser):
     parser = parser_class(
         description="Run one librdma_cpu_proxy.so instance in a torchrun worker",
@@ -3478,7 +3479,17 @@ def worker_parser(parser_class=argparse.ArgumentParser):
                         help="request local NVLink forwarding from the benchmark metadata exchange worker when supported")
     parser.add_argument("--benchmark-prepare-first-iteration", action=argparse.BooleanOptionalAction, default=True,
                         help="reserve pooled Hopper compute and returns before route 0 and use the split first exchange")
-    add_up_gemm_workspace_argument(parser)
+    parser.add_argument("--reserve-saved-forward-slots", "--num-moe-layers", type=int, default=0, metavar="SLOTS",
+                        help="saved-forward buffer slots to reserve on each GPU at training startup "
+                             "(0 uses per-forward allocations)")
+    parser.add_argument("--saved-for-backward-slot-capacity-factor", "--saved-row-capacity-factor",
+                        type=float, default=1.5, metavar="FACTOR",
+                        help="initial rows per context saved for backward, as a multiple of top_k times "
+                             "local tokens (default %(default)s)")
+    parser.add_argument("--up-gemm-workspace-capacity-factor", type=float, metavar="FACTOR",
+                        default=DEFAULT_UP_GEMM_WORKSPACE_CAPACITY_FACTOR,
+                        help="initial rows for the shared up-GEMM activation workspace per GPU, as a multiple "
+                             "of top_k times local tokens (default %(default)s)")
     parser.add_argument("--benchmark-metadata-validation", action=argparse.BooleanOptionalAction, default=None,
                         help="scan benchmark route values during native installation (default: enabled)")
     parser.add_argument("--gemm-arch", choices=("auto", "hopper", "blackwell"), default="auto",
@@ -3559,6 +3570,7 @@ def parse_worker_options(argv, parser):
             if name.startswith("expert_gemm_"):
                 setattr(args, name, parser.get_default(name))
     try:
+        validate_saved_forward_reservation(args.reserve_saved_forward_slots, args.saved_for_backward_slot_capacity_factor)
         validate_up_gemm_workspace_capacity_factor(args.up_gemm_workspace_capacity_factor)
         if args.backward_dx_use_forward_w1 and not args.benchmark_backward:
             raise ValueError("--backward-dx-use-forward-w1 requires --benchmark-backward")

@@ -1,8 +1,10 @@
 import ctypes
 import contextlib
+import inspect
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -22,6 +24,41 @@ except ImportError:
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_reservations_follow_worker_profiles_and_overrides(self):
+        keys = ("reserve_saved_forward_slots", "saved_for_backward_slot_capacity_factor",
+                "up_gemm_workspace_capacity_factor")
+        flags = tuple("--" + key.replace("_", "-") for key in keys)
+        self.assertTrue(set(keys).isdisjoint(inspect.signature(meon.initialize_proxy).parameters))
+
+        def resolved(config=(), **overrides):
+            args, native, _ = resolve_config(config, overrides)
+            native_keys = {arg.split("=", 1)[0].lstrip("-").replace("-", "_") for arg in native}
+            self.assertTrue(native_keys.isdisjoint(keys))
+            return tuple(getattr(args, key) for key in keys)
+
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, env), \
+                patch("meon.config.data_root", return_value=Path(tmp)):
+            profiles = Path(tmp) / "config"
+            profiles.mkdir()
+            base, h800 = profiles / "two_node_torchrun.args", profiles / "h800_training.args"
+            for path in (base, h800):
+                lines = (ROOT / "config" / path.name).read_text().splitlines()
+                path.write_text("".join(line + "\n" for line in lines if line.split("=", 1)[0] not in flags))
+            self.assertEqual(resolved(), (0, 1.5, 1.5))
+            with base.open("a") as profile:
+                profile.write("--reserve-saved-forward-slots=2\n--saved-for-backward-slot-capacity-factor=0.75\n"
+                              "--up-gemm-workspace-capacity-factor=1.25\n")
+            self.assertEqual(resolved(), (2, 0.75, 1.25))
+            with h800.open("a") as profile:
+                profile.write("--reserve-saved-forward-slots=4\n--saved-for-backward-slot-capacity-factor=1.125\n"
+                              "--up-gemm-workspace-capacity-factor=1.75\n")
+            self.assertEqual(resolved(), (4, 1.125, 1.75))
+            self.assertEqual(resolved(["--reserve-saved-forward-slots=0", "--up-gemm-workspace-capacity-factor=2"],
+                                      saved_for_backward_slot_capacity_factor=0.5), (0, 0.5, 2))
+            self.assertEqual(resolved({"reserve_saved_forward_slots": 6, "saved_row_capacity_factor": 2},
+                                      reserve_saved_forward_slots=1), (1, 2, 1.75))
+
     def test_shared_up_workspace_factor_reaches_compute_only(self):
         from rdma_proxy_worker import compute_options
 

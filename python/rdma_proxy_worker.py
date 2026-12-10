@@ -2512,6 +2512,7 @@ def proxy_iterations(
     success = False
     kernel_stream = None
     down = None
+    backward = None
     down_schedule = None
     async_scatter = None
     return_maps = None
@@ -2633,7 +2634,6 @@ def proxy_iterations(
             **({"weights": initial_weights[0]} if initial_weights is not None else {}),
             **({"save_preact": True} if backward_enabled else {}),
         )
-        backward = None
         if backward_enabled:
             from backward_activation import BackwardActivation
             backward = BackwardActivation(
@@ -2761,9 +2761,16 @@ def proxy_iterations(
                                   and getattr(benchmark_metadata, "device_indices", None) is not None
                                   and bind_native is not None and query_native is not None)
         if first_reserved:
-            # A missing runner capability on one rank must disable the split
-            # handoff on every peer before their first exchange.
-            use_native_publication = all(benchmark_metadata._all(use_native_publication))
+            def finish_reservation():
+                if training is not None:
+                    backward.saved_forward_pool = training.reserve_saved_forwards(down, down_options, async_scatter)
+                return use_native_publication
+
+            # Use the existing capability vote to report a partial allocation
+            # failure before any rank starts a live route.
+            votes = benchmark_metadata._setup_step("finishing compute reservation", finish_reservation,
+                                                   gather_status=True)
+            use_native_publication = all(votes)
 
         def bind_publication_storage():
             scatter, size = None, 0
@@ -3389,8 +3396,14 @@ def proxy_iterations(
                 print(f"compute stream cleanup failed: {error}", file=sys.stderr, flush=True)
         if coordinator is not None:
             coordinator.shutdown(wait=True)
-        shutdown_embedded_proxy(library, handle, device_buffers, initialized, success, return_exchange,
-                                benchmark_metadata)
+        try:
+            shutdown_embedded_proxy(library, handle, device_buffers, initialized, success, return_exchange,
+                                    benchmark_metadata)
+        finally:
+            # A setup or runtime exception can keep this generator frame alive.
+            # Drop the slot pool after the stream joins and native shutdown.
+            if backward is not None:
+                backward.saved_forward_pool = None
 
 
 def worker_parser(parser_class=argparse.ArgumentParser):

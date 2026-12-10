@@ -1,5 +1,6 @@
 """Collective, rank-local API for the two-node Hopper MoE pipeline."""
 
+import math
 import threading
 
 import rdma_proxy_worker as worker
@@ -39,6 +40,9 @@ class ForwardContext:
                 return result
 
     def _retire(self):
+        slot = getattr(self._saved, "slot", None)
+        if slot is not None:
+            slot.in_use = False
         self._saved = self._weights = None
 
 
@@ -47,10 +51,12 @@ class Proxy:
 
     close_request = object()
 
-    def __init__(self, torch, device, warmup_weights):
+    def __init__(self, torch, device, warmup_weights, *, num_moe_layers=0, saved_row_capacity_factor=1.5):
         self._torch = torch
         self.device = torch.device("cuda", device)
         self._warmup_weights = warmup_weights
+        self._num_moe_layers = num_moe_layers
+        self._saved_row_capacity_factor = saved_row_capacity_factor
         self._lock = threading.Lock()
         self._engine = self._metadata = self._send = None
         self._contexts = {}
@@ -59,6 +65,13 @@ class Proxy:
         self._operation = 0
 
     def bind_runtime(self, metadata, local_experts, intermediate_size, num_iterations, control=None):
+        # This runs inside the collectively checked training setup.
+        if type(self._num_moe_layers) is not int or self._num_moe_layers < 0:
+            raise ValueError("num_moe_layers must be a nonnegative integer")
+        factor = self._saved_row_capacity_factor
+        if (isinstance(factor, bool) or not isinstance(factor, (int, float))
+                or not math.isfinite(factor) or factor <= 0):
+            raise ValueError("saved_row_capacity_factor must be finite and positive")
         self._metadata = metadata
         self._control = control or TrainingControl(metadata)
         self._send = metadata.staging.source
@@ -74,6 +87,19 @@ class Proxy:
         # Warm with the already required dW workspaces. The first real route binds
         # the caller's parameters before it can publish a gather descriptor.
         return tuple(w.zero_() for w in self.first_gradients[1:3])
+
+    def reserve_saved_forwards(self, down, options, async_scatter):
+        if not self._num_moe_layers:
+            return None
+        from down_wave_schedule import DownWaveGeometry
+        from .saved_forward import SavedForwardPool
+
+        metadata = self._metadata
+        rows = math.ceil(self._saved_row_capacity_factor * metadata.r.numel())
+        geometry = DownWaveGeometry.for_options(down.up, options)
+        inverse = down.combine_output_to_input if async_scatter is None else async_scatter.inverse
+        return SavedForwardPool(metadata, down, geometry, inverse, self._num_moe_layers, rows,
+                                validate=options.check_projections)
 
     def _allocate_gradients(self):
         e, d, h = self.local_experts, self.token_dimension, self.intermediate_size
@@ -237,13 +263,19 @@ class Proxy:
         self.close()
 
 
-def initialize_proxy(config=None, *, warmup_weights=None, **options):
-    """Collectively initialize the H800 training profile in the calling torchrun process."""
+def initialize_proxy(config=None, *, warmup_weights=None, num_moe_layers=0, saved_row_capacity_factor=1.5, **options):
+    """Collectively initialize the H800 training profile.
+
+    num_moe_layers reserves that many simultaneously outstanding saved forwards.
+    Each slot starts with ceil(saved_row_capacity_factor * top_k * local_tokens)
+    rows. Zero keeps the per-forward allocation path.
+    """
     args, native_args, rank = resolve_config(config, options)
     device = int(rank["cuda_device_id"])
     torch = worker.import_torch_for_proxy(device)
     library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)
-    proxy = Proxy(torch, device, warmup_weights)
+    proxy = Proxy(torch, device, warmup_weights, num_moe_layers=num_moe_layers,
+                  saved_row_capacity_factor=saved_row_capacity_factor)
     proxy._engine = worker.proxy_iterations(library, native_args, device, training=proxy,
                                             **worker.compute_options(args, rank))
     with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():

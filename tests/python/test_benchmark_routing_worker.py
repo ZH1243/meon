@@ -654,6 +654,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     with contextlib.closing(worker.proxy_iterations(
                             library, ["worker"], 0, training=training, **compute_options)) as engine:
                         training_driver(engine, training, events)
+                    self.assertIsNone(controller.saved_forward_pool)
                 else:
                     worker.run_proxy_with_concurrent_kernel(library, ["worker"], 0, **compute_options)
             else:
@@ -664,6 +665,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
     def test_training_driver_waits_for_caller_and_retires_before_next_forward(self):
         def drive(engine, training, events):
             self.assertIsNone(next(engine))
+            training.reserve_saved_forwards.assert_called_once()
             warmup_done = ("range-end", "meon/setup/backward_warmup")
             self.assertIn(warmup_done, events)
             self.assertIn(("reserve_score_scatter", 2), events)
@@ -710,9 +712,17 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             self.assertLess(events.index(("shutdown",)), events.index(("close", True)))
             self.assertLess(events.index(("close", True)), events.index(("destroy",)))
 
+        def fail_reservation(engine, training, events):
+            training.reserve_saved_forwards.side_effect = MemoryError("saved slot")
+            with self.assertRaisesRegex(MemoryError, "saved slot"):
+                next(engine)
+            self.assertNotIn(("install", 0), events)
+            self.assertLess(events.index(("shutdown",)), events.index(("destroy",)))
+
         from functools import partial
         waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
-        for driver in (drive, partial(close_early, after_forward=False), partial(close_early, after_forward=True)):
+        for driver in (drive, partial(close_early, after_forward=False), partial(close_early, after_forward=True),
+                       fail_reservation):
             with self.subTest(driver=driver), patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported",
                                                     return_value=waves):
                 self.run_worker(compute=True, rows_per_epoch=(2, 0), first_reserved=True, early=True,

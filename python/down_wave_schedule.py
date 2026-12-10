@@ -9,6 +9,30 @@ class DownWaveGeometry(C.Structure):
     _fields_ = [(name, C.c_uint64) for name in (
         "struct_size", "cluster_rows", "num_groups", "group_size", "max_wave_work_ids")]
 
+    @classmethod
+    def for_options(cls, up, options):
+        from quack.cute_dsl_utils import get_device_capacity, get_max_active_clusters
+        from quack.gemm_config import cta_tile_shape_m
+
+        device = up.output.device
+        cluster_m = options.down_cluster_m
+        cluster_rows = cta_tile_shape_m(options.down_tile_m, cluster_m, up.device_capacity) * cluster_m
+        clusters_n = math.ceil(up.x_buffers[0].shape[1] / options.down_tile_n)
+        group_size = min(options.down_max_swizzle_size, clusters_n)
+        if clusters_n % group_size:
+            raise ValueError("down wave schedule requires whole column groups")
+        max_ids = get_max_active_clusters(cluster_m, device_capacity=get_device_capacity(device),
+                                          device_id=up.cuda_device_id, sm_count=options.down_sm_count)
+        return cls(C.sizeof(cls), cluster_rows, clusters_n // group_size, group_size, max_ids)
+
+    def saved_extents(self, rows, experts):
+        # As in down_wave_capacity, the first row of each active expert needs
+        # an M block. Every additional block costs cluster_rows assignments.
+        active = min(rows, experts)
+        table_rows = (active + (rows - active) // self.cluster_rows) * self.num_groups
+        prefixes = math.ceil(table_rows * self.group_size / self.max_wave_work_ids)
+        return table_rows, prefixes
+
 
 class DownWaveSchedule:
     @classmethod
@@ -30,20 +54,8 @@ class DownWaveSchedule:
         if not {"scatter_row_addresses", "external_wave_schedule"} <= parameters.keys():
             return None
 
-        from quack.cute_dsl_utils import get_device_capacity, get_max_active_clusters
-        from quack.gemm_config import cta_tile_shape_m
-
         device = up.output.device
-        cluster_m = options.down_cluster_m
-        cluster_rows = cta_tile_shape_m(options.down_tile_m, cluster_m, up.device_capacity) * cluster_m
-        clusters_n = math.ceil(up.x_buffers[0].shape[1] / options.down_tile_n)
-        group_size = min(options.down_max_swizzle_size, clusters_n)
-        if clusters_n % group_size:
-            raise ValueError("down wave schedule requires whole column groups")
-        max_ids = get_max_active_clusters(cluster_m, device_capacity=get_device_capacity(device),
-                                          device_id=up.cuda_device_id, sm_count=options.down_sm_count)
-        geometry = DownWaveGeometry(C.sizeof(DownWaveGeometry), cluster_rows,
-                                    clusters_n // group_size, group_size, max_ids)
+        geometry = DownWaveGeometry.for_options(up, options)
         geo_ptr, count_ptr = C.POINTER(DownWaveGeometry), C.POINTER(C.c_uint64)
         capacity.argtypes = [C.c_void_p, geo_ptr, count_ptr]
         configure.argtypes = [C.c_void_p, geo_ptr, C.c_size_t, C.c_uint64]
@@ -56,7 +68,7 @@ class DownWaveSchedule:
         slab = torch.empty(words.value, dtype=torch.int32, device=device)
         check(configure(handle, C.byref(geometry), slab.data_ptr(), words.value), "reserving down-wave storage")
         print(f"Native down-wave schedule reserved: device_bytes={words.value * 4} "
-              f"cluster_rows={cluster_rows} column_groups={geometry.num_groups}", flush=True)
+              f"cluster_rows={geometry.cluster_rows} column_groups={geometry.num_groups}", flush=True)
         return cls(slab, handle, start, wait, check, math.ceil(options.return_token_timeout * 1000))
 
     def __init__(self, slab, handle, start, wait, check, timeout_ms):

@@ -138,7 +138,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--num_iterations", type=int, default=5, help="number of complete six-call training steps")
     parser.add_argument("--check", action="store_true")
-    parser.add_argument("--report-peak-memory", action="store_true")
+    parser.add_argument("--report-peak-memory", action="store_true",
+                        help="report per-rank peak allocated and reserved PyTorch CUDA bytes, including setup")
+    parser.add_argument("--num-moe-layers", type=int, default=3, metavar="SLOTS",
+                        help="saved-forward slots to reserve for the three-layer stack (0 disables reservation)")
+    parser.add_argument("--saved-row-capacity-factor", type=float, default=1.5,
+                        help="initial assignment capacity per slot, relative to the balanced load")
     options, worker_options = parser.parse_known_args()
     if options.num_iterations <= 0:
         parser.error("--num_iterations must be positive")
@@ -151,7 +156,9 @@ def main():
     try:
         if options.report_peak_memory:
             torch.cuda.reset_peak_memory_stats()
-        with initialize_proxy(worker_options, num_iterations=3 * options.num_iterations) as ep:
+        with initialize_proxy(worker_options, num_iterations=3 * options.num_iterations,
+                              num_moe_layers=options.num_moe_layers,
+                              saved_row_capacity_factor=options.saved_row_capacity_factor) as ep:
             e, d, h = ep.local_experts, ep.token_dimension, ep.intermediate_size
             kw = dict(device=ep.device, dtype=ep.dtype)
             parameters = [(torch.randn(e, 2 * h, d, **kw).mul_(1 / math.sqrt(d)).mT,
@@ -165,7 +172,8 @@ def main():
                 if rank == 0:
                     print(f"Completed three-layer step {step + 1}/{options.num_iterations}", flush=True)
         if options.report_peak_memory:
-            print(f"rank={rank} peak_allocated_bytes={torch.cuda.max_memory_allocated()}", flush=True)
+            print(f"rank={rank} peak_allocated_bytes={torch.cuda.max_memory_allocated()} "
+                  f"peak_reserved_bytes={torch.cuda.max_memory_reserved()}", flush=True)
     finally:
         if options.check:
             dist.destroy_process_group()

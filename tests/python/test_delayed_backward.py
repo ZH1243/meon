@@ -1,5 +1,6 @@
 """Delayed route ownership and the three-layer example's independent reference."""
 
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import weakref
 
 try:
     import torch
@@ -69,7 +71,14 @@ class DelayedBackwardTests(unittest.TestCase):
             check_values(actual, expected, "inactive expert")
 
     def test_replay_owns_live_operands_across_overwrite_and_an_empty_route(self):
-        from meon.saved_forward import SavedForward
+        self.check_replay_with_overwritten_operands(reserve=False)
+
+    def test_reserved_replay_owns_wave_scatter_and_return_maps_in_reverse(self):
+        self.check_replay_with_overwritten_operands(reserve=True)
+
+    def check_replay_with_overwritten_operands(self, reserve):
+        from down_wave_schedule import DownWaveGeometry
+        from meon.saved_forward import SavedForward, SavedForwardPool
         from meon.score_gradients import packed_score_slots, scatter_score_gradients
         from rdma_proxy_worker import DownProjectionRunner
 
@@ -93,8 +102,13 @@ class DelayedBackwardTests(unittest.TestCase):
         down.score_bases = torch.tensor([1000, 2000], dtype=torch.long)
         down.score_storage = SimpleNamespace(scores=torch.empty(2, 3, 8))
         down.combine_tile_n = 2
-        down.combine_output_to_input = None
-        meta = SimpleNamespace(node=1, plan=SimpleNamespace(x3=x3, node_offsets=torch.tensor([0, 2, 5])))
+        inverse = down.combine_output_to_input = torch.empty(2, 7, dtype=torch.long)
+        meta = SimpleNamespace(node=1, staging=SimpleNamespace(source=pool[:7]),
+                               plan=SimpleNamespace(x3=x3, node_offsets=torch.tensor([0, 2, 5])))
+        down.weights = torch.empty(3, 2, 3)
+        down.inputs = SimpleNamespace(scatter_row_addresses=addresses)
+        down.packed_score_codes = codes
+        buffer_pool = SavedForwardPool(meta, down, DownWaveGeometry(0, 2, 3, 1, 2), inverse, 3, 4) if reserve else None
         live = []
         # Duplicate destinations in two original slots, gaps in the expert
         # boundaries, and three return groups sharing an N-tile stride.
@@ -108,6 +122,7 @@ class DelayedBackwardTests(unittest.TestCase):
             down.weights = torch.full((3, 2, 3), 10. + layer)
             down.routes = rows
             down.return_exchange.rows_host.copy_(torch.tensor([int(bool(rows)), min(2, rows)]))
+            inverse.copy_(torch.arange(14).reshape_as(inverse) + 14 * layer)
             x3.copy_(torch.arange(7).roll(layer))
             weights.copy_(torch.arange(8) + layer * 0.25)
             down.route_weights = weights[:rows]
@@ -123,10 +138,11 @@ class DelayedBackwardTests(unittest.TestCase):
             offsets = torch.tensor([0, 0, min(2, rows), rows])
             down.inputs = DownInputs(pool, pool, offsets, up.work_table, prefix, addresses[:rows], weights[:rows])
             down.publish_empty_down = Mock()
-            saved = SavedForward(meta, down, validate=False)
+            saved = SavedForward(meta, down, validate=False, slot=buffer_pool.acquire(rows) if reserve else None)
             live.append((saved, order, sources, slots, compact, addresses[:rows].clone(), up.weights, down.weights))
 
-        for slab in (pool, h, wave_table, prefix, addresses, weights, codes, x3, indices, down.return_exchange.rows_host):
+        for slab in (pool, h, wave_table, prefix, addresses, weights, codes, x3, indices, down.return_exchange.rows_host,
+                     inverse):
             slab.fill_(-1)
         for layer in (2, 1, 0):
             saved, order, sources, slots, compact, original_addresses, w1, w2 = live[layer]
@@ -138,6 +154,8 @@ class DelayedBackwardTests(unittest.TestCase):
                 self.assertIs(replay.up.weights, w1)
                 self.assertIs(replay.weights, w2)
                 self.assertEqual(replay.combine_valid_rows.tolist(), [int(bool(rows)), min(2, rows)])
+                expected_inverse = (torch.arange(14).reshape_as(inverse) + 14 * layer)[:, :min(2, rows)]
+                torch.testing.assert_close(replay.combine_output_to_input, expected_inverse)
                 self.assertEqual(saved.local_x3.tolist(), torch.arange(7).roll(layer)[2:5].tolist())
                 torch.testing.assert_close(replay.route_weights, torch.arange(rows).float() + layer * 0.25)
                 if rows:
@@ -240,6 +258,304 @@ class DelayedBackwardTests(unittest.TestCase):
 
         with patch.object(example, "gather", gather):
             example.check_stack(layers[0][0].detach()[local], routes, parameters, dy[local], outputs, gradients)
+
+
+@unittest.skipIf(torch is None, "requires PyTorch")
+class SavedBufferTests(unittest.TestCase):
+    """Run the public session and its real capture/replay around a one-expert CPU projection."""
+
+    def setUp(self):
+        from backward_activation import BackwardActivation
+        from rdma_proxy_worker import DownProjectionRunner
+
+        torch.manual_seed(46)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.stream = Mock()
+        for target, name, replacement in (
+                (torch.cuda, "device", lambda *_: nullcontext()), (torch.cuda, "stream", lambda *_: nullcontext()),
+                (torch.cuda, "current_stream", lambda *_: self.stream),
+                (torch.cuda.nvtx, "range", lambda *_: nullcontext())):
+            stack.enter_context(patch.object(target, name, replacement))
+        tokens, width, intermediate = 8, 3, 2
+        source = torch.empty(tokens, width)
+        self.meta = SimpleNamespace(rank=0, node=0, _all=lambda value: [value],
+            r=torch.empty(tokens, 8, dtype=torch.int32), session=SimpleNamespace(weights=(torch.empty(tokens, 8),)),
+            staging=SimpleNamespace(source=source),
+            plan=SimpleNamespace(x3=torch.arange(tokens, dtype=torch.int32), node_offsets=torch.tensor([0, tokens, tokens])))
+        indices = torch.empty(tokens, dtype=torch.int32)
+        table = torch.empty(tokens, 4, dtype=torch.int32)
+        self.up = SimpleNamespace(torch=torch, x_pool=torch.empty_like(source), pooled_a_idx=indices,
+            saved_h=torch.empty(tokens, 2 * intermediate), pooled_index_storage=indices, table_storage=table,
+            output_storage=torch.empty(tokens, intermediate))
+        self.down = DownProjectionRunner.__new__(DownProjectionRunner)
+        self.down.up, self.down._written_output_rows = self.up, None
+        self.down.weights = torch.empty(1, intermediate, width)
+        self.down.intra_node_combine = Mock()
+        self.down.return_exchange = SimpleNamespace(rows_host=torch.zeros(1, dtype=torch.long))
+        self.down.combine_output_to_input = None
+        self.down.publish_empty_down = Mock()
+        self.addresses = torch.zeros(tokens, 2, dtype=torch.long)
+        self.codes = self.down.packed_score_codes = torch.empty(tokens, dtype=torch.int16)
+        self.weights = torch.empty(tokens)
+        self.up.x_buffers = (self.up.x_pool,)
+        self.up.index_storage, self.up.weight_storage = (indices,), (self.weights,)
+        self.down.inputs = SimpleNamespace(scatter_row_addresses=self.addresses)
+        self.capture = BackwardActivation.__new__(BackwardActivation)
+        self.capture.torch, self.capture.metadata = torch, self.meta
+
+    def start_proxy(self, slots, factor, *, validate=False):
+        from down_wave_schedule import DownWaveGeometry
+        from meon import initialize_proxy
+        from meon import session
+
+        def engine(*args, training, **kwargs):
+            training.device = torch.device("cpu")
+            training.bind_runtime(self.meta, 1, 2, 30)
+            options = SimpleNamespace(check_projections=validate)
+            self.validate = validate
+            self.capture.saved_forward_pool = training.reserve_saved_forwards(self.down, options, None)
+            result = None
+            while True:
+                call = yield result
+                if call is training.close_request:
+                    return
+                if isinstance(call, session.worker.ForwardCall):
+                    result = self.forward(call)
+                else:
+                    with call.saved.replay(self.down) as down:
+                        result = self.backward(call, down)
+
+        with patch.object(session, "resolve_config", return_value=(SimpleNamespace(library=ROOT), [], {"cuda_device_id": 0})), \
+                patch.object(session.worker, "import_torch_for_proxy", return_value=torch), \
+                patch.object(session.worker, "load_proxy_library"), patch.object(session.worker, "compute_options", return_value={}), \
+                patch.object(session.worker, "proxy_iterations", engine), \
+                patch.object(DownWaveGeometry, "for_options", return_value=DownWaveGeometry(0, 2, 1, 1, 2)):
+            self.ep = initialize_proxy(num_moe_layers=slots, saved_row_capacity_factor=factor)
+        self.addCleanup(self.ep.close)
+        return self.capture.saved_forward_pool
+
+    def forward(self, call):
+        up, down = self.up, self.down
+        tokens, slots = (v.flip(0) for v in torch.where(self.meta.r == 0))
+        rows = len(tokens)
+        # The registered receive pool and packed QuACK rows both differ from token order.
+        up.x_pool.copy_(self.meta.staging.source.roll(2, 0))
+        up.pooled_a_idx[:rows] = (tokens + 2) % len(up.x_pool)
+        up.weights, down.weights, down.routes = call.w1, call.w2, rows
+        x = self.meta.staging.source[tokens]
+        gate, other = (x @ call.w1[0]).chunk(2, dim=1)
+        up.saved_h[:rows] = torch.stack((gate, other), dim=2).flatten(1)
+        self.codes[:rows] = slots
+        self.addresses[:rows, 0] = tokens
+        self.weights[:rows] = self.meta.session.weights[0][tokens, slots]
+        down.route_weights, down.packed_score_codes = self.weights[:rows], self.codes[:rows]
+        up.work_table = up.table_storage[:(rows + 1) // 2]
+        if self.validate:
+            up.a_idx, up.route_weights = (up.pooled_a_idx[:rows],), (down.route_weights,)
+            starts = torch.arange(0, rows, 2)
+            up.work_table[:, :2].zero_()
+            up.work_table[:, 2], up.work_table[:, 3] = starts, (starts + 2).clamp_max(rows)
+        down.inputs = DownInputs(x, x, torch.tensor([0, rows]), up.work_table,
+            torch.arange((len(up.work_table) + 1) // 2, dtype=torch.int32), self.addresses[:rows], down.route_weights)
+        down.return_exchange.rows_host.fill_(rows)
+        call.output.zero_().index_add_(0, tokens, ((torch.nn.functional.silu(gate) * other) @ call.w2[0])
+                                      * down.route_weights[:, None])
+        saved = self.capture.save_forward(self.stream, down, validate=self.validate) if call.save else None
+        return call.output, saved
+
+    @staticmethod
+    def backward(call, down):
+        # Read the same saved operands as the activation, dW and dX kernels.
+        x, h = call.saved.packed_x, down.up.saved_h
+        tokens = down.inputs.scatter_row_addresses[:, 0]
+        slots = down.packed_score_codes.long()
+        dy, p = call.grad_output[tokens], down.route_weights[:, None]
+        gate, other = h[:, ::2], h[:, 1::2]
+        sig = gate.sigmoid()
+        a = gate * sig * other
+        da = dy @ down.weights[0].T
+        dh = torch.cat((other * sig * (1 + gate * (1 - sig)), gate * sig), dim=1) * (da * p).repeat(1, 2)
+        dx, dw1, dw2, ds = call.outputs
+        dx.zero_().index_add_(0, tokens, dh @ down.up.weights[0].T)
+        dw1[0].copy_(x.T @ dh)
+        dw2[0].copy_((a * p).T @ dy)
+        ds.zero_()[tokens, slots] = (da * a).sum(1)
+        return call.outputs
+
+    def checked_forward(self, rows, x=None, *, save=True):
+        from run_meon2 import dense_partial
+
+        x = (torch.randn(8, 3) if x is None else x.detach()).requires_grad_()
+        w1, w2, scores = (torch.randn(1, 3, 4).requires_grad_(), torch.randn(1, 2, 3).requires_grad_(),
+                          torch.rand(8, 8, requires_grad=True))
+        ids = torch.arange(8, 16).repeat(8, 1)
+        chosen = torch.randperm(8)[:rows]
+        ids[chosen, torch.arange(rows) % 8] = 0
+        out, ctx = self.ep.forward_pass(x, ids, scores, w1, w2, save_for_backward=save)
+        ref = dense_partial(x, ids, scores, w1, w2, 0, torch.float32)
+        torch.testing.assert_close(out, ref)
+        if save:
+            packed = x[chosen.sort(descending=True).values]
+            gate, other = (packed @ w1[0]).chunk(2, 1)
+            torch.testing.assert_close(ctx._saved.packed_x, packed)
+            torch.testing.assert_close(ctx.saved_h, torch.stack((gate, other), 2).flatten(1))
+        else:
+            self.assertIsNone(ctx)
+        return out, (ctx, ref, (x, w1, w2, scores))
+
+    def checked_backward(self, entry, grad):
+        ctx, ref, leaves = entry
+        expected = torch.autograd.grad(ref, leaves, grad)
+        actual = self.ep.backward_pass(grad, ctx)
+        for value, reference in zip(actual, expected):
+            torch.testing.assert_close(value, reference)
+        return actual[0]
+
+    @staticmethod
+    def pointers(slot):
+        return tuple(getattr(slot, key).data_ptr() for key in (
+            "h", "packed_x", "weights", "codes", "addresses", "table", "prefix", "local_x3", "counts"))
+
+    def test_three_outstanding_reuse_all_buffers_across_steps(self):
+        pool = self.start_proxy(3, 0.08)  # ceil(0.08 * 8 * 8) = 6
+        pointers = [self.pointers(slot) for slot in pool.slots]
+        self.assertEqual([slot.h.shape for slot in pool.slots], [(6, 4)] * 3)
+        slot = pool.slots[0]
+        self.assertEqual((slot.packed_x.shape, slot.table.shape, slot.prefix.shape, slot.local_x3.shape,
+                          slot.counts.shape, slot.addresses.shape), ((6, 3), (3, 4), (2,), (8,), (1,), (6, 2)))
+        for step in range(2):
+            value, entries = None, []
+            for i, rows in enumerate((4, 6, 5)):
+                with patch.object(torch, "index_select", wraps=torch.index_select) as gather:
+                    value, entry = self.checked_forward(rows - step, value)
+                saved = entry[0]._saved
+                self.assertIs(gather.call_args.kwargs["out"], saved.packed_x)
+                self.assertEqual((saved.h.data_ptr(), saved.packed_x.data_ptr()), pointers[i][:2])
+                entries.append(entry)
+            grad = torch.randn_like(value)
+            for entry in reversed(entries):
+                grad = self.checked_backward(entry, grad)
+            self.assertEqual([self.pointers(slot) for slot in pool.slots], pointers)
+            self.assertFalse(any(slot.in_use for slot in pool.slots))
+
+    def test_skew_overflow_empty_and_forward_only_with_live_slots(self):
+        pool = self.start_proxy(2, 0.05)  # Four rows per reserved slot.
+        first, second = pool.slots
+        initial = [self.pointers(slot) for slot in pool.slots]
+        _, small = self.checked_forward(3)
+        _, large = self.checked_forward(8)
+        self.assertEqual(self.pointers(first), initial[0])
+        self.assertNotEqual(self.pointers(second)[:2], initial[1][:2])
+        self.assertEqual(self.pointers(second)[-2:], initial[1][-2:])
+        self.assertEqual(len(second.h), 8)
+        with patch.object(pool, "acquire", side_effect=AssertionError("forward-only checked out a slot")):
+            self.checked_forward(7, save=False)
+        _, empty = self.checked_forward(0)
+        self.assertEqual(len(pool.slots), 3)
+        self.assertIs(empty[0]._saved.slot, pool.slots[2])
+        for entry in (empty, large, small):
+            self.checked_backward(entry, torch.randn(8, 3))
+
+        pointers = [self.pointers(slot) for slot in pool.slots]
+        _, large = self.checked_forward(7)
+        self.assertIs(large[0]._saved.slot, second)
+        self.checked_backward(large, torch.randn(8, 3))
+        self.assertEqual([self.pointers(slot) for slot in pool.slots], pointers)
+
+    def test_reserved_autograd_and_close_with_an_outstanding_forward(self):
+        from run_meon2 import dense_partial
+
+        pool = self.start_proxy(1, 1)
+        x = torch.randn(8, 3, requires_grad=True)
+        ids = torch.arange(8).repeat(8, 1)
+        p = torch.rand(8, 8, requires_grad=True)
+        w1, w2 = torch.randn(1, 3, 4, requires_grad=True), torch.randn(1, 2, 3, requires_grad=True)
+        leaves = (x, w1, w2, p)
+        actual = self.ep.moe(x, ids, p, w1, w2)
+        expected = dense_partial(x, ids, p, w1, w2, 0, x.dtype)
+        dy = torch.randn_like(actual)
+        self.assertTrue(pool.slots[0].in_use)
+        for grad, ref in zip(torch.autograd.grad(actual, leaves, dy), torch.autograd.grad(expected, leaves, dy)):
+            torch.testing.assert_close(grad, ref)
+        self.assertFalse(pool.slots[0].in_use)
+        _, ctx = self.ep.forward_pass(x, ids, p, w1, w2)
+        h = ctx.saved_h
+        with torch.no_grad():
+            w2.add_(1)
+        with self.assertRaisesRegex(ValueError, "weights changed"):
+            self.ep.backward_pass(dy, ctx)
+        self.assertTrue(pool.slots[0].in_use)
+        self.ep.close()
+        self.assertFalse(pool.slots[0].in_use)
+        with self.assertRaisesRegex(RuntimeError, "retired"):
+            _ = ctx.saved_h
+        gate, other = (x.flip(0) @ w1[0]).chunk(2, dim=1)
+        torch.testing.assert_close(h, torch.stack((gate, other), dim=2).flatten(1))
+
+    def test_projection_reference_retains_its_source_indices_weights_and_ids(self):
+        pool = self.start_proxy(2, 0.12, validate=True)
+        _, older = self.checked_forward(5)
+        ids = self.meta.r.clone()
+        indices, weights = self.up.a_idx[0].clone(), self.up.route_weights[0].clone()
+        table = self.up.work_table.clone()
+        _, newer = self.checked_forward(7)
+        saved = older[0]._saved
+        with saved.replay(self.down) as replay:
+            for actual, expected, storage in (
+                    (replay.up.work_table, table, pool.slots[0].up_table),
+                    (replay.up.a_idx[0], indices, pool.slots[0].source_indices[0]),
+                    (replay.up.route_weights[0], weights, pool.slots[0].source_weights[0]),
+                    (saved.validation[3], ids, pool.slots[0].expert_ids)):
+                self.assertEqual(actual.data_ptr(), storage.data_ptr())
+                torch.testing.assert_close(actual, expected)
+        for entry in (newer, older):
+            self.checked_backward(entry, torch.randn(8, 3))
+
+    def test_reservation_validation_and_partial_setup(self):
+        from meon.saved_forward import _SavedForwardSlot
+
+        for slots, factor in ((-1, 1), (1.5, 1), (True, 1), (2, 0), (2, float("inf")), (2, float("nan"))):
+            with self.subTest(slots=slots, factor=factor), self.assertRaises(ValueError):
+                self.start_proxy(slots, factor)
+        allocated = []
+        reserve = _SavedForwardSlot.reserve_rows
+
+        def fail_second(slot, pool, rows):
+            if allocated:
+                raise MemoryError("second slot")
+            reserve(slot, pool, rows)
+            allocated.append(weakref.ref(slot.h))
+
+        with patch.object(_SavedForwardSlot, "reserve_rows", fail_second), self.assertRaisesRegex(MemoryError, "second slot"):
+            self.start_proxy(3, 1.5)
+        self.assertIsNone(allocated[0]())
+        self.assertIsNone(self.start_proxy(0, 1.5))
+        _, entry = self.checked_forward(4)
+        self.assertIsNone(entry[0]._saved.slot)
+        self.checked_backward(entry, torch.randn(8, 3))
+
+    def test_partial_growth_and_capture_failure(self):
+        pool = self.start_proxy(2, 0.05)
+        _, live = self.checked_forward(3)
+        initial = [self.pointers(slot) for slot in pool.slots]
+        allocate = torch.Tensor.new_empty
+
+        def fail_x(tensor, shape, **kwargs):
+            if shape == (8, 3):
+                raise MemoryError("packed X")
+            return allocate(tensor, shape, **kwargs)
+
+        with patch.object(torch.Tensor, "new_empty", fail_x), self.assertRaisesRegex(MemoryError, "packed X"):
+            pool.acquire(8)
+        self.assertEqual([self.pointers(slot) for slot in pool.slots], initial)
+        self.assertFalse(pool.slots[1].in_use)
+        self.stream.reset_mock()
+        with patch.object(torch, "index_select", side_effect=RuntimeError("gather")), self.assertRaisesRegex(RuntimeError, "gather"):
+            self.capture.save_forward(self.stream, self.down, validate=False)
+        self.stream.synchronize.assert_called_once()
+        self.assertFalse(pool.slots[1].in_use)
+        self.checked_backward(live, torch.randn(8, 3))
 
 
 if __name__ == "__main__":

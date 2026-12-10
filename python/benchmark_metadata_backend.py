@@ -272,7 +272,8 @@ class BenchmarkMetadataBackend:
         except Exception as exc:
             result, status = None, f"rank {self.rank}: {type(exc).__name__}: {exc}"
         statuses = self._all(status)
-        failures = [error for error in statuses if error]
+        # Successful capability votes may be booleans. Exceptions are sent as rank-tagged strings.
+        failures = [error for error in statuses if isinstance(error, str) and error]
         if failures:
             raise RuntimeError(f"{operation} failed: " + " | ".join(failures))
         return statuses if gather_status else result
@@ -508,8 +509,7 @@ class BenchmarkMetadataBackend:
         def reserve_local():
             reserved = C.c_int32()
             self._check(reserve(self.handle, C.byref(reserved)), "reserving benchmark compute buffers")
-            # _setup_step accepts falsy success values. Zero votes for the
-            # first-route protocol and None selects eager setup on all ranks.
+            # Zero votes for the first-route protocol and None selects eager setup on all ranks.
             return 0 if reserved.value else None
 
         votes = self._setup_step("reserving first iteration", reserve_local, gather_status=True)

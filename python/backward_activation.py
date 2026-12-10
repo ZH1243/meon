@@ -91,6 +91,7 @@ def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_ca
 
 class BackwardActivation:
     packed_x_storage = None
+    saved_forward_pool = None
 
     def __init__(self, torch, metadata, up, outputs=None, *, dx_use_forward_w1=False):
         from quack.epilogue.library import dgated_mod
@@ -208,10 +209,18 @@ class BackwardActivation:
     def save_forward(self, stream, down, *, validate):
         from meon.saved_forward import SavedForward
         with self.torch.cuda.stream(stream), self.torch.cuda.nvtx.range("meon/forward/save_for_backward"):
-            saved = SavedForward(self.metadata, down, validate=validate)
-            # Every rank joins forward_done after its last read of the receive pool.
-            stream.synchronize()
-            return saved
+            slot = saved = None
+            try:
+                if self.saved_forward_pool is not None:
+                    slot = self.saved_forward_pool.acquire(down.routes)
+                saved = SavedForward(self.metadata, down, validate=validate, slot=slot)
+                return saved
+            finally:
+                # Even a partial capture may have enqueued reads of the receive
+                # pool. Join them before the collective save vote or teardown.
+                stream.synchronize()
+                if saved is None and slot is not None:
+                    slot.in_use = False
 
     def run(self, iteration, stream, down, coordinator, native_call, *, validate, grad_output=None, outputs=None,
             saved=None):

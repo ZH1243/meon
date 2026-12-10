@@ -159,6 +159,17 @@ class ProviderTests(unittest.TestCase):
                 p._all.assert_called_once_with("rank 2: RuntimeError: capture failed" if local_failure else None)
                 self.assertIsNone(p.exchange_metadata_reuse)
 
+    def test_compute_reservation_accepts_publication_votes_and_propagates_oom(self):
+        p = self.provider()
+        p.rank = 2
+        p._all = lambda status: [status, False]
+        self.assertEqual(p._setup_step("reserving slots", lambda: True, gather_status=True), [True, False])
+        with self.assertRaisesRegex(RuntimeError, "rank 2: MemoryError: slot 3"):
+            p._setup_step("reserving slots", MagicMock(side_effect=MemoryError("slot 3")), gather_status=True)
+        p._all = lambda status: [status, "rank 15: MemoryError: slot 2"]
+        with self.assertRaisesRegex(RuntimeError, "rank 15: MemoryError: slot 2"):
+            p._setup_step("reserving slots", lambda: True, gather_status=True)
+
     def test_source_snapshot_requires_support_in_both_libraries(self):
         enable, view = MagicMock(return_value=0), MagicMock()
         for use_payload, use_enable, use_view in ((True, True, True), (True, True, False),

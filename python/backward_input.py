@@ -55,7 +55,7 @@ class InputGradient:
         with self.torch.cuda.nvtx.range("meon/backward/repack_w1"):
             pairs.copy_(w1.mT.unflatten(1, (2, channels // 2)).transpose(1, 2))
 
-    def run(self, iteration, stream, down, dh, native_call, *, scores=None):
+    def run(self, iteration, stream, down, dh, native_call, *, scores=None, reset_stream=None):
         combine = down.intra_node_combine
         inter = combine.inter_node_combine
         exchange = down.return_exchange
@@ -75,6 +75,8 @@ class InputGradient:
             if inter.per_group:
                 with self.torch.cuda.nvtx.range("meon/backward/inter_node_combine"):
                     inter.enqueue(local_finished=combine.finished, output=self.output, scores=scores)
+                if reset_stream is not None:
+                    down.enqueue_reset_after_combine(reset_stream, self.gemm_done, inter.end)
             native_call("finish_backward_returns", iteration)
             if inter.per_group:
                 inter.finish()

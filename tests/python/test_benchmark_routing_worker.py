@@ -140,7 +140,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False,
                    first_reserved=False, ready_replay=False, fail_scatter_reservation=False, training_driver=None,
                    native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False,
-                   prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None):
+                   prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None,
+                   worker_check=None):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -510,6 +511,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         setup_stream = SimpleNamespace(cuda_stream=17, synchronize=lambda: None)
         stream = SimpleNamespace(cuda_stream=42, synchronize=lambda: events.append(("join-stream",)),
                                  wait_stream=lambda other: events.append(("wait-setup",)))
+        reset_stream = SimpleNamespace(cuda_stream=43, synchronize=lambda: events.append(("drain-reset",)))
+        streams = iter((stream, reset_stream))
         local = threading.local()
 
         def current_stream(_):
@@ -533,7 +536,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     events.append(("exit-stream", main, selected.cuda_stream))
 
         torch = SimpleNamespace(inference_mode=contextlib.nullcontext, cuda=SimpleNamespace(
-            get_device_capability=lambda _: (9, 0), Stream=lambda **_: stream,
+            get_device_capability=lambda _: (9, 0), Stream=lambda **_: next(streams),
             Event=lambda **_: SimpleNamespace(record=lambda _: None, synchronize=lambda: None),
             device=lambda _: contextlib.nullcontext(), stream=use_stream, current_stream=current_stream,
             synchronize=lambda _: events.append(("device-sync",)),
@@ -556,14 +559,20 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   check_return_token_results=need_counts, check_intra_node_combine=False,
                                   check_rdma_return_token_results=False, check_inter_node_combine=False,
                                   benchmark_ready_up_gemm=ready_replay, check_projections=False, trace_down_ready=False)
+        if worker_check:
+            setattr(options, worker_check, True)
         with contextlib.ExitStack() as stack:
+            if options.check_projections:
+                stack.enter_context(patch("projection_validation.check_projections",
+                                          side_effect=lambda *args: events.append(("check-projections", epoch_installed))))
             stack.enter_context(patch.dict(sys.modules, benchmark_metadata_backend=SimpleNamespace(
                 BenchmarkMetadataBackend=Provider)))
             if ready_replay:
                 stack.enter_context(patch("benchmark_ready_up_gemm.benchmark_ready_up_gemm",
                                           side_effect=lambda up, rows: events.append(("ready-replay", up.epoch, rows))))
             if backward:
-                def run(epoch, stream, down, coordinator, call, *, validate, grad_output=None, outputs=None, saved=None):
+                def run(epoch, stream, down, coordinator, call, *, validate, grad_output=None, outputs=None, saved=None,
+                        reset_stream=None):
                     if training_driver:
                         test.assertEqual(saved, ("saved", epoch))
                         events.append(("grad-input", grad_output, outputs))
@@ -615,6 +624,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     exchange.completion_wait_ns[phase] = (epoch + 1) * 2000
                 exchange.finish_iteration.side_effect = counts
                 exchange.gather_completion.side_effect = readers
+                exchange.control.gather.side_effect = lambda phase: events.append((phase,))
                 intra.finish.side_effect = lambda: events.append(("local-finish",))
                 if inter_combine:
                     inter = Mock()
@@ -824,6 +834,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                         self.assertNotIn(("save", epoch), events)
                         self.assertIn(("forward-done", epoch), events)
                         self.assertNotIn(("saved-forward-done", epoch), events)
+                    completion = ("saved-forward-done" if save else "forward-done", epoch)
+                    rows = (2, 0, 1)[epoch]
+                    order = [("enqueue-reset", rows), ("inter-finish", epoch), completion,
+                             ("join-reset", rows), ("release-forward", epoch)]
+                    self.assertEqual(sorted(order, key=events.index), order)
                 self.assertEqual([event[1] for event in events if event[0] == "write-H"], list(saves))
                 for epoch, saved in reversed(pending):
                     gradients = tuple(object() for _ in range(4))
@@ -845,7 +860,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                 native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
                                 scatter_publication="threaded", native_returns=True, inter_combine=True,
                                 weighted_routes=True, down_output_reset="end-of-iteration", down_factory=self.down_factory,
-                                backward=True, training_driver=drive, native_training_control=True)
+                                backward=True, training_driver=drive, native_training_control=True, combine_per_group=True)
 
     def test_embedded_forward_only_retires_after_combine_and_closes_at_a_joined_boundary(self):
         from meon.control import CLOSE, FORWARD, SAVED_FORWARD
@@ -1091,12 +1106,14 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     events.append(("scatter", rows))
             clock = Mock()
             clock.elapsed_time.return_value = 1.0
+            reset_end = Mock()
+            reset_end.synchronize.side_effect = lambda: events.append(("join-reset", rows))
             reset_event = "tail-reset" if options.down_output_reset == "end-of-iteration" else "snapshot-down-rows"
             down = SimpleNamespace(
                 routes=rows, cpu_scatter=bool(rows), cpu_scatter_publication="threaded", combine=True, combine_rows=4,
                 route_weights=None, kernel_options=prepared_options,
                 output_reset_policy=options.down_output_reset, intra_node_combine=None, flops=2 * rows,
-                reset_start=clock, reset_end=clock, mapping_start=clock, gemm_start=clock, end=clock,
+                reset_start=clock, reset_end=reset_end, mapping_start=clock, gemm_start=clock, end=clock,
                 warmup=lambda: None, finish_iteration=lambda: events.append((reset_event, rows)),
                 configure_cpu_scatter=configure_scatter,
                 wait_cpu_scatter_ready=lambda epoch: events.append(("wait-scatter", epoch)),
@@ -1118,6 +1135,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     events.append(("combine", rows))
 
             down.launch = launch
+            def enqueue_reset(stream, producer_done, combine_done):
+                self.assertEqual(stream.cuda_stream, 43)
+                self.assertIs(producer_done, down.end)
+                self.assertIs(combine_done, down.intra_node_combine.inter_node_combine.end)
+                events.append(("enqueue-reset", rows))
+            down.enqueue_reset_after_combine = enqueue_reset
             return down
         return create
 
@@ -1325,6 +1348,53 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertNotIn(("iteration-done", failure), events)
                 self.assertNotIn(("inter-finish", failure), events)
             self.assertNotIn(("inter-run",), events)
+
+    def test_streamed_reset_brackets_transport_and_completion_for_each_writer(self):
+        rows = (2, 0, 1)
+        for check in (None, "check_rdma_return_token_results", "check_inter_node_combine",
+                      "check_return_token_results", "check_intra_node_combine", "check_projections"):
+            with self.subTest(check=check), patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported",
+                                                  return_value=None):
+                events, _ = self.run_worker(compute=True, scatter_publication="threaded", native_returns=True,
+                                            inter_combine=True, rows_per_epoch=rows, down_factory=self.down_factory,
+                                            combine_per_group=True, down_output_reset="end-of-iteration",
+                                            trace_return_tail=True, worker_check=check)
+                for epoch, count in enumerate(rows):
+                    begin = events.index(("down", count))
+                    end = events.index(("install", epoch + 1)) if epoch + 1 < len(rows) else events.index(("finish",))
+                    step = events[begin:end]
+                    order = [("inter-enqueue", epoch)]
+                    checked_compact = check in ("check_return_token_results", "check_intra_node_combine",
+                                                "check_projections")
+                    if not checked_compact:
+                        order.append(("enqueue-reset", count))
+                    order += [("mark", "meon/return_tail/python_wait"), ("mark", "meon/return_tail/python_resumed"),
+                              ("inter-finish", epoch), ("iteration-done", epoch)]
+                    if checked_compact:
+                        order.append(("intra-node-done", epoch))
+                        if check == "check_projections":
+                            order += [("check-projections", epoch), (f"projections-checked-{epoch}",)]
+                        order.append(("tail-reset", count))
+                    else:
+                        order.append(("join-reset", count))
+                    self.assertEqual(sorted(order, key=step.index), order)
+                    self.assertEqual(step.count(("enqueue-reset", count)), int(not checked_compact))
+                    self.assertEqual(step.count(("tail-reset", count)), int(checked_compact))
+                    self.assertEqual(step.count(("iteration-done", epoch)), 1)
+                    if check is None:
+                        self.assertNotIn(("intra-node-done", epoch), step)
+
+    def test_failure_after_reset_submission_drains_the_stream_before_shutdown(self):
+        for failure in ({"fail_receive_epoch": 1}, {"fail_done_epoch": 1}):
+            with self.subTest(failure=failure), patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported",
+                                                      return_value=None):
+                events, _ = self.run_worker(compute=True, scatter_publication="threaded", native_returns=True,
+                                            inter_combine=True, rows_per_epoch=(2, 1, 0), down_factory=self.down_factory,
+                                            combine_per_group=True, down_output_reset="end-of-iteration", **failure)
+                order = [("enqueue-reset", 1), ("abort-combines",), ("drain-reset",), ("shutdown",), ("close", False)]
+                self.assertEqual(sorted(order, key=events.index), order)
+                self.assertNotIn(("join-reset", 1), events)
+                self.assertNotIn(("install", 2), events)
 
     def test_inter_combine_failure_keeps_iteration_open_until_shutdown(self):
         with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):

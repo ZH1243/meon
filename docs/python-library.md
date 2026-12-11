@@ -269,6 +269,46 @@ env QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_ov
     -B -m unittest discover -s tests/python -q
 ```
 
+#### Checking end-of-iteration clearing
+
+Run the following in Bash on both Hopper nodes with their fabric settings. The examples' `--check` compares application-owned outputs and gradients with the dense reference, so it exercises early clearing. The worker options `--check-return-token-results`, `--check-intra-node-combine` and `--check-projections` need the compact rows and select the late clear. The H800 profile disables these worker checks.
+
+```bash
+launch=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
+        --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}")
+reset=(--inter-node-combine-per-group --down-output-reset=end-of-iteration)
+for example in run_forward2 run_meon2; do
+    "${launch[@]}" "examples/$example.py" "${reset[@]}" --check --num_iterations=3 \
+        --num_tokens=1024 --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
+    nsys profile --trace=cuda,nvtx --sample=none -o "reset-$example-node$NODE_RANK" \
+        "${launch[@]}" "examples/$example.py" "${reset[@]}" --trace-return-tail --num_iterations=5 || exit 1
+done
+```
+
+On a steady nonempty forward and backward, locate the compact zero fills on the reset stream. Their GPU execution starts after both the producer GEMM and final combine end. Compare the first fill with the last `meon/return_tail/send_cq` marker for the same rank and transport epoch to measure overlap with outstanding sends. On a saved forward, also compare the fill interval with `meon/control/forward_done`. The local reset-event wait completes before the API call returns. [Buffer ownership and completion](architecture.md#return-reduce-and-retire)
+
+Host verification used an Apple M1 Max on macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. The ordering tests exercised consecutive nonempty and empty routes, saved forwards replayed in reverse order, checks that read peer buffers and cancellation with a clear queued. The native suite passed 49 tests with eight skips, and the Python suite passed 256 with 18 skips. The dX, score-slot and three-layer dense-reference checks also passed on two local Gloo ranks. The two-node Hopper numerical checks and Nsight overlap measurement above remain outstanding.
+
+```bash
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+PYTHONPATH=tests/python "$py" -B -m unittest -q test_benchmark_routing_worker \
+    test_backward_activation test_delayed_backward test_cpu_scatter_publication
+"$py" -B -m unittest discover -s tests/python -q
+
+export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python
+gloo=(torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1)
+"${gloo[@]}" --master_port=29964 --rdzv_conf=timeout=15 --module unittest -q \
+    test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks
+"${gloo[@]}" --master_port=29965 --rdzv_conf=timeout=15 --module unittest -q \
+    test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
+"${gloo[@]}" --master_port=29966 --rdzv_conf=timeout=15 --module unittest -q \
+    test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
+```
+
 ### Profile the forward return tail on H800
 
 Use the updated checkout with the original workload and fabric settings on both hosts. Set `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. From the project root, set the following paths in both shells and rebuild once per distinct build directory.

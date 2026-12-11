@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 import weakref
 
 try:
@@ -217,7 +217,11 @@ class DelayedBackwardTests(unittest.TestCase):
                              output_storage=torch.empty(8, 2), pooled_index_storage=indices,
                              table_storage=wave_table)
         down = DownProjectionRunner.__new__(DownProjectionRunner)
-        down.up = up
+        down.up, down.torch = up, torch
+        down.output_reset_policy, down.combine, down.combine_rows = "end-of-iteration", True, 3
+        down.registered_outputs = [torch.empty(3, 4) for _ in range(2)]
+        clear = Mock()
+        down.reset_start, down.reset_end = clear.start, clear.done
         down._written_output_rows = None
         down.return_exchange = SimpleNamespace(rows_host=torch.empty(2, dtype=torch.long))
         down.intra_node_combine = Mock()
@@ -232,6 +236,7 @@ class DelayedBackwardTests(unittest.TestCase):
         down.packed_score_codes = codes
         buffer_pool = SavedForwardPool(meta, down, DownWaveGeometry(0, 2, 3, 1, 2), inverse, 3, 4) if reserve else None
         live = []
+        counts = ([1, 2], [0, 0], [2, 1])
         # Duplicate destinations in two original slots, gaps in the expert
         # boundaries, and three return groups sharing an N-tile stride.
         for layer, order in enumerate(([6, 2, 6], [], [4, 4, 1, 2])):
@@ -243,7 +248,7 @@ class DelayedBackwardTests(unittest.TestCase):
             up.weights = torch.full((3, 4, 3), layer + 1.).mT
             down.weights = torch.full((3, 2, 3), 10. + layer)
             down.routes = rows
-            down.return_exchange.rows_host.copy_(torch.tensor([int(bool(rows)), min(2, rows)]))
+            down.return_exchange.rows_host.copy_(torch.tensor(counts[layer]))
             inverse.copy_(torch.arange(14).reshape_as(inverse) + 14 * layer)
             x3.copy_(torch.arange(7).roll(layer))
             weights.copy_(torch.arange(8) + layer * 0.25)
@@ -252,7 +257,7 @@ class DelayedBackwardTests(unittest.TestCase):
             slots = torch.tensor([5, 1, 3] if rows == 3 else [2, 7, 0, 6][:rows], dtype=torch.long)
             codes[:rows] = (sources << 3) | slots
             down.packed_score_codes = codes[:rows]
-            compact = torch.tensor([1, 0, 1] if rows == 3 else [0, 0, 1, 0][:rows], dtype=torch.long)
+            compact = torch.tensor([1, 0, 0] if rows == 3 else [0, 1, 0, 0][:rows], dtype=torch.long)
             addresses[:rows, 0] = down.score_bases[sources] + 8 * compact
             addresses[:rows, 1] = 8 * down.return_exchange.rows_host[sources]
             wave_table.fill_(layer)
@@ -275,7 +280,7 @@ class DelayedBackwardTests(unittest.TestCase):
                 torch.testing.assert_close(replay.up.saved_h, (torch.arange(32).reshape_as(h)[:rows] + layer * 200).float())
                 self.assertIs(replay.up.weights, w1)
                 self.assertIs(replay.weights, w2)
-                self.assertEqual(replay.combine_valid_rows.tolist(), [int(bool(rows)), min(2, rows)])
+                self.assertEqual(replay.combine_valid_rows.tolist(), counts[layer])
                 expected_inverse = (torch.arange(14).reshape_as(inverse) + 14 * layer)[:, :min(2, rows)]
                 torch.testing.assert_close(replay.combine_output_to_input, expected_inverse)
                 self.assertEqual(saved.local_x3.tolist(), torch.arange(7).roll(layer)[2:5].tolist())
@@ -294,6 +299,19 @@ class DelayedBackwardTests(unittest.TestCase):
                 for row in range(rows):
                     expected_scores[sources[row], compact[row], slots[row]] = partials[row].sum()
                 torch.testing.assert_close(down.score_storage.scores, expected_scores)
+                for buf in replay.registered_outputs:
+                    buf.fill_(17)
+                producer, combined = object(), object()
+                clear.reset_mock()
+                with patch.object(torch.cuda, "stream", return_value=nullcontext()) as select:
+                    replay.enqueue_reset_after_combine(clear.stream, producer, combined)
+                select.assert_called_once_with(clear.stream)
+                self.assertEqual(clear.mock_calls, [call.stream.wait_event(producer), call.stream.wait_event(combined),
+                                                   call.start.record(), call.done.record()])
+                for buf, written in zip(replay.registered_outputs, counts[layer]):
+                    self.assertFalse(buf[:written].any())
+                    self.assertTrue((buf[written:] == 17).all())
+            self.assertEqual(down._written_output_rows, counts[layer])
         self.assertEqual(down.intra_node_combine.refresh_routes.call_count, 3)
         down.intra_node_combine.refresh_routes.side_effect = RuntimeError("failed route binding")
         with self.assertRaisesRegex(RuntimeError, "failed route binding"), live[0][0].replay(down):

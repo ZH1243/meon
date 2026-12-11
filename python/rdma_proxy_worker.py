@@ -842,8 +842,9 @@ def add_down_arguments(parser):
     parser.add_argument("--down-projection2", action="store_true")
     parser.add_argument(
         "--down-output-reset", choices=("before-down", "end-of-iteration"), default="before-down",
-        help="zero down outputs before down GEMM (default) or after all iteration consumers and checks. "
-             "Local GPU combine clears the written rows per source. Both placements include reset in pipeline timing.",
+        help="zero down outputs before down GEMM (default) or at the end of each pass. "
+             "With per-group inter-node combine, the compact clear can overlap RDMA sends when "
+             "return-copy, intra-node combine and projection checks are disabled.",
     )
     parser.add_argument(
         "--down-sm-count", type=int, default=None,
@@ -1717,23 +1718,35 @@ class DownProjectionRunner:
                 self.inputs.zero_up_output()
             self.reset_end.record()
 
-    def _completed_output_rows(self):
+    def _completed_output_rows(self, counts_ready):
         if not self.routes:
             return [0] * len(self.registered_outputs)
         if self.cpu_scatter_counts is not None:
             return self.cpu_scatter_counts.tolist()
         if self.return_exchange is not None:
-            # publish_counts queued this copy before recording end.
-            self.end.synchronize()
+            counts_ready.synchronize()
             return self.return_exchange.rows_host.tolist()
         return self.combine_valid_rows.tolist()
 
-    def finish_iteration(self):
-        """Save this writer's compact row counts and apply the configured tail reset."""
+    def _finish_output_writes(self, counts_ready):
         if self.combine:
-            self._written_output_rows = self._completed_output_rows()
+            self._written_output_rows = self._completed_output_rows(counts_ready)
         if self.output_reset_policy == "end-of-iteration":
             self.reset_outputs(self._written_output_rows)
+
+    def enqueue_reset_after_combine(self, stream, producer_done, combine_done):
+        """Both events belong to this call. Reverse RDMA reads the separate node sums."""
+        stream.wait_event(producer_done)
+        stream.wait_event(combine_done)
+        with self.torch.cuda.stream(stream):
+            # GPU scatter publishes the host counts before mapping_ready. The
+            # host can size the clears while the GPU is still running the GEMM.
+            self._finish_output_writes(self.intra_node_combine.mapping_ready)
+
+    def finish_iteration(self):
+        """Retire this writer synchronously when its reset was not submitted early."""
+        self._finish_output_writes(self.end)
+        if self.output_reset_policy == "end-of-iteration":
             self.reset_end.synchronize()
 
     def launch(self, wait_for_metadata=None, wait_for_wave_schedule=None, before_combine=None):
@@ -2555,6 +2568,7 @@ def proxy_iterations(
     benchmark_metadata = None
     success = False
     kernel_stream = None
+    reset_stream = None
     down = None
     backward = None
     down_schedule = None
@@ -2768,6 +2782,12 @@ def proxy_iterations(
                               flush=True)
                     down.intra_node_combine.inter_node_combine = InterNodeCombine(
                         down.intra_node_combine, down_options, defer_routes=first_reserved)
+                    # Return-copy validation imports peers' compact outputs.
+                    # Its enable flag is part of the local exchange signature.
+                    if (combine_per_group and down.output_reset_policy == "end-of-iteration"
+                            and not (down_options.check_return_token_results or down_options.check_intra_node_combine
+                                     or down_options.check_projections)):
+                        reset_stream = torch.cuda.Stream(device=cuda_device_id)
             if (not first_reserved and down_options.check_projections and down.route_weights is not None
                     and return_exchange is not None):
                 from projection_validation import configure_original_reference
@@ -3042,7 +3062,7 @@ def proxy_iterations(
                     backward_call("activate_saved_forward", call.generation)
                     backward.run(call.generation, kernel_stream, down, coordinator, backward_call,
                                  validate=down_options.check_projections, grad_output=call.grad_output,
-                                 outputs=call.outputs, saved=call.saved)
+                                 outputs=call.outputs, saved=call.saved, reset_stream=reset_stream)
                     result = call.outputs
                     outstanding -= 1
                     del call
@@ -3225,7 +3245,10 @@ def proxy_iterations(
                 if prebind_combine_output and kernel_error is None:
                     combine_output = combine.inter_node_combine.prepare_output(combine_output)
                 if combine_per_group and kernel_error is None:
-                    combine.inter_node_combine.enqueue(local_finished=combine.finished, output=combine_output)
+                    inter = combine.inter_node_combine
+                    inter.enqueue(local_finished=combine.finished, output=combine_output)
+                    if reset_stream is not None:
+                        down.enqueue_reset_after_combine(reset_stream, down.end, inter.end)
             finally:
                 # The coordinator owns transport even if output binding or early submission fails.
                 log_startup("waiting for proxy result")
@@ -3280,9 +3303,8 @@ def proxy_iterations(
                 # Snapshot the completed writer before the next route can publish
                 # new counts into the same host tensor. Its clear stays before down.
                 down.finish_iteration()
-            # Snapshot existing completion joins before projection validation;
-            # append the optional tail reset separately without hiding its cost.
-            # Return/combine check flags must also be disabled for performance runs.
+            # Exclude projection validation from pipeline timing. Add the
+            # remaining reset and join time below, even on the final call.
             if benchmark_metadata is not None and routing_stats is None:
                 # Empty and inactive split routes finish their ordinary payload before reporting.
                 routing_stats = format_split_stats() if early_metadata and refresh_route else benchmark_metadata.last_stats
@@ -3296,14 +3318,15 @@ def proxy_iterations(
                     return_exchange.control.gather(f"projections-checked-{iteration}")
                 print(f"Projection numerical checks passed: iteration={iteration}", flush=True)
             if down is not None and down.output_reset_policy == "end-of-iteration":
-                # All local/remote readers and validation barriers above must
-                # precede reuse. Order any check work on the Python stream too.
-                # Keep projection validation outside pipeline timing, but include
-                # the tail reset and its completion even on the final iteration.
                 reset_started_ns = time.perf_counter_ns()
-                kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
-                with torch.cuda.stream(kernel_stream):
-                    down.finish_iteration()
+                if reset_stream is not None:
+                    # Transport and the completion barrier could overlap this clear.
+                    down.reset_end.synchronize()
+                else:
+                    # Local and peer validation may have read the compact outputs.
+                    kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
+                    with torch.cuda.stream(kernel_stream):
+                        down.finish_iteration()
                 pipeline_ms += (time.perf_counter_ns() - reset_started_ns) / 1e6
             if up_trace is not None:
                 live_extents = extents if dynamic else (
@@ -3344,7 +3367,7 @@ def proxy_iterations(
             elif backward is not None:
                 backward_ms, dw2_ms, dw1_ms, dx_gemm_ms, dx_combine_ms = backward.run(
                     iteration, kernel_stream, down, coordinator, backward_call,
-                    validate=down_options.check_projections)
+                    validate=down_options.check_projections, reset_stream=reset_stream)
                 if report_timings:
                     print(f"Backward dispatch + Down-proj act grad: node={node_rank} gpu={local_gpu_index} "
                           f"iteration={iteration} routes={down.routes} elapsed_ms={backward_ms:.3f}", flush=True)
@@ -3454,28 +3477,31 @@ def proxy_iterations(
         if not success and start_barrier is not None:
             start_barrier.abort()
         try:
-            if early_up_iteration is not None:
-                cancel_polling_up(early_up_iteration)
-        finally:
-            if down is not None and down.intra_node_combine is not None:
-                down.intra_node_combine.abort()
-        # Keep borrowed inputs, scatter destinations, and any mapped host flag
-        # alive until the last possible kernel write, including launch failures.
-        if kernel_stream is not None:
             try:
-                kernel_stream.synchronize()
-            except Exception as error:
-                print(f"compute stream cleanup failed: {error}", file=sys.stderr, flush=True)
-        if coordinator is not None:
-            coordinator.shutdown(wait=True)
-        try:
-            shutdown_embedded_proxy(library, handle, device_buffers, initialized, success, return_exchange,
-                                    benchmark_metadata)
+                if early_up_iteration is not None:
+                    cancel_polling_up(early_up_iteration)
+            finally:
+                if down is not None and down.intra_node_combine is not None:
+                    down.intra_node_combine.abort()
         finally:
-            # A setup or runtime exception can keep this generator frame alive.
-            # Drop the slot pool after the stream joins and native shutdown.
-            if backward is not None:
-                backward.saved_forward_pool = None
+            # Cancel polling consumers before draining either stream. A partial
+            # clear can lack its end record, including one issued during replay.
+            for name, stream in (("compute", kernel_stream), ("reset", reset_stream if not success else None)):
+                if stream is not None:
+                    try:
+                        stream.synchronize()
+                    except Exception as error:
+                        print(f"{name} stream cleanup failed: {error}", file=sys.stderr, flush=True)
+            if coordinator is not None:
+                coordinator.shutdown(wait=True)
+            try:
+                shutdown_embedded_proxy(library, handle, device_buffers, initialized, success, return_exchange,
+                                        benchmark_metadata)
+            finally:
+                # A setup or runtime exception can keep this generator frame alive.
+                # Drop the slot pool after the stream joins and native shutdown.
+                if backward is not None:
+                    backward.saved_forward_pool = None
 
 
 def worker_parser(parser_class=argparse.ArgumentParser):

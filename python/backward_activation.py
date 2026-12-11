@@ -223,7 +223,7 @@ class BackwardActivation:
                     slot.in_use = False
 
     def run(self, iteration, stream, down, coordinator, native_call, *, validate, grad_output=None, outputs=None,
-            saved=None):
+            saved=None, reset_stream=None):
         from benchmark_metadata_backend import _generation_seed
 
         torch = self.torch
@@ -271,7 +271,8 @@ class BackwardActivation:
                 self.weight_grads.launch(up, down, packed_x, self.dh, self.weighted_a)
                 with torch.cuda.nvtx.range("meon/backward/up_act_grad_combine"):
                     dx_times = self.input_grad.run(iteration, stream, down, self.dh, native_call,
-                                                   scores=ds if grad_output is not None else None)
+                                                   scores=ds if grad_output is not None else None,
+                                                   reset_stream=reset_stream)
                 if validate:
                     source_orders = check_gradient_payload(torch, self.metadata, up, self.send,
                                                            saved.validation[3] if saved is not None else None)
@@ -290,7 +291,9 @@ class BackwardActivation:
                     self.input_grad.output = self.weight_grads.dw1 = self.weight_grads.dw2 = None
                 stream.synchronize()
             native_call("complete_iteration", iteration)
-            # iteration_done retired all peer GPU reads, including optional checks.
-            # The next forward scatter-add reuses these same compact destinations.
-            down.finish_iteration()
+            if reset_stream is not None:
+                down.reset_end.synchronize()
+            else:
+                # iteration_done retired peer reads, including compact-buffer checks.
+                down.finish_iteration()
             return (elapsed_ms, *self.weight_grads.elapsed_ms(), *dx_times)

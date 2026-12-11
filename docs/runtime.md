@@ -1675,19 +1675,26 @@ ready for additive stores, even across an empty iteration.
 `--down-output-reset=before-down` (the default) clears the previous writer's
 prefixes between up and down on the compute stream. The worker saves the counts
 before a routing refresh can overwrite them. With
-`--down-output-reset=end-of-iteration`, the worker clears the current writer's
-prefixes after return copies, local and inter-node combine, reader barriers and
-enabled numerical checks. The tail policy also clears warmup's synthetic writes
-before the first measured iteration and performs the final iteration's reset.
+`--down-output-reset=end-of-iteration`, each call clears its own writer's
+prefixes, including on the final iteration. Warmup clears its synthetic writes
+before the first measured iteration.
 Threaded CPU scatter already publishes the counts on the host. GPU scatter with
 returns reuses the host copy made for returns. GPU scatter without returns
 reads the per-source count vector after down completes.
 
+With per-group inter-node combine, a separate stream clears those prefixes after
+the producer GEMM and final combine finish. Forward and backward can both overlap
+the clears with outstanding sends of node sums and with the completion barrier.
+Saved-route backward uses the per-source counts captured by that forward.
+`--check-return-token-results`, `--check-intra-node-combine`, or
+`--check-projections` keeps the clear after compact-buffer validation, including
+peer reads. Whole-return combine also keeps its existing tail clear.
+
 Both placements are Python worker settings for `--down-projection2`. The tail
-policy waits for its reset event before the next iteration.
-`reset_ms` measures the clears on the compute stream.
-`up_plus_down_ms` and complete pipeline time include them. Projection checks
-run outside pipeline timing.
+policy joins the reset event before the pass returns. `reset_ms` measures the
+clear on its CUDA stream and `up_plus_down_ms` includes that duration in its
+sum of stages. Complete pipeline time counts overlapped work once and excludes
+projection validation.
 
 For remote validation, first run the existing command with
 `--down-output-reset=end-of-iteration --check-projections` for at least three

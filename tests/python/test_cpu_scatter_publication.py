@@ -125,23 +125,30 @@ class MetadataSlabTests(unittest.TestCase):
     def test_tail_reset_uses_per_source_physical_prefixes(self):
         torch = self.torch
         counts = torch.tensor([0, 1, 4, 5])
-        for source in ("cpu_scatter", "return_copy", "device_counts"):
+        for source in ("cpu_scatter", "return_copy", "return_copy_with_combine", "device_counts"):
             with self.subTest(source=source):
                 down = worker.DownProjectionRunner.__new__(worker.DownProjectionRunner)
                 down.combine, down.routes, down.combine_rows = True, 20, 5
-                down.up = SimpleNamespace(torch=torch)
+                down.torch, down.up = torch, SimpleNamespace(torch=torch)
                 down.registered_outputs = [torch.full((2, 20), 17.) for _ in range(4)]
                 down.cpu_scatter_counts = counts if source == "cpu_scatter" else None
                 down.return_exchange = SimpleNamespace(rows_host=counts) if source != "device_counts" else None
+                down.intra_node_combine = mock.Mock() if source == "return_copy_with_combine" else None
                 down.combine_valid_rows = counts if source == "device_counts" else None
                 down.output_reset_policy = "end-of-iteration"
                 down.reset_start, down.reset_end, down.end = mock.Mock(), mock.Mock(), mock.Mock()
-                down.finish_iteration()
+                if source == "return_copy_with_combine":
+                    with mock.patch.object(torch.cuda, "stream", return_value=nullcontext()):
+                        down.enqueue_reset_after_combine(mock.Mock(), down.end, mock.Mock())
+                    down.intra_node_combine.mapping_ready.synchronize.assert_called_once_with()
+                    down.reset_end.synchronize.assert_not_called()
+                else:
+                    down.finish_iteration()
+                    down.reset_end.synchronize.assert_called_once_with()
                 for buf, rows in zip(down.registered_outputs, counts.tolist()):
                     self.assertFalse(buf.view(-1)[:rows * 8].any())
                     self.assertTrue((buf.view(-1)[rows * 8:] == 17).all())
                 self.assertEqual(down.end.synchronize.call_count, int(source == "return_copy"))
-                down.reset_end.synchronize.assert_called_once_with()
 
     def test_async_lookup_publishes_host_counts_to_return_owner(self):
         torch = self.torch

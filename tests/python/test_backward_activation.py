@@ -290,7 +290,9 @@ class BackwardActivationTests(unittest.TestCase):
             started, computed = threading.Event(), threading.Event()
             staged.copy_(x + epoch)
             expected_x = staged.index_select(0, indices[:entries])
-            down = SimpleNamespace(routes=entries, finish_iteration=lambda: observed.append("clear"))
+            clear_stream = object() if epoch else None
+            down = SimpleNamespace(routes=entries, finish_iteration=lambda: observed.append("clear"),
+                                   reset_end=SimpleNamespace(synchronize=lambda: observed.append("join clear")))
             observed = []
             def compute():
                 self.assertTrue(started.wait(2))
@@ -316,20 +318,26 @@ class BackwardActivationTests(unittest.TestCase):
                 self.assertTrue(torch.equal(up.x_pool, send.flip([0])))
                 observed.append("weight_gradients")
             model.weight_grads.launch.side_effect = weights
-            def input_grad(iteration, stream, down, dh, call, *, scores=None):
+            def input_grad(iteration, stream, down, dh, call, *, scores=None, reset_stream=None):
                 self.assertIsNone(scores)
+                self.assertIs(reset_stream, clear_stream)
                 self.assertEqual(observed[-1], "weight_gradients")
                 call("start_backward_returns", iteration)
+                if reset_stream is not None:
+                    observed.append("enqueue clear")
                 call("finish_backward_returns", iteration)
                 return 1., 2.
             model.input_grad.run.side_effect = input_grad
             model.bind = lambda down: (entries, compute if entries else None)
             with ThreadPoolExecutor(max_workers=1) as coordinator:
-                _, *times = model.run(epoch, stream, down, coordinator, native, validate=False)
+                _, *times = model.run(epoch, stream, down, coordinator, native, validate=False, reset_stream=clear_stream)
             self.assertEqual(times, [0.25, 0.5, 1., 2.])
-            self.assertEqual(observed, ["prepare_backward", "run_backward_payload", "dispatch_done",
-                                        "weight_gradients", "start_backward_returns", "finish_backward_returns",
-                                        "complete_iteration", "clear"])
+            expected = ["prepare_backward", "run_backward_payload", "dispatch_done", "weight_gradients",
+                        "start_backward_returns"]
+            if clear_stream is not None:
+                expected.append("enqueue clear")
+            self.assertEqual(observed, expected + ["finish_backward_returns", "complete_iteration",
+                                                   "join clear" if clear_stream is not None else "clear"])
             if last is not None:
                 self.assertFalse(torch.equal(staged, last))
             last = staged.clone()
@@ -343,7 +351,7 @@ class BackwardActivationTests(unittest.TestCase):
                 if phase == failure:
                     raise RuntimeError(phase)
             model.weight_grads.launch.side_effect = lambda *args: fail_at("weight_gradients")
-            def input_stage(*args, scores=None):
+            def input_stage(*args, scores=None, reset_stream=None):
                 fail_at("finish_backward_returns")
                 return 1., 2.
             model.input_grad.run.side_effect = input_stage
@@ -362,7 +370,8 @@ class BackwardActivationTests(unittest.TestCase):
         stream, dh = object(), object()
         combine = calls.combine
         combine.inter_node_combine.per_group = False
-        down = SimpleNamespace(intra_node_combine=combine, return_exchange=calls.exchange)
+        down = SimpleNamespace(intra_node_combine=combine, return_exchange=calls.exchange,
+                               enqueue_reset_after_combine=calls.enqueue_clear)
         down.return_exchange.needs_return_counts = True
         def native(phase, iteration):
             getattr(calls, phase)(iteration)
@@ -388,13 +397,23 @@ class BackwardActivationTests(unittest.TestCase):
             calls.reset_mock()
             calls.finish_backward_returns.side_effect = None
             combine.inter_node_combine.per_group = True
-            stage.run(9, stream, down, dh, native, scores=scores)
+            clear_stream = object()
+            stage.run(9, stream, down, dh, native, scores=scores, reset_stream=clear_stream)
             names = [c[0] for c in calls.mock_calls]
-            order = ["combine.launch", "combine.inter_node_combine.enqueue", "finish_backward_returns",
+            order = ["gemm_done.record", "combine.launch", "combine.inter_node_combine.enqueue",
+                     "enqueue_clear", "finish_backward_returns",
                      "combine.inter_node_combine.finish", "combine.finish"]
             self.assertEqual(sorted(order, key=names.index), order)
+            calls.enqueue_clear.assert_called_once_with(clear_stream, stage.gemm_done, combine.inter_node_combine.end)
             combine.inter_node_combine.enqueue.assert_called_once_with(
                 local_finished=combine.finished, output=stage.output, scores=scores)
+            calls.reset_mock()
+            calls.finish_backward_returns.side_effect = RuntimeError("RDMA send failure")
+            with self.assertRaisesRegex(RuntimeError, "RDMA send failure"):
+                stage.run(10, stream, down, dh, native, reset_stream=clear_stream)
+            names = [c[0] for c in calls.mock_calls]
+            self.assertLess(names.index("enqueue_clear"), names.index("combine.abort"))
+            combine.inter_node_combine.finish.assert_not_called()
 
     def test_input_gradient_binds_current_wave_and_scatter_storage(self):
         from rdma_proxy_worker import DownProjectionRunner

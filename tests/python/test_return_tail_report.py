@@ -44,6 +44,7 @@ class ReturnTailReportTests(unittest.TestCase):
                            (coordinator, epoch, (base + 21) * 1000))
             rows = {(r["gpu"], r["layer"]): r for r in db.execute(REPORT)}
         self.assertEqual(set(rows), {(0, 1), (4, 1), (0, 2)})
+        self.assertEqual([r["forward_layer_us"] for r in rows.values()], [90, 90, 90])
         for gpu, handoff in ((0, 6), (4, 2)):
             r = rows[gpu, 1]
             self.assertEqual((r["epoch"], r["recv_qps"], r["send_qps"]), (0, 2, 2))

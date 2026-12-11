@@ -76,6 +76,7 @@ All stage, check and trace switches below default to off for a direct invocation
 | `--rdma-return-token-results`, `--rdma-return-chunk-bytes` | Reverse RDMA from intra-node N-tile-major, ready-publishing output. Requires multiple nodes. Default chunk 1,048,576 bytes, valid range 1 through 2³²−1. |
 | `--trace-return-tail` | Record the final reverse-RDMA send and receive CQ markers per QP, coordinator observation, receive visibility and the forward Python handoff in NVTX. Requires RDMA returns. Off by default. [Two-node capture and report](python-library.md#profile-the-forward-return-tail-on-h800) |
 | `--inter-node-combine`, `--inter-node-combine-ctas` | Produce a contiguous output in original token order. Requires tiled intra-node combine, plus reverse RDMA on multi-node runs. An explicit positive CTA count requires this stage. Default uses the device SM count. |
+| `--prebind-combine-output` | Prepare the forward output's CuTe launch argument before the main thread joins the native payload. Requires inter-node combine. Off by default. [H800 comparison](python-library.md#compare-early-output-preparation-on-h800) |
 | `--check-projections`, `--check-return-token-results`, `--check-intra-node-combine`, `--check-rdma-return-token-results`, `--check-inter-node-combine` | Each requires its corresponding stage. Checks run every iteration. Projection validation is outside reported pipeline timing. Other enabled checks can affect that timing. |
 
 ## Routing, forwarding and readiness

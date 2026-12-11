@@ -252,17 +252,20 @@ export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
 cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared -j4
 ```
 
-Start the following capture in both shells. GPU 0 supplies the 10 kHz link counters. CUDA and NVTX record all eight local workers, including GPU 4.
+Start the following capture in both shells. GPU 0 supplies the 10 kHz link counters. CUDA and NVTX record all eight local workers, including GPU 4. The command disables CPU sampling and context-switch tracing separately to match the original node 0 capture.
 
 ```bash
 stem="meon-return-tail-node${NODE_RANK:?}"
-nsys profile --trace=cuda,nvtx --sample=none --gpu-metrics-devices=0 --gpu-metrics-frequency=10000 -o "$stem" \
+nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
+    --gpu-metrics-devices=0 --gpu-metrics-frequency=10000 -o "$stem" \
     torchrun --nnodes=2 --nproc_per_node=8 --node_rank="$NODE_RANK" \
     --master_addr="${MASTER_ADDR:?}" --master_port="${MASTER_PORT:-29500}" \
     examples/run_forward2.py --mode=forward-only --trace-return-tail
 nsys export --type=sqlite --output="$stem.sqlite" "$stem.nsys-rep"
 sqlite3 -header -csv "$stem.sqlite" < scripts/return_tail.sql > "$stem.csv"
 ```
+
+To measure on-CPU and off-CPU time between Python resuming and the CUDA launch, use an instrumented report that recorded CPU context switches. Check the corresponding full export with `sqlite3 -readonly "$stem.sqlite" '.tables SCHED_EVENTS'`. If it prints `SCHED_EVENTS`, use that export for the scheduling query. If a new capture is needed, use `--cpuctxsw=process-tree`, keep `--sample=none`, and use a fresh stem such as `meon-return-tail-sched-node${NODE_RANK}` for both capture and export. This records scheduling for the torchrun workers. The CUDA and NVTX timing query above works with either capture setting. [Nsight Systems profiling options](https://docs.nvidia.com/nsight-systems/UserGuide/)
 
 The `meon/return_tail/` NVTX marks follow the completion of one forward. Each CQ poller emits `recv_cq/peerN/qpQ` and `send_cq/peerN/qpQ` when it processes the final group marker for that peer and QP, before publishing its completion count. Empty groups use the same markers. The native NVTX payload is the zero-based return epoch. In this example, epochs 0–2 are the first three-layer step and epochs 3–14 are the twelve warmed-up forwards.
 
@@ -272,7 +275,36 @@ Expect 120 rows in each host's CSV and eight send and eight receive CQ marks per
 
 - `send_after_recv_and_local_us` measures how long the last outgoing CQ mark trails both the last incoming CQ mark and the local combine kernel. It bounds the potential gain from moving the outgoing wait, before accounting for receive visibility.
 - `last_cq_to_combine_us` spans the last CQ mark to the inter-node combine kernel start. Within it, `last_cq_to_observed_us` measures how long the coordinator took to observe all completions. `coordinator_late_entry_us` is the portion of that interval spent before it entered the final RDMA wait.
-- `visibility_us` includes the GPU ordering query and any flush. After native completion, `main_late_wait_us` accounts for the main thread reaching the future after the coordinator returned. `future_handoff_us` measures the time from when both threads reached the handoff to when the main thread resumed. The final two columns separate Python-to-launch time from CUDA launch-to-kernel time.
+- `visibility_us` includes the GPU ordering query and any flush. After native completion, `main_late_wait_us` accounts for the main thread reaching the future after the coordinator returned. `future_handoff_us` measures the time from when both threads reached the handoff to when the main thread resumed. `resumed_to_launch_api_us` ends at CUDA launch API entry. `launch_api_to_gpu_us` spans that entry to kernel start.
+- `forward_layer_us` measures the entire `meon/forward/layerN` host range around one `forward_pass`. The last budgeted call also tears down the session.
+
+### Compare early output preparation on H800
+
+With `--prebind-combine-output`, the main thread validates this forward's output tensor and builds its CuTe launch descriptor after submitting down and local combine, while the native coordinator can still be completing returns. Once the payload future reports receive visibility, the combine stream waits on this forward's local producer event and the usual CuTe launcher submits the kernel with the prepared output and cached stream handle. Each call keeps its own tensor and descriptor through GPU completion. [CuTe tensor descriptor implementation](https://github.com/NVIDIA/cutlass/blob/v4.7.0/python/CuTeDSL/cutlass/cute/runtime.py#L392-L399)
+
+Use the existing `--cpuctxsw=process-tree` SQLite export as the baseline if it used the same workload, worker options and profiler settings. Apply the Python and report changes on both nodes. The native library from the return-tail capture already supports this experiment. From the project root, run the following in Bash on both hosts with the same fabric environment as the baseline. Set `BASELINE_STEM` to the actual baseline export's path without the `.sqlite` suffix and choose a fresh stem for the treatment.
+
+```bash
+export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
+combine_bench=(torchrun --nnodes=2 --nproc_per_node=8 --node_rank="${NODE_RANK:?}"
+    --master_addr="${MASTER_ADDR:?}" --master_port="${MASTER_PORT:-29500}"
+    examples/run_forward2.py --mode=forward-only)
+baseline=${BASELINE_STEM:-meon-return-tail-node${NODE_RANK}}
+stem="meon-return-tail-prebound-node${NODE_RANK}"
+
+"${combine_bench[@]}" --prebind-combine-output --check --num_iterations=3 --num_tokens=1024 \
+    --top_k=8 --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
+
+nsys profile -s none --cpuctxsw=process-tree --trace=cuda,nvtx,cudnn,cublas \
+    --gpu-metrics-devices=0 --gpu-metrics-frequency=10000 --wait=all -o "$stem" \
+    "${combine_bench[@]}" --trace-return-tail --prebind-combine-output || exit 1
+nsys export --type=sqlite --output="$stem.sqlite" "$stem.nsys-rep" || exit 1
+for run in "$baseline" "$stem"; do
+    sqlite3 -readonly -header -csv "$run.sqlite" < scripts/return_tail.sql > "$run.compare.csv" || exit 1
+done
+```
+
+Compare the same GPU and epoch on each host. Use epochs 3–14 for the launch and return-tail metrics. A reduction in `resumed_to_launch_api_us` shows how much work preparation moved out of the launch interval. Check `main_late_wait_us` for work that extended past coordinator completion and `last_cq_to_combine_us` for the resulting change in the return tail. For steady-state layer latency, compare `forward_layer_us` on epochs 3–13, taking the slowest of the 16 ranks per epoch. If the layer-time difference is small compared with run-to-run variation, repeat the two variants in reverse order.
 
 ## Three-layer training on H800
 
@@ -349,6 +381,17 @@ done
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Early combine output preparation on the Mac
+
+On an Apple M1 Max with Python 3.9.12 and the Debug native mock build, the full Python suite passed 252 tests and skipped 17. The native suite passed 49 tests and skipped eight CUDA tests. The worker tests cover per-call destinations, local event and future ordering, zero rows, and cleanup after output preparation fails. The updated SQL also reproduced all previous columns for the 120 layer ranges in the original node 0 H800 SQLite export. The two-node numerical check and timing comparison require the updated Python code on the H800 hosts. [Hardware commands](#compare-early-output-preparation-on-h800)
+
+```bash
+env QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap \
+    OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 \
+    /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+ctest --test-dir build/mock --output-on-failure
+```
 
 ### Forward return tracing on the Mac
 

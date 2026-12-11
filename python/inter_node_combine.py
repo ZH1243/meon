@@ -1,5 +1,11 @@
 """Post-RDMA node reduction, writing directly in original source-token order."""
 import ctypes
+from typing import NamedTuple
+
+
+class _PreparedOutput(NamedTuple):
+    tensor: object
+    arguments: tuple
 
 
 def inverse_token_rows(token_lists, num_tokens):
@@ -85,6 +91,7 @@ class TokenOrderCombine:
                                          dtype=torch.int32, device=first.device)
         self.buffers = tuple(inputs[i].view(-1) for i in active) if capacity_buffers is None else tuple(capacity_buffers)
         if num_tokens:
+            self.launch_stream = cuda.CUstream(self.stream.cuda_stream)
             self.arguments = (
                 tuple(from_dlpack(b, assumed_align=16) for b in self.buffers) if active else None,
                 from_dlpack(self.rows), from_dlpack(self.output, assumed_align=16), None,
@@ -106,12 +113,31 @@ class TokenOrderCombine:
             if score_buffers is not None:
                 self.score_buffers = tuple(from_dlpack(score_buffers[i]) for i in active)
                 prototype = torch.empty((num_tokens, 8), device=first.device, dtype=torch.float32)
-                self.score_compiled = cute.compile(kernel, *self.arguments, cuda.CUstream(self.stream.cuda_stream),
+                self.score_compiled = cute.compile(kernel, *self.arguments, self.launch_stream,
                                                    self.score_buffers, (from_dlpack(prototype),))
-            self.compiled = cute.compile(kernel, *self.arguments,
-                                         cuda.CUstream(self.stream.cuda_stream))
+            self.compiled = cute.compile(kernel, *self.arguments, self.launch_stream)
         # Setup uploads must precede the first launch on the private stream.
         torch.cuda.synchronize(first.device)
+
+    def _output_arguments(self, output):
+        if output is None:
+            return self.arguments
+        from cutlass.cute.runtime import from_dlpack
+        if (output.shape != self.output.shape or output.dtype != self.output.dtype
+                or output.device != self.output.device or not output.is_contiguous()
+                or output.data_ptr() % 16):
+            raise ValueError("token-order combine output must match its compiled row-major layout")
+        buffers, rows, _, addresses = self.arguments
+        return buffers, rows, from_dlpack(output, assumed_align=16), addresses
+
+    def prepare_output(self, output):
+        """Prepare this call's destination on the host before waiting for the incoming data."""
+        if self.compiled is None:
+            return output
+        arguments = self._output_arguments(output)
+        # CuTe constructs and caches the host launch descriptor on the first JIT argument request.
+        arguments[2].__c_pointers__()
+        return _PreparedOutput(output, arguments)
 
     def run(self, *, local_finished=None, output=None, scores=None):
         """Native returns must be visible. Order local output reads after its producer."""
@@ -120,16 +146,12 @@ class TokenOrderCombine:
         self.start.record(self.stream)
         try:
             if self.compiled is not None:
-                arguments = self.arguments
-                if output is not None:
-                    from cutlass.cute.runtime import from_dlpack
-                    if (output.shape != self.output.shape or output.dtype != self.output.dtype
-                            or output.device != self.output.device or not output.is_contiguous()
-                            or output.data_ptr() % 16):
-                        raise ValueError("token-order combine output must match its compiled row-major layout")
-                    buffers, rows, _, addresses = arguments
-                    arguments = buffers, rows, from_dlpack(output, assumed_align=16), addresses
-                stream = self.cuda.CUstream(self.stream.cuda_stream)
+                if isinstance(output, _PreparedOutput):
+                    output, arguments = output
+                    stream = self.launch_stream
+                else:
+                    arguments = self._output_arguments(output)
+                    stream = self.cuda.CUstream(self.stream.cuda_stream)
                 if scores is None:
                     self.compiled(*arguments, stream)
                 else:

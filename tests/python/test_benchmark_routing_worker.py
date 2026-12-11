@@ -139,7 +139,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
                    benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False,
                    first_reserved=False, ready_replay=False, fail_scatter_reservation=False, training_driver=None,
-                   native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False):
+                   native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False,
+                   prebind_combine_output=False, fail_prebind_epoch=None):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -539,7 +540,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   down_gather_table=True, down_gather_table_expert_waves=True,
                                   down_gather_table_publish_ready=True, return_token_results=native_returns,
                                   intra_node_combine=native_returns, inter_node_combine=inter_combine,
-                                  trace_return_tail=trace_return_tail,
+                                  trace_return_tail=trace_return_tail, prebind_combine_output=prebind_combine_output,
                                   return_token_timeout=2, down_output_reset=down_output_reset,
                                   check_return_token_results=need_counts, check_intra_node_combine=False,
                                   check_rdma_return_token_results=False, check_inter_node_combine=False,
@@ -606,8 +607,17 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 intra.finish.side_effect = lambda: events.append(("local-finish",))
                 if inter_combine:
                     inter = Mock()
+                    def prepare_output(output):
+                        events.append(("prepare-output", epoch_installed, output))
+                        if epoch_installed == fail_prebind_epoch:
+                            raise ValueError("injected output preparation failure")
+                        return ("prepared-output", output)
+                    inter.prepare_output.side_effect = prepare_output
                     def run_inter(*, local_finished, output=None):
                         self.assertIs(local_finished, intra.finished)
+                        if prebind_combine_output:
+                            tag, output = output
+                            self.assertEqual(tag, "prepared-output")
                         if training_driver:
                             events.append(("forward-output", output))
                         events.append(("inter-run",))
@@ -664,6 +674,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected stats conversion failure"))
             if fail_inter_epoch is not None:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected inter-node combine stream failure"))
+            if fail_prebind_epoch is not None:
+                stack.enter_context(self.assertRaisesRegex(ValueError, "injected output preparation failure"))
             if fail_done_epoch is not None:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected iteration_done failure"))
             if fail_scatter_reservation:
@@ -839,8 +851,14 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     result = engine.send(call)
                 self.assertEqual(result, (call.output, None))
                 current = events[start:]
-                ordered = [("weights", call.w1), ("install", epoch), ("forward-output", call.output),
-                           ("inter-gpu-finished",), ("iteration-done", epoch), ("retire", epoch)]
+                ordered = [("weights", call.w1), ("install", epoch), ("arm-maps", epoch)]
+                if prebind:
+                    ordered.append(("prepare-output", epoch, call.output))
+                else:
+                    self.assertFalse(any(e[0] == "prepare-output" for e in current))
+                ordered += [("mark", "meon/return_tail/python_wait"), ("mark", "meon/return_tail/python_resumed"),
+                            ("forward-output", call.output), ("inter-gpu-finished",),
+                            ("iteration-done", epoch), ("retire", epoch)]
                 positions = [current.index(event) for event in ordered]
                 self.assertEqual(positions, sorted(positions))
             self.assertIn(("close", True), events)
@@ -859,9 +877,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             self.assertLess(events.index(("close", True)), events.index(("destroy",)))
 
         waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
-        for driver, capable, mode in ((drive, True, "auto"), (close_early, True, "auto"),
-                                      (drive, True, "gloo"), (drive, False, "auto")):
-            with self.subTest(driver=driver, capable=capable, mode=mode), \
+        for driver, capable, mode, prebind in ((drive, True, "auto", False), (drive, True, "auto", True),
+                                               (close_early, True, "auto", True), (drive, True, "gloo", False),
+                                               (drive, False, "auto", False)):
+            with self.subTest(driver=driver, capable=capable, mode=mode, prebind=prebind), \
                     patch.dict(os.environ, MEON_TRAINING_CONTROL=mode), \
                     patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=waves):
                 events, report = self.run_worker(
@@ -869,7 +888,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
                     scatter_publication="threaded", native_returns=True, inter_combine=True,
                     weighted_routes=True, down_output_reset="end-of-iteration", down_factory=self.down_factory,
-                    training_driver=driver, native_training_control=capable)
+                    training_driver=driver, native_training_control=capable, trace_return_tail=True,
+                    prebind_combine_output=prebind)
                 ballots = [e[1:] for e in events if e[0] == "call-vote"]
                 if capable and mode == "auto":
                     self.assertIn("meon training_control=native_tcp_shm", report)
@@ -1276,6 +1296,21 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         self.assertNotIn(("intra-node-done", 1), events)
         self.assertNotIn(("prepare", 2), events)
         self.assertIn(("close", False), events)
+
+    def test_output_preparation_failure_joins_the_payload_before_cleanup(self):
+        with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):
+            events, _ = self.run_worker(compute=True, scatter_publication="threaded", native_returns=True,
+                                        inter_combine=True, rows_per_epoch=(1, 0, 2), down_factory=self.down_factory,
+                                        trace_return_tail=True, prebind_combine_output=True, fail_prebind_epoch=1)
+        step = events[events.index(("iteration-done", 0)) + 1:]
+        waited = step.index(("mark", "meon/return_tail/python_wait"))
+        resumed = step.index(("mark", "meon/return_tail/python_resumed"))
+        self.assertLess(step.index(("prepare-output", 1, None)), waited)
+        self.assertLess(max(waited, step.index(("payload-ready", 1))), resumed)
+        self.assertLess(resumed, step.index(("close", False)))
+        self.assertNotIn(("inter-run",), step)
+        self.assertNotIn(("iteration-done", 1), step)
+        self.assertNotIn(("prepare", 2), step)
 
     def test_inter_combine_requires_split_api_before_initialization(self):
         events, _ = self.run_worker(compute=True, native_returns=True, inter_combine=True, split_api=False)

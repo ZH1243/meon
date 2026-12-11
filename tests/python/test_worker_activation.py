@@ -678,10 +678,11 @@ class ActivationCliTests(unittest.TestCase):
         self.assertIn("--rdma_return_tail_nvtx_enabled=true", network.stdout)
         final = self.run_cli(*common, "--intra-node-combine-n-tile-major-output",
                             "--intra-node-combine-publish-ready", "--rdma-return-token-results",
-                            "--inter-node-combine", "--check-inter-node-combine")
+                            "--inter-node-combine", "--check-inter-node-combine", "--prebind-combine-output")
         self.assertEqual(final.returncode, 0, final.stderr)
         self.assertNotIn("--inter-node-combine", final.stdout)
-        for extra in (("--inter-node-combine",), ("--check-inter-node-combine",)):
+        self.assertNotIn("prebind", final.stdout)
+        for extra in (("--inter-node-combine",), ("--check-inter-node-combine",), ("--prebind-combine-output",)):
             self.assertNotEqual(self.run_cli(*common, *extra).returncode, 0)
         for extra in (("--rdma-return-token-results",), ("--check-rdma-return-token-results",), ("--trace-return-tail",),
                       ("--rdma-return-token-results", "--intra-node-combine-n-tile-major-output",

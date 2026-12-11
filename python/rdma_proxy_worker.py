@@ -794,6 +794,8 @@ def add_down_arguments(parser):
                         help="combine node sums into original token order after local combine and any RDMA returns")
     parser.add_argument("--inter-node-combine-ctas", type=int, default=None,
                         help="positive CTA count for inter-node combine; defaults to GPU SM count")
+    parser.add_argument("--prebind-combine-output", action="store_true",
+                        help="prepare the forward inter-node combine output argument before joining the native payload")
     parser.add_argument("--check-inter-node-combine", action=argparse.BooleanOptionalAction, default=False,
                         help="check final token-order output against an FP32 reference")
     parser.add_argument("--rdma-return-token-results", action="store_true",
@@ -888,6 +890,8 @@ def validate_down_arguments(args):
             raise ValueError("--inter-node-combine-ctas requires --inter-node-combine and a positive count")
     if args.check_inter_node_combine and not args.inter_node_combine:
         raise ValueError("--check-inter-node-combine requires --inter-node-combine")
+    if args.prebind_combine_output and not args.inter_node_combine:
+        raise ValueError("--prebind-combine-output requires --inter-node-combine")
     if args.inter_node_combine and not (args.intra_node_combine
                                         and args.intra_node_combine_n_tile_major_output):
         raise ValueError("--inter-node-combine requires --intra-node-combine "
@@ -2492,6 +2496,7 @@ def proxy_iterations(
     validate_up_sm_count(up_sm_count, expert_gemm_cluster_m)
     backward_enabled = getattr(down_options, "benchmark_backward", False)
     trace_return_tail = getattr(down_options, "trace_return_tail", False)
+    prebind_combine_output = getattr(down_options, "prebind_combine_output", False)
     delayed_backward = training is not None and backward_enabled
     if down_options is not None:
         down_options.score_returns = delayed_backward
@@ -3207,31 +3212,35 @@ def proxy_iterations(
                 print(f"concurrent CUDA launch failed at iteration {iteration}: {error}",
                       file=sys.stderr, flush=True)
 
-            log_startup("waiting for proxy result")
-            try:
-                if trace_return_tail:
-                    torch.cuda.nvtx.mark("meon/return_tail/python_wait")
-                payload.result()
-                if trace_return_tail:
-                    torch.cuda.nvtx.mark("meon/return_tail/python_resumed")
-            finally:
-                if kernel_error is not None:
-                    raise RuntimeError(
-                        f"concurrent CUDA kernel failed at iteration {iteration}: {kernel_error}"
-                    ) from kernel_error
-            log_startup("proxy result received")
             combine = down.intra_node_combine if return_exchange is not None else None
+            combine_output = output if training is not None else None
+            try:
+                if prebind_combine_output and kernel_error is None:
+                    combine_output = combine.inter_node_combine.prepare_output(combine_output)
+            finally:
+                # The coordinator still owns the return work if preparing the output fails.
+                log_startup("waiting for proxy result")
+                try:
+                    if trace_return_tail:
+                        torch.cuda.nvtx.mark("meon/return_tail/python_wait")
+                    payload.result()
+                    if trace_return_tail:
+                        torch.cuda.nvtx.mark("meon/return_tail/python_resumed")
+                finally:
+                    if kernel_error is not None:
+                        raise RuntimeError(
+                            f"concurrent CUDA kernel failed at iteration {iteration}: {kernel_error}"
+                        ) from kernel_error
+            log_startup("proxy result received")
             try:
                 if complete_iteration is not None:
                     # payload.result() covers reverse-RDMA completion and visibility.
                     # Down has recorded the local combine event for this iteration.
-                    if training is None:
-                        combine.inter_node_combine.run(local_finished=combine.finished)
-                    else:
-                        combine.inter_node_combine.run(local_finished=combine.finished, output=output)
+                    combine.inter_node_combine.run(local_finished=combine.finished, output=combine_output)
             finally:
                 kernel_finished.synchronize()
                 early_up_iteration = None
+                del combine_output
             log_startup("GPU iteration complete")
             saved = None
             if delayed_backward:

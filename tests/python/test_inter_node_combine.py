@@ -50,6 +50,56 @@ class LaunchTests(unittest.TestCase):
         self.assertTrue(torch.all(dx == 7.).item())
         self.assertTrue(torch.all(combine.output == 5.).item())
 
+    def test_prepared_output_owns_each_descriptor_until_its_launch(self):
+        combine = TokenOrderCombine.__new__(TokenOrderCombine)
+        calls = Mock()
+        combine.stream, combine.start, combine.end = calls.stream, calls.start, calls.end
+        combine.compiled, combine.check_enabled, combine.check = calls.launch, True, calls.check
+        combine.launch_stream = object()
+        combine.cuda = SimpleNamespace(CUstream=Mock(side_effect=AssertionError("stream was already bound")))
+
+        def tensor(address):
+            return SimpleNamespace(shape=(3, 8), dtype="bf16", device=0, is_contiguous=lambda: True,
+                                   data_ptr=lambda: address)
+
+        combine.output = tensor(16)
+        buffers, rows, addresses = object(), object(), None
+        combine.arguments = buffers, rows, object(), addresses
+        outputs = [tensor(32), tensor(48)]
+        descriptors = [SimpleNamespace(__c_pointers__=Mock()) for _ in outputs]
+        wrap = Mock(side_effect=descriptors)
+        with patch.dict(sys.modules, {"cutlass.cute.runtime": SimpleNamespace(from_dlpack=wrap)}):
+            with self.assertRaisesRegex(ValueError, "row-major layout"):
+                combine.prepare_output(tensor(17))
+            prepared = [combine.prepare_output(output) for output in outputs]
+        self.assertEqual(wrap.call_count, 2)
+        for output, descriptor in zip(outputs, descriptors):
+            wrap.assert_any_call(output, assumed_align=16)
+            descriptor.__c_pointers__.assert_called_once_with()
+        self.assertEqual(calls.mock_calls, [])
+        for idx in (1, 0):
+            ready = object()
+            calls.reset_mock()
+            combine.run(local_finished=ready, output=prepared[idx])
+            self.assertEqual([c[0] for c in calls.mock_calls],
+                             ["stream.wait_event", "start.record", "launch", "end.record",
+                              "stream.synchronize", "start.elapsed_time", "check"])
+            calls.stream.wait_event.assert_called_once_with(ready)
+            calls.launch.assert_called_once_with(buffers, rows, descriptors[idx], addresses, combine.launch_stream)
+            calls.check.assert_called_once_with(output=outputs[idx])
+
+    def test_preparing_zero_tokens_preserves_the_output_and_producer_wait(self):
+        combine = TokenOrderCombine.__new__(TokenOrderCombine)
+        combine.compiled = None
+        combine.stream, combine.start, combine.end = Mock(), Mock(), Mock()
+        combine.check_enabled, combine.check = True, Mock()
+        output, ready = object(), object()
+        self.assertIs(combine.prepare_output(output), output)
+        combine.run(local_finished=ready, output=output)
+        combine.stream.wait_event.assert_called_once_with(ready)
+        combine.stream.synchronize.assert_called_once_with()
+        combine.check.assert_called_once_with(output=output)
+
 
 class MappingTests(unittest.TestCase):
     def test_independent_unsorted_domains(self):
@@ -282,22 +332,24 @@ class KernelTests(unittest.TestCase):
                         combine = TokenOrderCombine(inputs, domains, tokens, check=True,
                                                     ctas=1 if tile == 8 else 4)
                         local_finished = torch.cuda.Event()
-                        dx = torch.empty_like(combine.output)
-                        for iteration in range(2):
+                        outputs = [combine.output, torch.empty_like(combine.output), torch.empty_like(combine.output)]
+                        references = []
+                        for iteration, out in enumerate(outputs):
                             expected = torch.zeros((tokens, width), dtype=torch.float32, device='cuda')
                             for tensor, ids in zip(inputs, domains):
                                 values = torch.randn((len(ids), width), dtype=dtype, device='cuda') + iteration
                                 tensor.copy_(values.view(len(ids), 3, tile).permute(1, 0, 2))
                                 for row, token in enumerate(ids):
                                     expected[token] += values[row].float()
-                            out = dx if iteration else combine.output
                             out.fill_(float('nan'))
                             local_finished.record()
-                            combine.run(local_finished=local_finished, output=dx if iteration else None)
-                            torch.testing.assert_close(out, expected.to(dtype), rtol=0, atol=0)
-                            if not iteration:
-                                forward = combine.output.clone()
-                        torch.testing.assert_close(combine.output, forward, rtol=0, atol=0)
+                            dest = out if iteration else None
+                            if iteration == 2:
+                                dest = combine.prepare_output(out)
+                            combine.run(local_finished=local_finished, output=dest)
+                            references.append(expected.to(dtype))
+                            for produced, reference in zip(outputs, references):
+                                torch.testing.assert_close(produced, reference, rtol=0, atol=0)
 
 
 if __name__ == '__main__':

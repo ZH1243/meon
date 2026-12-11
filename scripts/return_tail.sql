@@ -25,7 +25,7 @@ WITH events AS (
            max(CASE WHEN direction = 'send_cq' THEN start END) AS send_ns
     FROM ranked_qps GROUP BY pid, epoch
 ), host AS (
-    SELECT l.pid, l.start, l.layer,
+    SELECT l.pid, l.start, l.layer, l.end - l.start AS layer_ns,
            max(CASE WHEN m.stage = 'all_markers' OR m.stage GLOB '*_cq/*' THEN m.epoch END) AS epoch,
            max(CASE m.stage WHEN 'coordinator_wait_enter' THEN m.start END) AS poll_start_ns,
            max(CASE m.stage WHEN 'all_markers' THEN m.start END) AS observed_ns,
@@ -35,7 +35,7 @@ WITH events AS (
            max(CASE m.stage WHEN 'python_wait' THEN m.start END) AS wait_ns,
            max(CASE m.stage WHEN 'python_resumed' THEN m.start END) AS resumed_ns
     FROM layers l LEFT JOIN marks m ON m.pid = l.pid AND m.start BETWEEN l.start AND l.end
-    GROUP BY l.pid, l.start, l.layer
+    GROUP BY l.pid, l.start, l.end, l.layer
 ), kernels AS (
     SELECT k.globalPid >> 24 AS pid, k.deviceId AS gpu, k.start, k.end, k.correlationId,
            s.value LIKE '%RegisterInterNodeKernel%' AS inter
@@ -64,7 +64,8 @@ SELECT h.epoch, h.layer, d.gpu, coalesce(c.recv_qps, 0) AS recv_qps, coalesce(c.
        round(max(0, h.wait_ns - h.coordinator_ns) / 1000.0, 3) AS main_late_wait_us,
        round((h.resumed_ns - max(h.wait_ns, h.coordinator_ns)) / 1000.0, 3) AS future_handoff_us,
        round((d.launch_ns - h.resumed_ns) / 1000.0, 3) AS resumed_to_launch_api_us,
-       round((d.inter_ns - d.launch_ns) / 1000.0, 3) AS launch_api_to_gpu_us
+       round((d.inter_ns - d.launch_ns) / 1000.0, 3) AS launch_api_to_gpu_us,
+       round(h.layer_ns / 1000.0, 3) AS forward_layer_us
 FROM host h JOIN device d USING (pid, start)
 LEFT JOIN completions c USING (pid, epoch)
 ORDER BY h.epoch, d.gpu, h.start;

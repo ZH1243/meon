@@ -94,6 +94,7 @@ Coverage includes `test_router_routing`, `test_route_weights`, `test_gemm_geomet
 | `nvlink_forward_destinations` | [] | Empty selects automatic CUDA IPC. For manual JSON entry, supply one non-source `gpu_index`, `cuda_device_id`, `buffer_addr` and sufficient `buffer_bytes` per other GPU. |
 | `nvlink_return_completion_notifications_enabled` | false | Track local retained and incoming per-group returns. Requires submit/epilogue, forward notifications, routed execution, ≥2 GPUs and finite iterations. |
 | `nvlink_return_local_batch_sync_enabled`, `nvlink_return_ready_gpu_publication_enabled` | false / false | Optional return batch-start rendezvous per group and HBM-ready prefix for GPU acquire polling. Both require return notifications. |
+| `rdma_return_tail_nvtx_enabled` | false | Mark the final reverse-RDMA CQ completions for each QP and epoch, coordinator observation, owner visibility and forward payload completion. The worker flag `--trace-return-tail` enables these and the Python handoff marks. [Capture and timing boundaries](python-library.md#profile-the-forward-return-tail-on-h800) |
 
 Coverage includes `test_prepared_forwarding`, `test_forward_events`, `test_submit_epilogue`, `test_stream_query`, `test_unified_local`, `test_ping_pong`, `test_ping_pong2`, `test_dual_device_forwarding`, `test_return_copies`, `test_return_notifications`, `test_return_batch_sync`, `test_return_ready_publication` and `test_rdma_returns`.
 

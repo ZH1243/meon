@@ -1330,6 +1330,8 @@ void Proxy::run_iteration_payload(uint64_t iteration) {
     }
     // Routes, receive buffers and the generation remain live for the embedder.
     payload_state_ = PayloadState::ReadyForDone;
+    if (config_.rdma_return_tail_nvtx_enabled && rdma_returns_)
+        mark_iteration("meon/return_tail/native_payload_done", rdma_returns_->iteration);
 }
 
 void Proxy::mark_forward_done() {

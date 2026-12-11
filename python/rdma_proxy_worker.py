@@ -801,6 +801,9 @@ def add_down_arguments(parser):
     parser.add_argument("--check-rdma-return-token-results", action=argparse.BooleanOptionalAction, default=False,
                         help="compare returned payload SHA256 with the remote source after each iteration")
     parser.add_argument("--rdma-return-chunk-bytes", type=int, default=1048576)
+    parser.add_argument("--trace-return-tail", action="store_true",
+                        help="mark the final reverse-RDMA CQ completions, receive visibility and "
+                             "forward payload handoff in NVTX")
     parser.add_argument("--intra-node-combine", action="store_true",
                         help="combine returned and retained down outputs while down GEMM runs")
     parser.add_argument("--intra-node-combine-n-tile-major-output", action="store_true",
@@ -891,6 +894,8 @@ def validate_down_arguments(args):
                          "and --intra-node-combine-n-tile-major-output")
     if args.check_rdma_return_token_results and not args.rdma_return_token_results:
         raise ValueError("--check-rdma-return-token-results requires --rdma-return-token-results")
+    if args.trace_return_tail and not args.rdma_return_token_results:
+        raise ValueError("--trace-return-tail requires --rdma-return-token-results")
     if args.rdma_return_token_results:
         if not (args.intra_node_combine and args.intra_node_combine_n_tile_major_output
                 and args.intra_node_combine_publish_ready):
@@ -1911,6 +1916,8 @@ def build_proxy_argv(
         generated_args.append("--router_backward_combine_enabled=true")
     if getattr(args, "trace_up_launch", False):
         generated_args.append("--router_benchmark_staging_release_nvtx_enabled=true")
+    if getattr(args, "trace_return_tail", False):
+        generated_args.append("--rdma_return_tail_nvtx_enabled=true")
     dynamic = getattr(args, "dynamic_routing", None)
     if getattr(args, "benchmark_metadata_exchange", None):
         if dynamic is False:
@@ -2484,6 +2491,7 @@ def proxy_iterations(
     # hardware-aware cluster capacity; this is not physical SM reservation.
     validate_up_sm_count(up_sm_count, expert_gemm_cluster_m)
     backward_enabled = getattr(down_options, "benchmark_backward", False)
+    trace_return_tail = getattr(down_options, "trace_return_tail", False)
     delayed_backward = training is not None and backward_enabled
     if down_options is not None:
         down_options.score_returns = delayed_backward
@@ -2929,6 +2937,8 @@ def proxy_iterations(
                     prepared.set_result(prepare())
                 require_proxy_success(library, run_payload(handle, iteration),
                                       f"proxy iteration {iteration}")
+                if trace_return_tail:
+                    torch.cuda.nvtx.mark("meon/return_tail/coordinator_returned")
             except BaseException as error:
                 if start_barrier is None:
                     # A partially submitted launch can already be polling the prefix.
@@ -3199,7 +3209,11 @@ def proxy_iterations(
 
             log_startup("waiting for proxy result")
             try:
+                if trace_return_tail:
+                    torch.cuda.nvtx.mark("meon/return_tail/python_wait")
                 payload.result()
+                if trace_return_tail:
+                    torch.cuda.nvtx.mark("meon/return_tail/python_resumed")
             finally:
                 if kernel_error is not None:
                     raise RuntimeError(

@@ -183,9 +183,16 @@ void QPWorker::enqueue(SendTask task) {
     send_queue_.push(task);
 }
 
-void QPWorker::configure_return_protocol(uint64_t total_groups) {
+void QPWorker::configure_return_protocol(uint64_t total_groups, uint64_t trace_groups_per_epoch) {
     if (!total_groups || total_groups >= kReturnSequenceLimit || return_total_groups_)
         throw std::runtime_error("invalid RDMA return protocol configuration");
+    if (trace_groups_per_epoch) {
+        const auto suffix = "/peer" + std::to_string(qp_.peer_rank()) + "/qp" + std::to_string(qp_.qp_index());
+        return_send_trace_label_ = "meon/return_tail/send_cq" + suffix;
+        return_recv_trace_label_ = "meon/return_tail/recv_cq" + suffix;
+        trace_return_groups_per_epoch_ = trace_groups_per_epoch;
+    }
+    // The running CQ thread checks this atomic before accessing the immutable trace configuration.
     return_total_groups_ = total_groups;
 }
 
@@ -359,6 +366,16 @@ bool QPWorker::wait_for_send_completion(uint64_t baseline, bool returning) {
     return !stop_.load() && completed() > baseline;
 }
 
+void QPWorker::complete_return_marker(std::atomic<uint64_t>& count, const std::string& label) {
+    if (trace_return_groups_per_epoch_) {
+        // This CQ thread is the sole writer. Mark the last group before publishing completion to the coordinator.
+        const auto sequence = count.load(std::memory_order_relaxed);
+        if ((sequence + 1) % trace_return_groups_per_epoch_ == 0)
+            mark_iteration(label.c_str(), sequence / trace_return_groups_per_epoch_);
+    }
+    count.fetch_add(1);
+}
+
 void QPWorker::cq_loop() {
     std::vector<Completion> completions;
     completions.reserve(static_cast<std::size_t>(poll_batch_size_));
@@ -376,8 +393,10 @@ void QPWorker::cq_loop() {
                     if (c.wr_id & kReturnWrIdBit) {
                         if (!return_total_groups_) throw std::runtime_error("unconfigured RDMA return send completion");
                         std::lock_guard<std::mutex> lock(completion_mutex_);
-                        if (is_marker_wr_id(c.wr_id)) return_send_markers_.fetch_add(1);
-                        else return_sends_.fetch_add(1);
+                        if (is_marker_wr_id(c.wr_id))
+                            complete_return_marker(return_send_markers_, return_send_trace_label_);
+                        else
+                            return_sends_.fetch_add(1);
                         completion_cv_.notify_all();
                     } else if (is_marker_wr_id(c.wr_id)) {
                         send_marker_completions_.fetch_add(1);
@@ -406,7 +425,8 @@ void QPWorker::cq_loop() {
                         if (!return_total_groups_ || sequence >= return_total_groups_ ||
                             sequence != return_recv_markers_.load())
                             throw std::runtime_error("stale/out-of-order/unconfigured RDMA return immediate");
-                        if (c.imm_data & kReturnMarkerBit) return_recv_markers_.fetch_add(1);
+                        if (c.imm_data & kReturnMarkerBit)
+                            complete_return_marker(return_recv_markers_, return_recv_trace_label_);
                     } else if (is_marker_immediate(c.imm_data)) {
                         recv_marker_completions_.fetch_add(1);
                         {

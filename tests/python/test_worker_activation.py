@@ -672,9 +672,10 @@ class ActivationCliTests(unittest.TestCase):
         self.assertNotIn("--intra-node-combine-n-tile-major-output", tiled.stdout)
         network = self.run_cli(*common, "--intra-node-combine-n-tile-major-output",
                                "--intra-node-combine-publish-ready", "--rdma-return-token-results",
-                               "--check-rdma-return-token-results", "--rdma-return-chunk-bytes=37")
+                               "--check-rdma-return-token-results", "--rdma-return-chunk-bytes=37", "--trace-return-tail")
         self.assertEqual(network.returncode, 0, network.stderr)
         self.assertNotIn("--rdma-return-token-results", network.stdout)
+        self.assertIn("--rdma_return_tail_nvtx_enabled=true", network.stdout)
         final = self.run_cli(*common, "--intra-node-combine-n-tile-major-output",
                             "--intra-node-combine-publish-ready", "--rdma-return-token-results",
                             "--inter-node-combine", "--check-inter-node-combine")
@@ -682,7 +683,7 @@ class ActivationCliTests(unittest.TestCase):
         self.assertNotIn("--inter-node-combine", final.stdout)
         for extra in (("--inter-node-combine",), ("--check-inter-node-combine",)):
             self.assertNotEqual(self.run_cli(*common, *extra).returncode, 0)
-        for extra in (("--rdma-return-token-results",), ("--check-rdma-return-token-results",),
+        for extra in (("--rdma-return-token-results",), ("--check-rdma-return-token-results",), ("--trace-return-tail",),
                       ("--rdma-return-token-results", "--intra-node-combine-n-tile-major-output",
                        "--intra-node-combine-publish-ready", "--rdma-return-chunk-bytes=0")):
             self.assertNotEqual(self.run_cli(*common, *extra).returncode, 0)

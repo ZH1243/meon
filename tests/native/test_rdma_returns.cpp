@@ -59,6 +59,7 @@ struct RdmaReturnsTestAccess {
                          bool scores = false, bool delayed = false) {
         ProxyConfig config;
         config.mock_mode = true;
+        config.rdma_return_tail_nvtx_enabled = dynamic;
         config.num_nodes = 2;
         config.num_gpus_per_node = 8;
         config.num_iterations = delayed ? 3 : 2;
@@ -174,6 +175,8 @@ struct RdmaReturnsTestAccess {
                 recvs += w->recv_completions();
                 require(w->send_marker_completions() == iteration + 1 && w->recv_marker_completions() == iteration + 1,
                         "return markers polluted forward counts");
+                require(w->return_send_markers() == (iteration + 1) * 3 &&
+                        w->return_recv_markers() == (iteration + 1) * 3, "incomplete return epoch on a QP");
             }
             require(sends == iteration + 1 && recvs == iteration + 1, "return data polluted forward counts");
             require(forward_dest == forward_source, "forward payload differs");

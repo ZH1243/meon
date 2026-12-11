@@ -463,6 +463,9 @@ void apply_arg(ProxyConfig& config, const std::string& key, const std::string& v
         config.nvlink_return_local_batch_sync_enabled =
             (value == "1" || value == "true" || value == "yes");
     }
+    else if (key == "rdma_return_tail_nvtx_enabled") {
+        config.rdma_return_tail_nvtx_enabled = (value == "1" || value == "true" || value == "yes");
+    }
     else if (key == "nvlink_forward_notification_flush_only_enabled") {
         config.nvlink_forward_notification_flush_only_enabled =
             (value == "1" || value == "true" || value == "yes");
@@ -841,6 +844,8 @@ static ProxyConfig parse_config_file(const std::string& path) {
     config.nvlink_return_local_batch_sync_enabled = get_bool(
         object, "nvlink_return_local_batch_sync_enabled",
         config.nvlink_return_local_batch_sync_enabled);
+    config.rdma_return_tail_nvtx_enabled = get_bool(
+        object, "rdma_return_tail_nvtx_enabled", config.rdma_return_tail_nvtx_enabled);
     config.nvlink_forward_completion_notifications_enabled = get_bool(
         object,
         "nvlink_forward_completion_notifications_enabled",
@@ -1591,6 +1596,7 @@ std::string config_summary(const ProxyConfig& config) {
         << (config.nvlink_return_completion_notifications_enabled ? "true" : "false")
         << " nvlink_return_local_batch_sync_enabled="
         << (config.nvlink_return_local_batch_sync_enabled ? "true" : "false")
+        << " rdma_return_tail_nvtx_enabled=" << (config.rdma_return_tail_nvtx_enabled ? "true" : "false")
         << " nvlink_forward_completion_notifications_enabled="
         << (config.nvlink_forward_completion_notifications_enabled ? "true" : "false")
         << " nvlink_forward_notification_flush_only_enabled="

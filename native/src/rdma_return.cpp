@@ -1,4 +1,5 @@
 #include "proxy.hpp"
+#include "iteration_trace.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -149,7 +150,8 @@ uintptr_t Proxy::configure_rdma_returns(
             }
             if (!config_.router_dynamic_routing_enabled)
                 p.chunks = return_chunks(b.source_rows, width, tile, group_tiles, element, chunk_bytes);
-            for (auto& worker : it->workers) worker->configure_return_protocol(total_groups);
+            for (auto& worker : it->workers)
+                worker->configure_return_protocol(total_groups, config_.rdma_return_tail_nvtx_enabled ? groups : 0);
         }
         for (std::size_t i = 0; i < sorted.size(); ++i) {
             const auto& b = sorted[i];
@@ -270,6 +272,7 @@ void Proxy::finish_rdma_returns() const {
     // the data that lets their resident up-GEMMs finish.
     if (!rdma_returns_) return;
     auto& state = *rdma_returns_;
+    if (config_.rdma_return_tail_nvtx_enabled) mark_iteration("meon/return_tail/coordinator_wait_enter", state.iteration);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(state.timeout_ms);
     const auto expected = (state.iteration + 1) * state.groups;
     for (;;) {
@@ -291,9 +294,11 @@ void Proxy::finish_rdma_returns() const {
         if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("RDMA returns timed out");
         std::this_thread::sleep_for(std::chrono::microseconds(10));
     }
+    if (config_.rdma_return_tail_nvtx_enabled) mark_iteration("meon/return_tail/all_markers", state.iteration);
     if (gpudirect_rdma_writes_need_owner_flush(config_.cuda_device_id, config_.mock_mode))
         flush_gpudirect_rdma_writes(config_.cuda_device_id, config_.mock_mode);
     state.complete = true;
+    if (config_.rdma_return_tail_nvtx_enabled) mark_iteration("meon/return_tail/receive_visible", state.iteration);
 }
 
 void Proxy::check_rdma_return(int peer, const std::string& sent, const std::string& received) const {

@@ -120,6 +120,7 @@ struct ProxyConfig {
     // Align same-node return submissions: one column group to every local peer.
     bool nvlink_return_local_batch_sync_enabled{false};
     bool nvlink_return_ready_gpu_publication_enabled{false};
+    bool rdma_return_tail_nvtx_enabled{false};
     bool nvlink_forward_notification_flush_only_enabled{false};
     bool nvlink_forward_notification_flush_per_entry_enabled{false};
     // Readiness scheduling is independent of per-entry/coalesced publication.

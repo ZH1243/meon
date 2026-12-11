@@ -141,6 +141,16 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual((args.expert_gemm_dimension, args.down_sm_count, args.trace_up_launch),
                              (2048, 120, False))
 
+    def test_forward_only_return_tail_trace_reaches_both_workers(self):
+        for rank in (0, 15):
+            env = dict(RANK=str(rank), GROUP_RANK=str(rank // 8), LOCAL_RANK=str(rank % 8),
+                       WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+            with patch.dict(os.environ, env):
+                for options in ([], ["--trace-return-tail"]):
+                    args, native, _ = resolve_config(options, {}, enable_backward=False)
+                    self.assertEqual(args.trace_return_tail, bool(options))
+                    self.assertEqual("--rdma_return_tail_nvtx_enabled=true" in native, bool(options))
+
 
 class TrainingControlTests(unittest.TestCase):
     def setUp(self):

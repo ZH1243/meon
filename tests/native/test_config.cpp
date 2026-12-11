@@ -50,6 +50,7 @@ int main(int argc, char** argv) {
     assert(config.router_benchmark_metadata_validation_enabled);
     assert(!config.router_benchmark_early_forward_rdma_enabled);
     assert(!config.router_benchmark_staging_release_nvtx_enabled);
+    assert(!config.rdma_return_tail_nvtx_enabled);
     {
         std::ofstream out("dynamic_router_config.json");
         out << R"({"num_nodes":1,"num_gpus_per_node":2,"num_tokens":7,"token_dimension":4,"num_experts":2,"top_k":1,
@@ -69,6 +70,7 @@ int main(int argc, char** argv) {
                    "router_routing_enabled":true,"router_dynamic_routing_enabled":true,"router_benchmark_metadata_enabled":true,
                    "router_benchmark_metadata_validation_enabled":false,"router_benchmark_early_forward_rdma_enabled":true,
                    "router_benchmark_staging_release_nvtx_enabled":true,"router_call_agreement_enabled":true,
+                   "rdma_return_tail_nvtx_enabled":true,
                    "nvlink_forwarding_enabled":true,"router_local_input_staging_enabled":true,"fill_test_data":false,
                    "nvlink_forward_completion_notifications_enabled":true,"nvlink_forward_synchronize_batches":true,
                    "nvlink_forward_threshold_tokens":2,"nvlink_forward_chunk_tokens":2,
@@ -79,6 +81,7 @@ int main(int argc, char** argv) {
         assert(!base.router_benchmark_metadata_validation_enabled);
         assert(base.router_benchmark_early_forward_rdma_enabled);
         assert(base.router_benchmark_staging_release_nvtx_enabled);
+        assert(base.rdma_return_tail_nvtx_enabled);
         assert(base.router_call_agreement_enabled && !base.router_backward_dispatch_enabled &&
                !base.router_backward_combine_enabled && !base.router_delayed_backward_enabled);
         assert(rdma_proxy::config_summary(base).find(
@@ -91,6 +94,8 @@ int main(int argc, char** argv) {
         assert(!rdma_proxy::load_config(4, const_cast<char**>(args)).router_benchmark_early_forward_rdma_enabled);
         args[3] = "--router_benchmark_staging_release_nvtx_enabled=false";
         assert(!rdma_proxy::load_config(4, const_cast<char**>(args)).router_benchmark_staging_release_nvtx_enabled);
+        args[3] = "--rdma_return_tail_nvtx_enabled=false";
+        assert(!rdma_proxy::load_config(4, const_cast<char**>(args)).rdma_return_tail_nvtx_enabled);
         args[3] = "--router_benchmark_metadata_validation_enabled=true";
         assert(rdma_proxy::load_config(4, const_cast<char**>(args)).router_benchmark_metadata_validation_enabled);
         args[3] = "--router_benchmark_metadata_validation_enabled=flase";

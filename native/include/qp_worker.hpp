@@ -105,7 +105,7 @@ public:
     void start();
     void stop();
     void enqueue(SendTask task);
-    void configure_return_protocol(uint64_t total_groups);
+    void configure_return_protocol(uint64_t total_groups, uint64_t trace_groups_per_epoch = 0);
     uint64_t return_sends() const { return return_sends_.load(); }
     uint64_t return_send_markers() const { return return_send_markers_.load(); }
     uint64_t return_recv_markers() const { return return_recv_markers_.load(); }
@@ -132,6 +132,7 @@ public:
 private:
     void send_loop();
     void cq_loop();
+    void complete_return_marker(std::atomic<uint64_t>& count, const std::string& label);
     void post_task(const SendTask& task);
     void run_dynamic_iteration(const std::shared_ptr<DynamicChunkDistributor>& distributor);
     bool wait_for_send_completion(uint64_t baseline, bool returning = false);
@@ -144,6 +145,8 @@ private:
     std::thread send_thread_;
     std::thread cq_thread_;
     std::atomic<uint64_t> next_recv_wr_id_{1};
+    uint64_t trace_return_groups_per_epoch_{0};
+    std::string return_send_trace_label_, return_recv_trace_label_;
     std::atomic<uint64_t> return_total_groups_{0};
     std::atomic<uint64_t> return_sends_{0}, return_send_markers_{0}, return_recv_markers_{0};
     std::atomic<uint64_t> send_completions_{0};

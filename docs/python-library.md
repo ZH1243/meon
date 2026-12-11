@@ -242,6 +242,38 @@ for control in auto gloo; do
 done
 ```
 
+### Profile the forward return tail on H800
+
+Use the updated checkout with the original workload and fabric settings on both hosts. Set `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. From the project root, set the following paths in both shells and rebuild once per distinct build directory.
+
+```bash
+export RDMA_PROXY_BUILD_DIR="${RDMA_PROXY_BUILD_DIR:-$PWD/build-hopper}"
+export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
+cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared -j4
+```
+
+Start the following capture in both shells. GPU 0 supplies the 10 kHz link counters. CUDA and NVTX record all eight local workers, including GPU 4.
+
+```bash
+stem="meon-return-tail-node${NODE_RANK:?}"
+nsys profile --trace=cuda,nvtx --sample=none --gpu-metrics-devices=0 --gpu-metrics-frequency=10000 -o "$stem" \
+    torchrun --nnodes=2 --nproc_per_node=8 --node_rank="$NODE_RANK" \
+    --master_addr="${MASTER_ADDR:?}" --master_port="${MASTER_PORT:-29500}" \
+    examples/run_forward2.py --mode=forward-only --trace-return-tail
+nsys export --type=sqlite --output="$stem.sqlite" "$stem.nsys-rep"
+sqlite3 -header -csv "$stem.sqlite" < scripts/return_tail.sql > "$stem.csv"
+```
+
+The `meon/return_tail/` NVTX marks follow the completion of one forward. Each CQ poller emits `recv_cq/peerN/qpQ` and `send_cq/peerN/qpQ` when it processes the final group marker for that peer and QP, before publishing its completion count. Empty groups use the same markers. The native NVTX payload is the zero-based return epoch. In this example, epochs 0–2 are the first three-layer step and epochs 3–14 are the twelve warmed-up forwards.
+
+The coordinator marks `coordinator_wait_enter` when it enters the final RDMA wait, `all_markers` when it observes every required send and receive, and `receive_visible` after checking GPU ordering and completing any required flush. `native_payload_done` follows the forward payload's final native checks. Python marks `coordinator_returned` on the coordinator thread and brackets the main thread's successful future join with `python_wait` and `python_resumed`. The CUDA trace gives the local combine end, the final launch API entry and the final kernel start.
+
+Expect 120 rows in each host's CSV and eight send and eight receive CQ marks per row with the two-node profile. Inspect GPU 4 alongside GPU 0 and compare durations on the slowest ranks across both nodes. Each duration uses timestamps from a single host. A missing endpoint leaves its duration blank. [Report query](../scripts/return_tail.sql)
+
+- `send_after_recv_and_local_us` measures how long the last outgoing CQ mark trails both the last incoming CQ mark and the local combine kernel. It bounds the potential gain from moving the outgoing wait, before accounting for receive visibility.
+- `last_cq_to_combine_us` spans the last CQ mark to the inter-node combine kernel start. Within it, `last_cq_to_observed_us` measures how long the coordinator took to observe all completions. `coordinator_late_entry_us` is the portion of that interval spent before it entered the final RDMA wait.
+- `visibility_us` includes the GPU ordering query and any flush. After native completion, `main_late_wait_us` accounts for the main thread reaching the future after the coordinator returned. `future_handoff_us` measures the time from when both threads reached the handoff to when the main thread resumed. The final two columns separate Python-to-launch time from CUDA launch-to-kernel time.
+
 ## Three-layer training on H800
 
 One training step submits F1, F2 and F3 through the same proxy. F2 and F3 take the preceding output. B3 takes a supplied gradient, B2 takes B3's dX, and B1 takes B2's dX. Each layer has its own parameters, expert IDs and independently supplied scores. The example updates all six parameter tensors after B1. Its `--num_iterations` counts complete training steps and it budgets three forwards per step. It inherits the buffer reservations from the H800 training profile and forwards command-line overrides to the worker. Set `--reserve-saved-forward-slots=0` for the per-forward allocation baseline. The shared workspace is reserved in both modes and the example always trains three layers. [Three-layer example](../examples/run_meon2.py)
@@ -317,6 +349,19 @@ done
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Forward return tracing on the Mac
+
+The host checks ran on an Apple M1 Max with Python 3.9.12 and Debug mock transport. The native suite passed 49 tests and skipped eight CUDA tests. The Python suites below passed 129 tests and skipped two. A mock NVTX3 capture verified the final send and receive marks on all eight QPs across 22 return epochs. The report query also matched all 120 layer launches in the original node 0 H800 capture. The paired H800 rerun supplies the hardware completion and handoff timings. [Capture commands](#profile-the-forward-return-tail-on-h800)
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 PYTHONPATH=tests/python /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest -q \
+    test_benchmark_routing_worker test_training_session test_worker_activation test_return_exchange_cleanup test_cpu_scatter_publication
+OMP_NUM_THREADS=1 PYTHONPATH=tests/python /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest -q test_return_tail_report
+```
 
 ### Forward-call budget on the Mac
 

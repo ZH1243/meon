@@ -139,7 +139,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    fail_stats=False, fail_stream_entry=False, weighted_routes=False, benchmark_native_forwarding=True,
                    benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False,
                    first_reserved=False, ready_replay=False, fail_scatter_reservation=False, training_driver=None,
-                   native_training_control=False, up_gemm_workspace_capacity_factor=1.5):
+                   native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -525,7 +525,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             get_device_capability=lambda _: (9, 0), Stream=lambda **_: stream,
             Event=lambda **_: SimpleNamespace(record=lambda _: None, synchronize=lambda: None),
             device=lambda _: contextlib.nullcontext(), stream=use_stream, current_stream=current_stream,
-            synchronize=lambda _: events.append(("device-sync",)), nvtx=SimpleNamespace(range=nvtx_range)))
+            synchronize=lambda _: events.append(("device-sync",)),
+            nvtx=SimpleNamespace(range=nvtx_range, mark=lambda name: events.append(("mark", name)))))
         options = SimpleNamespace(pooled_up_gemm=first_reserved, local_gpu_combine=native_returns,
                                   weighted_contributions=weighted_routes, benchmark_backward=backward,
                                   benchmark_native_forwarding=benchmark_native_forwarding,
@@ -538,6 +539,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   down_gather_table=True, down_gather_table_expert_waves=True,
                                   down_gather_table_publish_ready=True, return_token_results=native_returns,
                                   intra_node_combine=native_returns, inter_node_combine=inter_combine,
+                                  trace_return_tail=trace_return_tail,
                                   return_token_timeout=2, down_output_reset=down_output_reset,
                                   check_return_token_results=need_counts, check_intra_node_combine=False,
                                   check_rdma_return_token_results=False, check_inter_node_combine=False,
@@ -1240,6 +1242,28 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         self.assertEqual([event for event in events if event[0] == "tail-reset"], [("tail-reset", 1)])
         self.assertNotIn(("install", 2), events)
         self.assertIn(("close", False), events)
+
+    def test_return_tail_handoff_marks_precede_combine_for_each_forward(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), patch(
+                    "down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):
+                events, _ = self.run_worker(compute=True, scatter_publication="threaded", native_returns=True,
+                                            inter_combine=True, rows_per_epoch=(2, 0, 1), down_factory=self.down_factory,
+                                            trace_return_tail=enabled)
+            for epoch in range(3):
+                start = events.index(("iteration-done", epoch - 1)) + 1 if epoch else 0
+                end = events.index(("iteration-done", epoch))
+                step = events[start:end]
+                marks = [e[1] for e in step if e[0] == "mark"]
+                if enabled:
+                    def at(label):
+                        return step.index(("mark", "meon/return_tail/" + label))
+                    self.assertEqual(len(marks), 3)
+                    self.assertLess(step.index(("payload-ready", epoch)), at("coordinator_returned"))
+                    self.assertLess(max(at("coordinator_returned"), at("python_wait")), at("python_resumed"))
+                    self.assertLess(at("python_resumed"), step.index(("inter-run",)))
+                else:
+                    self.assertFalse(marks)
 
     def test_inter_combine_failure_keeps_iteration_open_until_shutdown(self):
         with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):

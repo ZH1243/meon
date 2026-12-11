@@ -678,11 +678,13 @@ class ActivationCliTests(unittest.TestCase):
         self.assertIn("--rdma_return_tail_nvtx_enabled=true", network.stdout)
         final = self.run_cli(*common, "--intra-node-combine-n-tile-major-output",
                             "--intra-node-combine-publish-ready", "--rdma-return-token-results",
-                            "--inter-node-combine", "--check-inter-node-combine", "--prebind-combine-output")
+                            "--inter-node-combine", "--check-inter-node-combine", "--prebind-combine-output",
+                            "--inter-node-combine-per-group")
         self.assertEqual(final.returncode, 0, final.stderr)
         self.assertNotIn("--inter-node-combine", final.stdout)
         self.assertNotIn("prebind", final.stdout)
-        for extra in (("--inter-node-combine",), ("--check-inter-node-combine",), ("--prebind-combine-output",)):
+        for extra in (("--inter-node-combine",), ("--check-inter-node-combine",), ("--prebind-combine-output",),
+                      ("--inter-node-combine-per-group",)):
             self.assertNotEqual(self.run_cli(*common, *extra).returncode, 0)
         for extra in (("--rdma-return-token-results",), ("--check-rdma-return-token-results",), ("--trace-return-tail",),
                       ("--rdma-return-token-results", "--intra-node-combine-n-tile-major-output",
@@ -776,6 +778,8 @@ class ActivationCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--num_nodes=1", result.stdout)
         self.assertNotIn("--inter-node-combine", result.stdout)
+        self.assertIn("requires --inter-node-combine and --rdma-return-token-results",
+                      self.run_cli(*common, "--inter-node-combine-per-group", nodes=1).stderr)
         for count in (1, 4, 40):
             tuned = self.run_cli(*common, f"--inter-node-combine-ctas={count}", nodes=1)
             self.assertEqual(tuned.returncode, 0, tuned.stderr)

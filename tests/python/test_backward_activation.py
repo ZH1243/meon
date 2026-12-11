@@ -361,6 +361,7 @@ class BackwardActivationTests(unittest.TestCase):
         stage.torch = SimpleNamespace(cuda=SimpleNamespace(nvtx=SimpleNamespace(range=lambda name: contextlib.nullcontext())))
         stream, dh = object(), object()
         combine = calls.combine
+        combine.inter_node_combine.per_group = False
         down = SimpleNamespace(intra_node_combine=combine, return_exchange=calls.exchange)
         down.return_exchange.needs_return_counts = True
         def native(phase, iteration):
@@ -384,6 +385,16 @@ class BackwardActivationTests(unittest.TestCase):
                 stage.run(8, stream, down, dh, native)
             combine.abort.assert_called_once()
             combine.inter_node_combine.run.assert_not_called()
+            calls.reset_mock()
+            calls.finish_backward_returns.side_effect = None
+            combine.inter_node_combine.per_group = True
+            stage.run(9, stream, down, dh, native, scores=scores)
+            names = [c[0] for c in calls.mock_calls]
+            order = ["combine.launch", "combine.inter_node_combine.enqueue", "finish_backward_returns",
+                     "combine.inter_node_combine.finish", "combine.finish"]
+            self.assertEqual(sorted(order, key=names.index), order)
+            combine.inter_node_combine.enqueue.assert_called_once_with(
+                local_finished=combine.finished, output=stage.output, scores=scores)
 
     def test_input_gradient_binds_current_wave_and_scatter_storage(self):
         from rdma_proxy_worker import DownProjectionRunner

@@ -9,6 +9,68 @@ struct RdmaReturnsTestAccess {
     static void require(bool value, const char* message) {
         if (!value) throw std::runtime_error(message);
     }
+    static void connect_loopback_qps(Proxy& proxy, Proxy::PeerState& peer, int count) {
+        for (int q = 0; q < count; ++q) {
+            auto qp = std::make_unique<RdmaQueuePair>(proxy.qp_context(q), proxy.qp_config(q), peer.peer_rank, q);
+            qp->connect(qp->local_info());
+            auto worker = std::make_unique<QPWorker>(*qp, 16, 2);
+            worker->configure_expected_chunks(1);
+            worker->post_initial_receives(128);
+            worker->start();
+            peer.qps.push_back(std::move(qp));
+            peer.workers.push_back(std::move(worker));
+        }
+    }
+    static void staggered_receive_markers() {
+        ProxyConfig config;
+        config.mock_mode = true;
+        config.num_qps_per_peer = 2;
+        Proxy proxy(config);
+        proxy.rdma_context_.initialize();
+        proxy.initialized_ = true;
+        proxy.peers_.emplace_back();
+        auto& peer = proxy.peers_.front();
+        peer.peer_rank = 1;
+        connect_loopback_qps(proxy, peer, 2);
+        proxy.rdma_returns_ = std::make_unique<Proxy::RdmaReturnState>();
+        auto& state = *proxy.rdma_returns_;
+        state.groups = 3;
+        state.host_prefix = new int32_t(0);
+        state.peers.emplace_back();
+        for (auto& worker : peer.workers) worker->configure_return_protocol(3);
+        const auto flags = proxy.enable_rdma_return_receive_publication();
+        proxy.prepare_rdma_returns(0);
+        auto receive = [&](int qp, unsigned group) {
+            // Model the remote sender independently of local return send completions.
+            peer.qps[qp]->post_send_with_immediate(1, kReturnImmediateBit | kReturnMarkerBit | group);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (peer.workers[qp]->return_recv_markers() < group + 1) {
+                require(std::chrono::steady_clock::now() < deadline, "missing injected receive marker");
+                std::this_thread::yield();
+            }
+        };
+        auto check = [&](int expected) {
+            proxy.service_rdma_returns();
+            for (auto address : {flags.first, flags.second})
+                require(__atomic_load_n(reinterpret_cast<int32_t*>(address), __ATOMIC_ACQUIRE) == expected,
+                        "wrong incoming RDMA prefix");
+        };
+        receive(0, 0);
+        receive(1, 0);
+        receive(1, 1);
+        check(0); // The local producer is still running.
+        state.peers.front().next_group = 3; // Local sends have been queued and can remain in flight.
+        __atomic_store_n(state.host_prefix, 3, __ATOMIC_RELEASE);
+        check(1);
+        receive(1, 2);
+        check(1);
+        receive(0, 1);
+        check(2);
+        receive(0, 2);
+        check(3);
+        for (const auto& worker : peer.workers)
+            require(worker->return_send_markers() == 0, "receive publication depended on a send marker");
+    }
     static void failed_map_with_no_local_expert_work() {
         ProxyConfig config;
         config.mock_mode = config.router_routing_enabled = config.router_dynamic_routing_enabled = true;
@@ -90,16 +152,7 @@ struct RdmaReturnsTestAccess {
         peer.peer_rank = 1;
         peer.router_x4 = proxy.router_routing_.token_masks_for_node(1);
         const auto capacity = dynamic ? config.num_tokens : peer.router_x4.size();
-        for (int q = 0; q < 8; ++q) {
-            auto qp = std::make_unique<RdmaQueuePair>(proxy.qp_context(q), proxy.qp_config(q), 1, q);
-            qp->connect(qp->local_info());
-            auto worker = std::make_unique<QPWorker>(*qp, 16, 2);
-            worker->configure_expected_chunks(1);
-            worker->post_initial_receives(128);
-            worker->start();
-            peer.qps.push_back(std::move(qp));
-            peer.workers.push_back(std::move(worker));
-        }
+        connect_loopback_qps(proxy, peer, 8);
         proxy.peers_.push_back(std::move(peer));
         const auto capacity_bytes = capacity * 40 * 2;
         if (scores) proxy.enable_score_returns();
@@ -109,6 +162,8 @@ struct RdmaReturnsTestAccess {
             reinterpret_cast<uintptr_t>(dest.data()), capacity, capacity};
         const auto address = proxy.configure_rdma_returns(&buffer, 1, 40, 8, 2, 2, 37, 3000);
         auto* prefix = reinterpret_cast<int32_t*>(address);
+        require(!proxy.rdma_returns_->receive_ready, "receive publication enabled by default");
+        auto* incoming = dynamic ? reinterpret_cast<int32_t*>(proxy.enable_rdma_return_receive_publication().second) : nullptr;
         std::vector<unsigned char> forward_source(80, 19), forward_dest(80);
         const auto phases = config.num_iterations * (backward_combine ? 2 : 1);
         for (uint64_t iteration = 0; iteration < phases; ++iteration) {
@@ -129,6 +184,7 @@ struct RdmaReturnsTestAccess {
             std::fill(source.begin() + capacity_bytes, source.end(), 77);
             proxy.prepare_rdma_returns(iteration);
             require(__atomic_load_n(prefix, __ATOMIC_ACQUIRE) == 0, "prefix not reset");
+            if (incoming) require(__atomic_load_n(incoming, __ATOMIC_ACQUIRE) == 0, "stale receive prefix");
             auto forward = std::make_shared<DynamicChunkDistributor>(
                 compute_chunks(1, 40, 2, 1, 8), 1, 8,
                 reinterpret_cast<uintptr_t>(forward_source.data()), 0,
@@ -168,6 +224,7 @@ struct RdmaReturnsTestAccess {
             // Skip a polled prefix and include a partial final group (5 tiles / 2).
             __atomic_store_n(prefix, 3, __ATOMIC_RELEASE);
             proxy.finish_rdma_returns();
+            if (incoming) require(__atomic_load_n(incoming, __ATOMIC_ACQUIRE) == 3, "final receive prefix missing");
             require(std::equal(source.begin(), source.begin() + bytes, dest.begin()), "full payload differs");
             uint64_t sends = 0, recvs = 0;
             for (const auto& w : proxy.peers_[0].workers) {
@@ -195,6 +252,7 @@ struct RdmaReturnsTestAccess {
 };
 }
 int main() {
+    rdma_proxy::RdmaReturnsTestAccess::staggered_receive_markers();
     rdma_proxy::RdmaReturnsTestAccess::failed_map_with_no_local_expert_work();
     rdma_proxy::RdmaReturnsTestAccess::exercise(false);
     rdma_proxy::RdmaReturnsTestAccess::exercise(true);

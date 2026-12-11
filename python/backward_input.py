@@ -72,11 +72,15 @@ class InputGradient:
             self.gemm_done.record(stream)
             with self.torch.cuda.nvtx.range("meon/backward/intra_node_combine"):
                 combine.launch(scores=scores is not None)
-            # Both GPU streams are now running. The calling thread progresses the
-            # existing reverse QPs while the GPU reduces completed column groups.
+            if inter.per_group:
+                with self.torch.cuda.nvtx.range("meon/backward/inter_node_combine"):
+                    inter.enqueue(local_finished=combine.finished, output=self.output, scores=scores)
             native_call("finish_backward_returns", iteration)
-            with self.torch.cuda.nvtx.range("meon/backward/inter_node_combine"):
-                inter.run(local_finished=combine.finished, output=self.output, scores=scores)
+            if inter.per_group:
+                inter.finish()
+            else:
+                with self.torch.cuda.nvtx.range("meon/backward/inter_node_combine"):
+                    inter.run(local_finished=combine.finished, output=self.output, scores=scores)
             if exchange.needs_return_counts:
                 exchange.finish_iteration(f"backward-{iteration}")
             combine.finish()

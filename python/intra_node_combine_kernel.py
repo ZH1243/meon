@@ -21,6 +21,7 @@ class RegisterIntraNodeKernel(_CombineKernel):
 
     wait_for_inputs = True
     poll_once_per_group = True
+    stream_input_groups = False
     publish_ready = False
     publish_rdma_ready = False
     source_tokens = None
@@ -66,20 +67,22 @@ class RegisterIntraNodeKernel(_CombineKernel):
         values = cute.make_rmem_tensor((8, vec // 8), output.element_type)
         total = cute.make_rmem_tensor((8, vec // 8), cutlass.Float32)
         peer_rows = cute.make_rmem_tensor((max(1, peer_count),), cutlass.Int32)
+        grouped = self.publish_ready or self.stream_input_groups
+        wait_for_inputs = self.wait_for_inputs or self.stream_input_groups
+        poll_group = wait_for_inputs and self.poll_once_per_group and grouped and self.column_group_major
         rounds = 1
-        if cutlass.const_expr(self.publish_ready):
+        if cutlass.const_expr(grouped):
             rounds = cute.ceil_div(self.hidden // self.tile_n, self.group_tiles)
         for completed_group in cutlass.range(rounds):
             first_vector = cutlass.Int32(0)
             end_vector = cutlass.Int32(total_vectors)
-            if cutlass.const_expr(self.publish_ready):
+            if cutlass.const_expr(grouped):
                 vectors_per_tile = tokens * (self.tile_n // vec)
                 first_vector = completed_group * self.group_tiles * vectors_per_tile
                 end_vector = cutlass.min(first_vector + self.group_tiles * vectors_per_tile,
                                         total_vectors)
             group_cancelled = cutlass.Int32(0)
-            if cutlass.const_expr(self.wait_for_inputs and self.poll_once_per_group
-                                  and self.publish_ready and self.column_group_major):
+            if cutlass.const_expr(poll_group):
                 # Every consuming thread performs its own system acquire. Once
                 # acquired, the entire group's payload is visible to that thread.
                 # Empty domains must still publish without waiting for payload.
@@ -114,9 +117,7 @@ class RegisterIntraNodeKernel(_CombineKernel):
                                   + within_tile % groups_per_tile_row * (lanes * vec))
                     column += vector % lanes * 8
                     cancelled = group_cancelled
-                    if cutlass.const_expr(self.wait_for_inputs and not (
-                            self.poll_once_per_group and self.publish_ready
-                            and self.column_group_major)):
+                    if cutlass.const_expr(wait_for_inputs and not poll_group):
                         ready_ptr = cute.make_ptr(cutlass.Int32, ready_groups[0],
                                                   cute.AddressSpace.gmem, assumed_align=4)
                         cancel_ptr = cute.make_ptr(cutlass.Int32, ready_groups[1],
@@ -251,6 +252,6 @@ class RegisterIntraNodeKernel(_CombineKernel):
 
 
 class RegisterInterNodeKernel(RegisterIntraNodeKernel):
-    """Post-RDMA reduction: no polling or publication; rows index original tokens."""
+    """Reduce node sums in original token order, optionally waiting for each incoming group."""
 
     wait_for_inputs = False

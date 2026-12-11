@@ -792,6 +792,8 @@ def add_down_arguments(parser):
                              "per-batch uploads each M batch before gather readiness")
     parser.add_argument("--inter-node-combine", action="store_true",
                         help="combine node sums into original token order after local combine and any RDMA returns")
+    parser.add_argument("--inter-node-combine-per-group", action=argparse.BooleanOptionalAction, default=False,
+                        help="after local combine, reduce each column group as incoming RDMA returns become visible")
     parser.add_argument("--inter-node-combine-ctas", type=int, default=None,
                         help="positive CTA count for inter-node combine; defaults to GPU SM count")
     parser.add_argument("--prebind-combine-output", action="store_true",
@@ -892,6 +894,8 @@ def validate_down_arguments(args):
         raise ValueError("--check-inter-node-combine requires --inter-node-combine")
     if args.prebind_combine_output and not args.inter_node_combine:
         raise ValueError("--prebind-combine-output requires --inter-node-combine")
+    if args.inter_node_combine_per_group and not (args.inter_node_combine and args.rdma_return_token_results):
+        raise ValueError("--inter-node-combine-per-group requires --inter-node-combine and --rdma-return-token-results")
     if args.inter_node_combine and not (args.intra_node_combine
                                         and args.intra_node_combine_n_tile_major_output):
         raise ValueError("--inter-node-combine requires --intra-node-combine "
@@ -2497,6 +2501,9 @@ def proxy_iterations(
     backward_enabled = getattr(down_options, "benchmark_backward", False)
     trace_return_tail = getattr(down_options, "trace_return_tail", False)
     prebind_combine_output = getattr(down_options, "prebind_combine_output", False)
+    combine_per_group = getattr(down_options, "inter_node_combine_per_group", False)
+    if combine_per_group and not hasattr(library, "rdma_proxy_enable_rdma_return_receive_publication"):
+        raise RuntimeError("--inter-node-combine-per-group requires a rebuilt native proxy with RDMA receive publication")
     delayed_backward = training is not None and backward_enabled
     if down_options is not None:
         down_options.score_returns = delayed_backward
@@ -3217,8 +3224,10 @@ def proxy_iterations(
             try:
                 if prebind_combine_output and kernel_error is None:
                     combine_output = combine.inter_node_combine.prepare_output(combine_output)
+                if combine_per_group and kernel_error is None:
+                    combine.inter_node_combine.enqueue(local_finished=combine.finished, output=combine_output)
             finally:
-                # The coordinator still owns the return work if preparing the output fails.
+                # The coordinator owns transport even if output binding or early submission fails.
                 log_startup("waiting for proxy result")
                 try:
                     if trace_return_tail:
@@ -3234,9 +3243,10 @@ def proxy_iterations(
             log_startup("proxy result received")
             try:
                 if complete_iteration is not None:
-                    # payload.result() covers reverse-RDMA completion and visibility.
-                    # Down has recorded the local combine event for this iteration.
-                    combine.inter_node_combine.run(local_finished=combine.finished, output=combine_output)
+                    if combine_per_group:
+                        combine.inter_node_combine.finish()
+                    else:
+                        combine.inter_node_combine.run(local_finished=combine.finished, output=combine_output)
             finally:
                 kernel_finished.synchronize()
                 early_up_iteration = None
@@ -3248,7 +3258,7 @@ def proxy_iterations(
                                        validate=down_options.check_projections) if save else None
                 saved = control.complete_forward(iteration, save_context, partial(backward_call, "complete_forward"))
             elif complete_iteration is not None:
-                # InterNodeCombine.run joins its CUDA stream before returning.
+                # Both final-combine schedules have joined their GPU reads.
                 if backward is not None:
                     backward_call("complete_forward", iteration)
                 else:
@@ -3443,10 +3453,12 @@ def proxy_iterations(
             binding_job.exception()
         if not success and start_barrier is not None:
             start_barrier.abort()
-        if early_up_iteration is not None:
-            cancel_polling_up(early_up_iteration)
-        if down is not None and down.intra_node_combine is not None:
-            down.intra_node_combine.abort()
+        try:
+            if early_up_iteration is not None:
+                cancel_polling_up(early_up_iteration)
+        finally:
+            if down is not None and down.intra_node_combine is not None:
+                down.intra_node_combine.abort()
         # Keep borrowed inputs, scatter destinations, and any mapped host flag
         # alive until the last possible kernel write, including launch failures.
         if kernel_stream is not None:

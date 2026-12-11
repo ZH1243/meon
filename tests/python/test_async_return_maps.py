@@ -48,6 +48,24 @@ class ReturnMapTests(unittest.TestCase):
             self.assertEqual((net.sources[1].shape[1], net.received[1].shape[1]), (sent, received))
         query.assert_not_called()
         configure.assert_called_once()
+        self.assertIsNone(net.receive_device_prefix)
+
+        # The optional call follows buffer registration and exposes the HBM address to Python.
+        host_prefix = torch.zeros(1, dtype=torch.int32)
+        device_prefix = torch.zeros_like(host_prefix)
+
+        def enable(handle, host, device):
+            configure.assert_called_once()
+            host._obj.value, device._obj.value = host_prefix.data_ptr(), device_prefix.data_ptr()
+            return 0
+
+        configure.reset_mock()
+        lib.rdma_proxy_enable_rdma_return_receive_publication = Mock(side_effect=enable)
+        options.inter_node_combine_per_group = True
+        with patch.object(torch.cuda, "synchronize"):
+            streamed = NetworkReturn(combine, options, defer_routes=True)
+        self.assertEqual(streamed.receive_device_prefix, device_prefix.data_ptr())
+        lib.rdma_proxy_enable_rdma_return_receive_publication.assert_called_once()
 
     def test_stable_views_counts_and_independent_consumer_waits(self):
         torch = self.torch

@@ -198,12 +198,25 @@ uintptr_t Proxy::configure_rdma_returns(
     return state.device_prefix;
 }
 
+std::pair<uintptr_t, uintptr_t> Proxy::enable_rdma_return_receive_publication() {
+    if (!initialized_ || iteration_prepared_ || !rdma_returns_ || rdma_returns_->active)
+        throw std::runtime_error("configure RDMA returns before enabling receive publication, before iteration zero");
+    auto& state = *rdma_returns_;
+    if (!state.receive_ready) {
+        state.receive_owner_flush_required = gpudirect_rdma_writes_need_owner_flush(
+            config_.cuda_device_id, config_.mock_mode);
+        state.receive_ready = std::make_unique<ReturnReadyPublication>(config_.cuda_device_id, config_.mock_mode);
+    }
+    return {state.receive_ready->host_address(), state.receive_ready->device_address()};
+}
+
 void Proxy::prepare_rdma_returns(uint64_t iteration) {
     if (!rdma_returns_) return;
     auto& state = *rdma_returns_;
     if (!state.complete || (state.active && iteration != state.iteration + 1) || (!state.active && iteration != 0))
         throw std::runtime_error("previous RDMA return iteration is not complete");
     __atomic_store_n(state.host_prefix, 0, __ATOMIC_RELEASE);
+    if (state.receive_ready) state.receive_ready->reset();
     state.iteration = iteration;
     state.active = true;
     state.complete = false;
@@ -264,6 +277,23 @@ void Proxy::service_rdma_returns() const {
             ++p.next_group;
         }
     }
+    // All local combine stores precede its final outgoing prefix. The consumer also
+    // waits on the kernel's end event. Coalesce earlier arrivals into the first write.
+    if (!state.receive_ready || static_cast<std::size_t>(ready) != state.groups) return;
+    const auto published = state.receive_ready->host_value();
+    if (published == ready) return;
+    const uint64_t base = state.iteration * state.groups;
+    uint64_t received = base + state.groups;
+    for (const auto& p : state.peers)
+        for (const auto& worker : peers_[p.peer_index].workers)
+            received = std::min(received, worker->return_recv_markers());
+    if (received > base + static_cast<uint64_t>(published)) {
+        // The ordered end marker covers all writes on its QP, including an empty group.
+        // Establish visibility to the owning GPU before its resident kernel can observe the flag.
+        if (state.receive_owner_flush_required)
+            flush_gpudirect_rdma_writes(config_.cuda_device_id, config_.mock_mode);
+        state.receive_ready->publish(static_cast<int32_t>(received - base));
+    }
 }
 
 void Proxy::finish_rdma_returns() const {
@@ -280,7 +310,9 @@ void Proxy::finish_rdma_returns() const {
         cuda_buffers_.check_down_metadata_error();
         service_rdma_returns();
         check_forwarding_error();
-        bool complete = true;
+        // A final CQ marker may have arrived just after service_rdma_returns sampled it.
+        bool complete = !state.receive_ready ||
+            static_cast<std::size_t>(state.receive_ready->host_value()) == state.groups;
         for (auto& p : state.peers) {
             if (p.next_group != state.groups) complete = false;
             for (const auto& worker : peers_[p.peer_index].workers) {
@@ -295,7 +327,9 @@ void Proxy::finish_rdma_returns() const {
         std::this_thread::sleep_for(std::chrono::microseconds(10));
     }
     if (config_.rdma_return_tail_nvtx_enabled) mark_iteration("meon/return_tail/all_markers", state.iteration);
-    if (gpudirect_rdma_writes_need_owner_flush(config_.cuda_device_id, config_.mock_mode))
+    if (state.receive_ready)
+        state.receive_ready->drain();
+    else if (gpudirect_rdma_writes_need_owner_flush(config_.cuda_device_id, config_.mock_mode))
         flush_gpudirect_rdma_writes(config_.cuda_device_id, config_.mock_mode);
     state.complete = true;
     if (config_.rdma_return_tail_nvtx_enabled) mark_iteration("meon/return_tail/receive_visible", state.iteration);

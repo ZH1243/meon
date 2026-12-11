@@ -242,6 +242,33 @@ for control in auto gloo; do
 done
 ```
 
+### Streaming inter-node combine on Hopper
+
+Rebuild the shared library on both hosts. Add `--inter-node-combine-per-group` to the example arguments on both nodes to overlap the final combine with incoming reverse RDMA. Use `NODE_RANK=0` and `NODE_RANK=1` on the respective hosts with their usual fabric settings.
+
+```bash
+export RDMA_PROXY_BUILD_DIR="${RDMA_PROXY_BUILD_DIR:-$PWD/build-hopper}"
+cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared -j4
+torchrun --nnodes=2 --nproc_per_node=8 --node_rank="${NODE_RANK:?}" \
+    --master_addr="${MASTER_ADDR:?}" --master_port="${MASTER_PORT:-29500}" \
+    examples/run_forward2.py --mode=forward-only --inter-node-combine-per-group
+```
+
+The H800 profile has 14 groups of 512 columns. A single final kernel waits for local combine to finish, then reduces each group once every receive QP has delivered it and its data is visible to the GPU. The worker joins outstanding sends before retiring the layer. Omitting the flag selects the original whole-return wait. Library callers can set `inter_node_combine_per_group=True` in `initialize_proxy`.
+
+For a numerical comparison, add `--check --num_iterations=3 --num_tokens=1024 --token_dimension=1024` to the torchrun command on both nodes and run with the flag enabled and disabled. Each layer checks two groups against the dense reference. To measure the full workload, compare steady-state layer times across all 16 ranks. With streaming enabled the final kernel can start before the last receive marker, and its duration includes time waiting for late groups. The return-tail report's `last_cq_to_combine_us` and `resumed_to_launch_api_us` can therefore be negative.
+
+Local verification used arm64 macOS 15.6.1, a Debug mock build, Python 3.9.12 and CPU PyTorch 1.13.1. The suites passed 49 native and 254 Python tests, with 8 and 18 skipped respectively. The mock tests exercised delayed receive QPs, outstanding sends, repeated return epochs, empty routes and cancellation. The CUDA numerical and two-node overlap checks require the Hopper hosts.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/mock -R '^test_rdma_returns$' --repeat until-fail:10 --output-on-failure
+env QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap \
+    OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /Users/zhuhao/opt/anaconda3/bin/python3 \
+    -B -m unittest discover -s tests/python -q
+```
+
 ### Profile the forward return tail on H800
 
 Use the updated checkout with the original workload and fabric settings on both hosts. Set `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. From the project root, set the following paths in both shells and rebuild once per distinct build directory.

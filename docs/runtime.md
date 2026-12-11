@@ -3294,15 +3294,19 @@ both existing prepared-forwarding / down-GEMM commands:
 
 `--inter-node-combine` is opt-in and requires `--intra-node-combine` and
 `--intra-node-combine-n-tile-major-output`. With multiple nodes it additionally
-requires `--rdma-return-token-results` and all its existing prerequisites. It runs after native reverse-RDMA completion
-(including receive visibility) and local intra-node combine completion. A single
+requires `--rdma-return-token-results` and all its existing prerequisites. By default
+the worker joins reverse RDMA and waits for local intra-node combine completion. A single
 CuTe kernel gathers the local staging node sum and each remote returned node sum,
 accumulates in FP32 in ascending node order, and writes a contiguous
-`[num_tokens, token_dimension]` tensor in original source-token order. There is
-no separate scatter kernel, no atomics, and no group-readiness polling. Tokens
-without contributions are written zero. Routing weights, when enabled, have
-already been applied by the down epilogue; this stage only sums input node
-partials already rounded to their BF16/FP16 storage precision.
+`[num_tokens, token_dimension]` tensor in original source-token order. Tokens
+without contributions receive zero. The down epilogue applies any routing weights
+before the node sums are rounded to BF16/FP16.
+
+With `--inter-node-combine-per-group`, the final stream waits for the local
+combine event and the kernel reads each column group once the proxy publishes
+its receive-ready prefix to HBM. Its CUDA-event time includes any wait for
+incoming groups. The worker still joins outgoing sends and the final consumer
+before reusing the buffers. [Two-node Hopper example](python-library.md#streaming-inter-node-combine-on-hopper)
 
 For a single-node run, retain the existing down-GEMM, NVLink-return, and
 intra-node-combine prerequisites, and append only:
@@ -3361,6 +3365,8 @@ python -m unittest discover -s tests/python -p test_inter_node_combine.py -v
 
 The tests cover unequal and shuffled x3 domains, missing contributions, empty
 inputs, BF16/FP16, multiple tile widths, and changed payloads across iterations.
+The streamed test releases three groups in sequence, including a partial final
+group, checks group-zero score gradients, and cancels a consumer waiting for data.
 
 ## Standalone all-ready intra-node combine benchmark
 

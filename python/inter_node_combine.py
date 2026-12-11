@@ -24,14 +24,16 @@ def inverse_token_rows(token_lists, num_tokens):
 
 
 class TokenOrderCombine:
-    """All inputs must be complete before run(); run joins before buffer reuse.
+    """Reduce complete inputs or consume an incoming RDMA prefix on the combine stream.
 
     Inputs are in ascending node order. Fixed routes omit empty domains from the
     compiled tuple. Dynamic routes retain all domains so they can grow later.
     """
 
+    _pending = None
+
     def __init__(self, inputs, token_lists, num_tokens, check=False, ctas=None, capacity_buffers=None,
-                 *, prepared_rows=None, score_buffers=None):
+                 *, prepared_rows=None, score_buffers=None, receive_prefix=None, cancel=None, group_tiles=1):
         import torch
         import cuda.bindings.driver as cuda
         import cutlass.cute as cute
@@ -54,6 +56,14 @@ class TokenOrderCombine:
                 or not prepared_rows.is_contiguous()):
             raise ValueError("invalid dynamic inter-node combine row table or capacity buffers")
         tiles, _, tile = first.shape
+        self.per_group = receive_prefix is not None
+        self.cancel = cancel
+        if self.per_group:
+            if receive_prefix <= 0 or receive_prefix % 4 or not 0 < group_tiles <= tiles:
+                raise ValueError("per-group inter-node combine requires an aligned receive prefix and a valid group size")
+            if (cancel is None or cancel.numel() != 1 or cancel.dtype != torch.int32
+                    or cancel.device != first.device):
+                raise ValueError("the combine cancellation flag must be one int32 on the consuming device")
         width = tiles * tile
         if not width or tile % 8 or num_tokens * width > 2**31 - 1:
             raise ValueError("invalid inter-node width/alignment or int32 index overflow")
@@ -92,9 +102,13 @@ class TokenOrderCombine:
         self.buffers = tuple(inputs[i].view(-1) for i in active) if capacity_buffers is None else tuple(capacity_buffers)
         if num_tokens:
             self.launch_stream = cuda.CUstream(self.stream.cuda_stream)
+            self.ready_addresses = (torch.tensor([receive_prefix, cancel.data_ptr()],
+                                                 dtype=torch.int64, device=first.device)
+                                    if self.per_group else None)
             self.arguments = (
                 tuple(from_dlpack(b, assumed_align=16) for b in self.buffers) if active else None,
-                from_dlpack(self.rows), from_dlpack(self.output, assumed_align=16), None,
+                from_dlpack(self.rows), from_dlpack(self.output, assumed_align=16),
+                from_dlpack(self.ready_addresses) if self.per_group else None,
             )
             vec = 32
             while tile % vec:
@@ -105,7 +119,9 @@ class TokenOrderCombine:
             kernel = RegisterInterNodeKernel(
                 tuple(num_tokens if capacity_buffers is not None else counts[i] for i in active), width, tile,
                 self.num_ctas,
-                vec, 256, False, 0)
+                vec, 256, self.per_group, 0)
+            kernel.stream_input_groups = self.per_group
+            kernel.group_tiles = group_tiles
             kernel.source_tokens = num_tokens
             kernel.dynamic_strides = capacity_buffers is not None
             kernel.lanes_per_group = lanes
@@ -118,6 +134,19 @@ class TokenOrderCombine:
             self.compiled = cute.compile(kernel, *self.arguments, self.launch_stream)
         # Setup uploads must precede the first launch on the private stream.
         torch.cuda.synchronize(first.device)
+        if self.per_group and self.compiled is not None:
+            # Exercise first-use CUDA module loading before the host drives live returns.
+            # Cancellation suppresses reads of the uninitialized receive buffers and maps.
+            with torch.cuda.stream(self.stream):
+                cancel.fill_(1)
+                try:
+                    self.compiled(*self.arguments, self.launch_stream)
+                    if score_buffers is not None:
+                        self.score_compiled(*self.arguments, self.launch_stream,
+                                            self.score_buffers, (from_dlpack(prototype),))
+                finally:
+                    cancel.zero_()
+                    self.stream.synchronize()
 
     def _output_arguments(self, output):
         if output is None:
@@ -139,34 +168,55 @@ class TokenOrderCombine:
         arguments[2].__c_pointers__()
         return _PreparedOutput(output, arguments)
 
-    def run(self, *, local_finished=None, output=None, scores=None):
-        """Native returns must be visible. Order local output reads after its producer."""
+    def enqueue(self, *, local_finished=None, output=None, scores=None):
+        """Submit after the current local producer event. The caller joins transport and GPU work."""
+        if self._pending is not None:
+            raise RuntimeError("previous inter-node combine is still active")
         if local_finished is not None:
             self.stream.wait_event(local_finished)
         self.start.record(self.stream)
-        try:
-            if self.compiled is not None:
-                if isinstance(output, _PreparedOutput):
-                    output, arguments = output
-                    stream = self.launch_stream
-                else:
-                    arguments = self._output_arguments(output)
-                    stream = self.cuda.CUstream(self.stream.cuda_stream)
-                if scores is None:
-                    self.compiled(*arguments, stream)
-                else:
-                    from cutlass.cute.runtime import from_dlpack
-                    if (scores.shape != (self.num_tokens, 8) or scores.dtype != self.torch.float32
-                            or scores.device != self.output.device or not scores.is_contiguous()):
-                        raise ValueError("dScores requires a contiguous FP32 [tokens, 8] output on the combine device")
-                    self.score_compiled(*arguments, stream, self.score_buffers, (from_dlpack(scores),))
-            self.end.record(self.stream)
-        finally:
-            # Also join a partially successful launch before exceptional teardown.
-            self.stream.synchronize()
+        arguments = None
+        if self.compiled is not None:
+            if isinstance(output, _PreparedOutput):
+                output, arguments = output
+                stream = self.launch_stream
+            else:
+                arguments = self._output_arguments(output)
+                stream = self.cuda.CUstream(self.stream.cuda_stream)
+        # Keep caller-owned tensors and their descriptors alive even if the end record fails.
+        self._pending = (output, arguments, scores)
+        if self.compiled is not None:
+            if scores is None:
+                self.compiled(*arguments, stream)
+            else:
+                from cutlass.cute.runtime import from_dlpack
+                if (scores.shape != (self.num_tokens, 8) or scores.dtype != self.torch.float32
+                        or scores.device != self.output.device or not scores.is_contiguous()):
+                    raise ValueError("dScores requires a contiguous FP32 [tokens, 8] output on the combine device")
+                self.score_compiled(*arguments, stream, self.score_buffers, (from_dlpack(scores),))
+        self.end.record(self.stream)
+
+    def join(self):
+        self.stream.synchronize()
+        self._pending = None
+
+    def finish(self):
+        if self._pending is None:
+            raise RuntimeError("no inter-node combine is pending")
+        output = self._pending[0]
+        self.join()
         self.elapsed_ms = self.start.elapsed_time(self.end)
         if self.check_enabled:
             self.check(output=output)
+
+    def run(self, *, local_finished=None, output=None, scores=None):
+        """Synchronous entry point for callers that have already joined RDMA returns."""
+        try:
+            self.enqueue(local_finished=local_finished, output=output, scores=scores)
+        except BaseException:
+            self.join()
+            raise
+        self.finish()
 
     def bind_routes(self, inputs, token_lists):
         """Replace live domains while retaining the registered storage and compiled launch."""
@@ -205,16 +255,21 @@ class InterNodeCombine(TokenOrderCombine):
             capacity_buffers = tuple(
                 combine.storage_for_node(node) if node == combine.exchange.node
                 else combine.rdma_return.receive_storage[node] for node in combine.nodes)
+        per_group = getattr(options, "inter_node_combine_per_group", False)
         super().__init__(inputs, token_lists, num_tokens, options.check_inter_node_combine,
                          ctas=options.inter_node_combine_ctas, capacity_buffers=capacity_buffers,
                          prepared_rows=rows,
+                         receive_prefix=combine.rdma_return.receive_device_prefix if per_group else None,
+                         cancel=combine.cancel if per_group else None,
+                         group_tiles=combine.group_tiles if per_group else 1,
                          score_buffers=(tuple(combine.score_storage.scores[i] if node == combine.exchange.node
                                               else combine.rdma_return.receive_scores[node]
                                               for i, node in enumerate(combine.nodes))
                                         if getattr(combine, "score_storage", None) is not None else None))
         row_builder = "native" if self._build_rows is not None else "python"
+        schedule = "per RDMA receive group" if per_group else "after local combine and any RDMA returns"
         print(f"Inter-node combine: CTAs={self.num_ctas}, output={tuple(self.output.shape)} row-major, "
-              "original token order; runs after local combine and any RDMA returns, "
+              f"original token order; runs {schedule}, "
               f"row_builder={row_builder}", flush=True)
 
     @staticmethod

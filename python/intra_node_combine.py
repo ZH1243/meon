@@ -67,6 +67,10 @@ class IntraNodeCombine:
         self.inter_node_combine = None
         self.check_enabled = options.check_intra_node_combine
         self.cancel = torch.zeros(1, dtype=torch.int32, device=self.device)
+        # A full-grid inter-node consumer can occupy all SMs while polling. Cancel
+        # both consumers with a pinned H2D copy that needs no resident GPU thread.
+        self.cancel_value = (torch.ones(1, dtype=torch.int32, device="cpu", pin_memory=True)
+                             if getattr(options, "inter_node_combine_per_group", False) else None)
         width = int(exchange.down.up.x_buffers[0].shape[1])
         tile = options.down_tile_n
         vec = options.intra_node_combine_elements_per_thread
@@ -437,7 +441,12 @@ class IntraNodeCombine:
         # Unblock polling if a CPU proxy fails before publishing the final group.
         if self.launched:
             with self.torch.cuda.stream(self.control_stream):
-                self.cancel.fill_(1)
+                if self.cancel_value is None:
+                    self.cancel.fill_(1)
+                else:
+                    self.cancel.copy_(self.cancel_value, non_blocking=True)
             self.control_stream.synchronize()
             self.stream.synchronize()
+            if self.cancel_value is not None and self.inter_node_combine is not None:
+                self.inter_node_combine.join()
             self.launched = False

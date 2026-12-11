@@ -140,7 +140,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    benchmark_peer_reuse=True, down_output_reset="before-down", fail_done_epoch=None, backward=False,
                    first_reserved=False, ready_replay=False, fail_scatter_reservation=False, training_driver=None,
                    native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False,
-                   prebind_combine_output=False, fail_prebind_epoch=None):
+                   prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -179,6 +179,16 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         if split_api:
             library.rdma_proxy_run_iteration_payload = status("payload-ready")
             library.rdma_proxy_complete_iteration = status("iteration-done")
+        if combine_per_group:
+            enqueued = [threading.Event() for _ in rows_per_epoch]
+            def wait_for_consumer(handle, epoch):
+                self.assertTrue(enqueued[epoch].wait(3), "worker waited for transport before submitting combine")
+                events.append(("payload-ready", epoch))
+                if epoch == fail_receive_epoch:
+                    raise RuntimeError("injected RDMA receive failure")
+                return 0
+            library.rdma_proxy_run_iteration_payload = wait_for_consumer
+            library.rdma_proxy_enable_rdma_return_receive_publication = Mock()
         if backward:
             library.rdma_proxy_complete_forward = status("forward-done")
             library.rdma_proxy_begin_training_forward = status("begin-forward")
@@ -540,6 +550,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   down_gather_table=True, down_gather_table_expert_waves=True,
                                   down_gather_table_publish_ready=True, return_token_results=native_returns,
                                   intra_node_combine=native_returns, inter_node_combine=inter_combine,
+                                  inter_node_combine_per_group=combine_per_group,
                                   trace_return_tail=trace_return_tail, prebind_combine_output=prebind_combine_output,
                                   return_token_timeout=2, down_output_reset=down_output_reset,
                                   check_return_token_results=need_counts, check_intra_node_combine=False,
@@ -625,6 +636,16 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                             raise RuntimeError("injected inter-node combine stream failure")
                         events.append(("inter-gpu-finished",))
                     inter.run.side_effect = run_inter
+                    if combine_per_group:
+                        def enqueue(*, local_finished, output):
+                            self.assertIs(local_finished, intra.finished)
+                            if prebind_combine_output:
+                                self.assertEqual(output[0], "prepared-output")
+                            events.append(("inter-enqueue", epoch_installed))
+                            enqueued[epoch_installed].set()
+                        inter.enqueue.side_effect = enqueue
+                        inter.finish.side_effect = lambda: events.append(("inter-finish", epoch_installed))
+                        intra.abort.side_effect = lambda: events.append(("abort-combines",))
                     stack.enter_context(patch("inter_node_combine.InterNodeCombine", return_value=inter))
                 maps.start.side_effect = lambda epoch: events.append(("start-maps", epoch))
                 exchange.arm_and_bind_maps.side_effect = lambda epoch: events.append(("arm-maps", epoch))
@@ -674,6 +695,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected stats conversion failure"))
             if fail_inter_epoch is not None:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected inter-node combine stream failure"))
+            if fail_receive_epoch is not None:
+                stack.enter_context(self.assertRaisesRegex(RuntimeError, "injected RDMA receive failure"))
             if fail_prebind_epoch is not None:
                 stack.enter_context(self.assertRaisesRegex(ValueError, "injected output preparation failure"))
             if fail_done_epoch is not None:
@@ -1284,6 +1307,24 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertLess(at("python_resumed"), step.index(("inter-run",)))
                 else:
                     self.assertFalse(marks)
+
+    def test_streamed_combine_joins_receive_and_gpu_before_retirement(self):
+        for failure in (None, 1):
+            with self.subTest(failure=failure), patch(
+                    "down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):
+                events, _ = self.run_worker(compute=True, scatter_publication="threaded", native_returns=True,
+                                            inter_combine=True, rows_per_epoch=(2, 0, 1), down_factory=self.down_factory,
+                                            combine_per_group=True, prebind_combine_output=True, fail_receive_epoch=failure)
+            for epoch in range(3 if failure is None else failure):
+                order = [("prepare-output", epoch, None), ("inter-enqueue", epoch), ("payload-ready", epoch),
+                         ("inter-finish", epoch), ("iteration-done", epoch)]
+                self.assertEqual(sorted(order, key=events.index), order)
+            if failure is not None:
+                self.assertLess(events.index(("inter-enqueue", failure)), events.index(("abort-combines",)))
+                self.assertLess(events.index(("abort-combines",)), events.index(("close", False)))
+                self.assertNotIn(("iteration-done", failure), events)
+                self.assertNotIn(("inter-finish", failure), events)
+            self.assertNotIn(("inter-run",), events)
 
     def test_inter_combine_failure_keeps_iteration_open_until_shutdown(self):
         with patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=None):

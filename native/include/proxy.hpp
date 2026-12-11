@@ -127,6 +127,7 @@ public:
     uintptr_t configure_rdma_returns(const RdmaProxyNetworkReturnBuffer* buffers, std::size_t count,
         std::size_t width, std::size_t tile, std::size_t group_tiles, std::size_t element_bytes,
         std::size_t chunk_bytes, uint64_t timeout_ms);
+    std::pair<uintptr_t, uintptr_t> enable_rdma_return_receive_publication();
     void check_rdma_return(int peer, const std::string& sent, const std::string& received) const;
     void shutdown();
     const RouterExpertMetadata& router_expert_metadata_for_source(
@@ -150,6 +151,8 @@ private:
     struct RdmaReturnState {
         int32_t* host_prefix{nullptr};
         uintptr_t device_prefix{0};
+        std::unique_ptr<ReturnReadyPublication> receive_ready;
+        bool receive_owner_flush_required{false};
         uint64_t iteration{0}, timeout_ms{0};
         std::size_t groups{0};
         std::size_t width{0}, tile{0}, group_tiles{0}, element_bytes{0}, chunk_bytes{0};

@@ -690,6 +690,15 @@ RDMA_PROXY_C_API int rdma_proxy_configure_rdma_returns(
     RdmaProxyHandle* handle, const RdmaProxyNetworkReturnBuffer* buffers, uint64_t count,
     uint64_t width, uint64_t tile_n, uint64_t group_tiles, uint64_t element_bytes,
     uint64_t chunk_bytes, uint64_t timeout_ms, uintptr_t* mapped_device_prefix);
+/* Optional local consumer, enabled after configuring RDMA returns and before iteration zero.
+ * Both borrowed int32 addresses live until shutdown. The pinned host value counts groups
+ * queued for publication. A system acquire of the separate HBM value N permits reading
+ * groups [0,N) from every remote peer, with GPUDirect visibility to the owning GPU.
+ * Each return epoch resets both to zero. Enqueue the consumer after recording this epoch's
+ * local combine event, wait on that event in the consumer stream, and provide cancellation
+ * if transport fails. Join the consumer before buffer reuse, epoch reset or shutdown. */
+RDMA_PROXY_C_API int rdma_proxy_enable_rdma_return_receive_publication(
+    RdmaProxyHandle* handle, uintptr_t* host_address, uintptr_t* device_address);
 /* Optional post-iteration SHA256 transport check; same-index peers call in rank order. */
 RDMA_PROXY_C_API int rdma_proxy_check_rdma_return(
     RdmaProxyHandle* handle, int32_t peer, const char* sent_sha256, const char* received_sha256);

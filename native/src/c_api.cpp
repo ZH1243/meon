@@ -1214,6 +1214,19 @@ extern "C" int rdma_proxy_configure_rdma_returns(
     } catch (...) { return record_current_exception(); }
 }
 
+extern "C" int rdma_proxy_enable_rdma_return_receive_publication(
+    RdmaProxyHandle* handle, uintptr_t* host_address, uintptr_t* device_address) {
+    clear_error();
+    try {
+        if (!handle || !handle->initialized || handle->shut_down || !host_address || !device_address)
+            throw std::runtime_error("invalid RDMA return receive publication request");
+        const auto addresses = handle->proxy.enable_rdma_return_receive_publication();
+        *host_address = addresses.first;
+        *device_address = addresses.second;
+        return 0;
+    } catch (...) { return record_current_exception(); }
+}
+
 extern "C" int rdma_proxy_check_rdma_return(
     RdmaProxyHandle* handle, int32_t peer, const char* sent_sha256, const char* received_sha256) {
     clear_error();

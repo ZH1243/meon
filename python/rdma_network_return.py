@@ -71,6 +71,16 @@ class NetworkReturn:
                                    combine.output.element_size(), options.rdma_return_chunk_bytes,
                                    max(1, int(options.return_token_timeout * 1000)), ctypes.byref(prefix)))
         self.device_prefix = prefix.value
+        self.receive_device_prefix = None
+        if getattr(options, "inter_node_combine_per_group", False):
+            enable = exchange.library.rdma_proxy_enable_rdma_return_receive_publication
+            enable.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+            enable.restype = ctypes.c_int
+            host, device = ctypes.c_size_t(), ctypes.c_size_t()
+            exchange.require(enable(exchange.handle, ctypes.byref(host), ctypes.byref(device)))
+            if not device.value:
+                raise RuntimeError("the native proxy returned an empty RDMA receive-ready address")
+            self.receive_device_prefix = device.value
         print(f"RDMA returns: registered combine outputs, peers={list(self.received)}, "
               f"groups={combine.num_groups}, chunk_bytes={options.rdma_return_chunk_bytes}", flush=True)
 

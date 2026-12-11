@@ -1,8 +1,10 @@
 """CPU map tests and opt-in Hopper/Blackwell post-RDMA reduction tests."""
 import ctypes
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -12,6 +14,21 @@ from inter_node_combine import InterNodeCombine, TokenOrderCombine, inverse_toke
 
 
 class LaunchTests(unittest.TestCase):
+    def test_abort_wakes_and_joins_both_consumers(self):
+        from intra_node_combine import IntraNodeCombine
+        combine = IntraNodeCombine.__new__(IntraNodeCombine)
+        calls = Mock()
+        combine.launched = True
+        combine.stream, combine.control_stream = calls.local, calls.control
+        combine.cancel, combine.cancel_value = calls.cancel, object()
+        combine.inter_node_combine = calls.inter
+        combine.torch = SimpleNamespace(cuda=SimpleNamespace(stream=lambda _: nullcontext()))
+        combine.abort()
+        calls.cancel.copy_.assert_called_once_with(combine.cancel_value, non_blocking=True)
+        self.assertEqual([c[0] for c in calls.mock_calls],
+                         ["cancel.copy_", "control.synchronize", "local.synchronize", "inter.join"])
+        self.assertFalse(combine.launched)
+
     def test_current_local_event_precedes_each_launch(self):
         combine = TokenOrderCombine.__new__(TokenOrderCombine)
         calls = Mock()
@@ -291,6 +308,76 @@ class DynamicMappingTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('RDMA_PROXY_TEST_CUDA') == '1', 'requires CUDA opt-in')
 class KernelTests(unittest.TestCase):
+    def test_streamed_receive_groups_reuse_partial_group_and_cancel(self):
+        import torch
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10):
+            self.skipTest("requires SM90 or SM100/SM103")
+        sys.path.insert(0, os.environ.get("QUACK_ROOT", str(
+            Path(__file__).resolve().parents[3] / "quack_for_communication_overlap")))
+        tokens, tiles, tile = 5, 5, 128
+        domains = [[4, 1], [1, 3, 0]]
+        inputs = [torch.empty((tiles, len(ids), tile), device="cuda", dtype=torch.bfloat16) for ids in domains]
+        prefix = torch.zeros(1, device="cuda", dtype=torch.int32)
+        cancel = torch.zeros_like(prefix)
+        stop = torch.ones(1, dtype=torch.int32, pin_memory=True)
+        score_inputs = [torch.randn((len(ids), 8), device="cuda") for ids in domains]
+        expected_scores = torch.zeros((tokens, 8), device="cuda")
+        for ids, rows in zip(domains, score_inputs):
+            expected_scores[ids] += rows
+        remote_scores = score_inputs[1].clone()
+        score_inputs[1].fill_(float("nan"))
+        combine = TokenOrderCombine(inputs, domains, tokens, ctas=2, receive_prefix=prefix.data_ptr(),
+                                    cancel=cancel, group_tiles=2, score_buffers=score_inputs)
+        local_done = torch.cuda.Event()
+        producer = torch.cuda.current_stream()
+        for epoch in range(2):
+            # The overlapping token, absent token and partial last group have independent reference rows.
+            values = [torch.randn((len(ids), tiles * tile), device="cuda").to(torch.bfloat16)
+                      for ids in domains]
+            expected = torch.zeros_like(combine.output, dtype=torch.float32)
+            for ids, rows in zip(domains, values):
+                expected[ids] += rows.float()
+            expected = expected.to(torch.bfloat16)
+            output = torch.empty_like(combine.output)
+            inputs[0].copy_(values[0].view(-1, tiles, tile).transpose(0, 1))
+            remote = values[1].view(-1, tiles, tile).transpose(0, 1).contiguous()
+            inputs[1].fill_(float("nan"))
+            prefix.zero_()
+            scores = torch.full_like(expected_scores, float("nan")) if epoch == 1 else None
+            local_done.record(producer)
+            destination = output if epoch == 0 else combine.prepare_output(output)
+            combine.enqueue(local_finished=local_done, output=destination, scores=scores)
+            try:
+                for g, first in enumerate(range(0, tiles, 2)):
+                    self.assertFalse(combine.end.query())
+                    inputs[1][first:first + 2].copy_(remote[first:first + 2])
+                    if g == 0 and scores is not None:
+                        score_inputs[1].copy_(remote_scores)
+                    prefix.fill_(g + 1)
+                    producer.synchronize()
+                deadline = time.monotonic() + 5
+                while not combine.end.query() and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                self.assertTrue(combine.end.query(), "final consumer did not retire all three groups")
+                combine.finish()
+            finally:
+                cancel.copy_(stop, non_blocking=True)
+                producer.synchronize()
+                combine.join()
+                cancel.zero_()
+            torch.testing.assert_close(output, expected, atol=0, rtol=0)
+            if scores is not None:
+                torch.testing.assert_close(scores, expected_scores, atol=0, rtol=0)
+        # A failed transport can leave the kernel waiting on group zero indefinitely.
+        prefix.zero_()
+        combine.output.fill_(123)
+        local_done.record(producer)
+        combine.enqueue(local_finished=local_done)
+        cancel.copy_(stop, non_blocking=True)
+        producer.synchronize()
+        combine.join()
+        self.assertTrue((combine.output == 123).all().item())
+
     def test_score_columns_follow_token_order_and_overwrite_missing_rows(self):
         import torch
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10):

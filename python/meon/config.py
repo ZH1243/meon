@@ -16,6 +16,8 @@ class _LibraryParser(argparse.ArgumentParser):
 
 
 def _apply_options(argv, options, parser):
+    if "num_forward_calls" in options and "num_iterations" in options:
+        raise TypeError("pass only one of num_forward_calls and num_iterations")
     for key, value in options.items():
         if key in ("config", "config_path"):
             argv.extend(["--config", os.fspath(value)])

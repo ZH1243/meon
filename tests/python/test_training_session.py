@@ -24,6 +24,24 @@ except ImportError:
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_forward_call_budget_profiles_and_alias_precedence(self):
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        with patch.dict(os.environ, env):
+            for config, overrides, expected in (
+                ([], {}, 5),
+                (["--num_iterations=2", "--num_forward_calls=7"], {}, 7),
+                (["--num_forward_calls=7", "--num_iterations=2"], {}, 2),
+                ({"num_iterations": 4}, {"num_forward_calls": 9}, 9),
+                ({"num_forward_calls": 8}, {"num_iterations": 3}, 3),
+            ):
+                with self.subTest(config=config, overrides=overrides):
+                    args, native, _ = resolve_config(config, overrides)
+                    self.assertEqual(args.num_forward_calls, expected)
+                    budgets = [arg for arg in native if arg.startswith(("--num_iterations=", "--num_forward_calls="))]
+                    self.assertEqual(budgets, [f"--num_iterations={expected}"])
+            with self.assertRaisesRegex(TypeError, "num_forward_calls and num_iterations"):
+                meon.initialize_proxy(num_forward_calls=9, num_iterations=3)
+
     def test_forward_only_overrides_h800_backward_settings_on_both_nodes(self):
         for rank in (0, 15):
             env = dict(RANK=str(rank), GROUP_RANK=str(rank // 8), LOCAL_RANK=str(rank % 8),

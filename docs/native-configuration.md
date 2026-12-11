@@ -3,7 +3,7 @@
 The executable and the embedded C ABI call the same parser. Start with a JSON file and apply scalar overrides in order as `--key=value`. The equivalent short form for `--config FILE` is `-c FILE`. Booleans on the command line recognize `1`, `true` and `yes` as true. JSON booleans use JSON syntax. Validation runs on the effective configuration. The Python worker and launchers supply additional options and override several native defaults, including geometry, NIC assignments and rank identity. See the [JSON profiles](../config), [native defaults](../native/include/config.hpp) and [parser and validation](../native/src/config.cpp).
 
 ```sh
-./build/rdma_cpu_proxy --config config/example_config.json --cpu_affinity=none --num_iterations=2
+./build/rdma_cpu_proxy --config config/example_config.json --cpu_affinity=none --num_forward_calls=2
 ```
 
 This example uses the native mock backend. The node profiles contain the source deployment's addresses and devices. For two-node runs use the matching node launcher on each host and set the topology overrides for that deployment. The standalone example, single-node production profile and torchrun launchers select different workloads.
@@ -20,7 +20,7 @@ Defaults in the tables are the C++ member initializers, before JSON or launcher 
 | `local_gpu_index`, `num_gpus_per_node`, `cuda_device_id` | 0 / 8 / 0 | Logical GPU, local group size and CUDA device ordinal. |
 | `num_tokens`, `token_dimension`, `tokens_per_chunk` | 0 / 0 / 1 | Source rows, elements per row and rows per receive chunk. All must be positive in the effective config. |
 | `dtype` | `bf16` | Also accepts `bfloat16`, `fp16`/`half`, `fp32`/`float` in the native transport. GEMMs have their own dtype constraints. |
-| `num_iterations`, `completion_timeout_ms` | 1 / 30000 | Iteration count and positive progress timeout. The native run loop accepts zero iterations as unbounded. Stepped embedding and return notifications need a finite count. |
+| `num_forward_calls` (alias `num_iterations`), `completion_timeout_ms` | 1 / 30000 | Forward calls per rank in the embedded MoE API, or iterations of the standalone native run loop. The timeout must be positive. The standalone loop accepts zero for an unbounded run. Stepped embedding and return notifications need a finite count. |
 | `mock_mode`, `fill_test_data`, `validate_data` | false / true / true | Enable host simulation, initialize deterministic payloads, and check native transferred payloads. Projection checks are independent. |
 | `cpu_affinity`, `log_level` | empty / `info` | On Linux use a CPU list or `auto` for the `nvidia-smi topo -m` mask. Empty or `none` disables binding. Logging levels are debug, info, warn and error. |
 | `peers` | [] | JSON array of `node_rank`, `host` and optional `port`. Supply one entry per other node. |

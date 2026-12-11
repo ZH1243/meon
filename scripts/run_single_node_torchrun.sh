@@ -42,7 +42,7 @@ if [[ -n "${RDMA_PORT:-}" ]]; then site_args+=("--rdma_port=${RDMA_PORT}"); fi
     --node_rank=0 \
     --num_nodes=1 \
     --token_dimension=4096 \
-    --num_iterations=5 \
+    --num_forward_calls=5 \
     --tokens_per_chunk=32 \
     --num_qps_per_peer=8 \
     --num_tokens=20480 \

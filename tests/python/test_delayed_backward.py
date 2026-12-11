@@ -45,15 +45,15 @@ class DelayedBackwardTests(unittest.TestCase):
         import run_forward
 
         def run(mode):
-            ep = MagicMock(local_experts=8, token_dimension=4, intermediate_size=3, num_tokens=7, num_iterations=3,
+            ep = MagicMock(local_experts=8, token_dimension=4, intermediate_size=3, num_tokens=7, num_forward_calls=3,
                            device=torch.device("cpu"), dtype=torch.float32)
             ep.forward_pass.return_value = (None, None)
             with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
                     patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), \
-                    patch.object(sys, "argv", ["run_forward.py", "--mode", mode, "--num_iterations=3"]), \
+                    patch.object(sys, "argv", ["run_forward.py", "--mode", mode, "--num_forward_calls=3"]), \
                     patch.object(run_forward, "initialize_proxy", return_value=ep) as initialize:
                 run_forward.main()
-            initialize.assert_called_once_with(["--num_iterations=3"], enable_backward=mode == "backward-enabled")
+            initialize.assert_called_once_with(["--num_forward_calls=3"], enable_backward=mode == "backward-enabled")
             ep.backward_pass.assert_not_called()
             self.assertEqual(ep.forward_pass.call_count, 3)
             return ep.forward_pass.call_args_list
@@ -84,7 +84,7 @@ class DelayedBackwardTests(unittest.TestCase):
                 patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), patch.object(sys, "argv", argv), \
                 patch.object(run_forward2, "initialize_proxy", return_value=ep) as initialize:
             run_forward2.main()
-        initialize.assert_called_once_with(["--num_tokens=9"], enable_backward=False, num_iterations=6)
+        initialize.assert_called_once_with(["--num_tokens=9"], enable_backward=False, num_forward_calls=6)
         ep.backward_pass.assert_not_called()
         calls = ep.forward_pass.call_args_list
         self.assertEqual(len(calls), 6)
@@ -155,7 +155,7 @@ class DelayedBackwardTests(unittest.TestCase):
                 with self.subTest(flags=flags), patch.object(sys, "argv", ["run_meon2.py", "--num_iterations=3", *flags]):
                     with self.assertRaisesRegex(RuntimeError, "stop before CUDA"):
                         run_meon2.main()
-                    initialize.assert_called_with(flags, num_iterations=9)
+                    initialize.assert_called_with(flags, num_forward_calls=9)
                     argv, settings = launch.call_args.args[1], launch.call_args.kwargs
                     proxy = settings["training"]
                     self.assertEqual((proxy._reserve_saved_forward_slots, proxy._saved_for_backward_slot_capacity_factor,
@@ -437,9 +437,10 @@ class SavedBufferTests(unittest.TestCase):
         from meon import initialize_proxy
         from meon import session
 
-        def engine(*args, training, down_options, **kwargs):
+        def engine(library, argv, device, *, training, down_options, **kwargs):
             training.device = torch.device("cpu")
-            self.warmup = training.bind_runtime(self.meta, 1, 2, options.get("num_iterations", 30))
+            budget, = [int(arg.split("=")[1]) for arg in argv if arg.startswith("--num_iterations=")]
+            self.warmup = training.bind_runtime(self.meta, 1, 2, budget)
             self.validate = down_options.check_projections
             self.capture.saved_forward_pool = training.reserve_saved_forwards(self.down, down_options, None)
             result = None
@@ -567,7 +568,8 @@ class SavedBufferTests(unittest.TestCase):
 
         with patch.object(Proxy, "_allocate_gradients", side_effect=AssertionError("gradient allocation")), \
                 patch("meon.saved_forward.SavedForwardPool", side_effect=AssertionError("saved slot allocation")):
-            self.assertIsNone(self.start_proxy(enable_backward=False, num_iterations=3))
+            self.assertIsNone(self.start_proxy(enable_backward=False, num_forward_calls=3))
+        self.assertEqual((self.ep.num_forward_calls, self.ep.num_iterations), (3, 3))
         self.assertEqual(self.ep._reserve_saved_forward_slots, 3)
         self.assertIsNone(self.ep.first_gradients)
         w1, w2 = self.warmup
@@ -661,7 +663,7 @@ class SavedBufferTests(unittest.TestCase):
         self.assertIsNone(self.ep._engine)
 
     def test_three_outstanding_reuse_all_buffers_across_steps(self):
-        pool = self.start_proxy(3, 0.08)  # ceil(0.08 * 8 * 8) = 6
+        pool = self.start_proxy(3, 0.08, num_forward_calls=6)  # ceil(0.08 * 8 * 8) = 6
         pointers = [self.pointers(slot) for slot in pool.slots]
         self.assertEqual([slot.h.shape for slot in pool.slots], [(6, 4)] * 3)
         slot = pool.slots[0]

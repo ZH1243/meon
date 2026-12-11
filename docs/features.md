@@ -110,7 +110,7 @@ This example explains a launch with 20,480 tokens per GPU, width 7,168, and a we
 
 | Workload and data movement | Meaning in this run |
 | --- | --- |
-| `--num_iterations=3` | Run three measured iterations (launcher default 5). |
+| `--num_forward_calls=3` | Run three measured forwards per rank (launcher default 5). `--num_iterations` is also accepted. |
 | `--num_tokens=20480`, `--token_dimension=7168` | Each source GPU supplies 20,480 tokens, the launcher default. Each token has 7,168 BF16 elements instead of the default 4,096. Expert assignments can create several routed rows per token. |
 | `--nvlink_forward_prepared_batch_chunks=64` | Keep the launcher's 64 chunks per prepared forward batch. At 32 tokens per chunk this covers up to 2,048 input rows. Routing determines how many rows each destination receives. |
 | `--nvlink_forward_prepared_first_two_batch_chunks=16` (optional) | Limit each sender's first two forwarding batches per iteration to 512 input rows each at this chunk size. Later batches use the regular limit. The default of zero uses 64 chunks from the start in this launch. |

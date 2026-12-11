@@ -1901,6 +1901,9 @@ def build_proxy_argv(
     ]
     if args.num_experts is not None:
         generated_args.append(f"--num_experts={args.num_experts}")
+    if args.num_forward_calls is not None:
+        # Older native libraries accept only this spelling.
+        generated_args.append(f"--num_iterations={args.num_forward_calls}")
     if getattr(args, "pooled_up_gemm", None) is not None:
         generated_args.append(f"--router_pooled_up_gemm_enabled={str(args.pooled_up_gemm).lower()}")
     generated_args.append("--router_backward_dispatch_enabled=" + str(getattr(args, "benchmark_backward", False)).lower())
@@ -2232,7 +2235,7 @@ def run_proxy(
             require_proxy_success(library, library.rdma_proxy_get_num_iterations(handle, ctypes.byref(iterations)),
                                   "querying num_iterations")
             if not iterations.value:
-                raise RuntimeError("benchmark metadata exchange requires a finite, nonzero --num_iterations")
+                raise RuntimeError("benchmark metadata exchange requires a finite, nonzero --num_forward_calls")
             for iteration in range(iterations.value):
                 _, elapsed_ns = benchmark_metadata.prepare(iteration, compute_extents=False)
                 require_proxy_success(library, library.rdma_proxy_prepare_iteration(handle, iteration),
@@ -2584,7 +2587,7 @@ def proxy_iterations(
         )
         if num_iterations.value == 0:
             raise RuntimeError(
-                "--concurrent-kernel requires a finite, nonzero --num_iterations"
+                "--concurrent-kernel requires a finite, nonzero --num_forward_calls"
             )
 
         if benchmark_metadata is not None:
@@ -3451,6 +3454,8 @@ def worker_parser(parser_class=argparse.ArgumentParser):
                         help="comma-separated GPU entries; use deviceA+deviceB for two devices per GPU")
     parser.add_argument("--listen-port-base", type=int, default=18515)
     parser.add_argument("--local-rank", "--local_rank", dest="launcher_local_rank", type=int)
+    parser.add_argument("--num_forward_calls", "--num_iterations", type=int, metavar="N",
+                        help="forward calls per rank for the embedded proxy, or iterations for the standalone worker")
     parser.add_argument(
         "--concurrent-kernel",
         action="store_true",

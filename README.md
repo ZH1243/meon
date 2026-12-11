@@ -37,7 +37,7 @@ For eight-GPU nodes, choose the quick start for your hardware. Each includes the
 After setting the build and fabric environment in the development guide, a minimal single-node numerical run is:
 
 ```bash
-bash scripts/run_single_node_torchrun.sh --num_tokens=1024 --num_iterations=3 --check-projections
+bash scripts/run_single_node_torchrun.sh --num_tokens=1024 --num_forward_calls=3 --check-projections
 ```
 
 For a larger single-node run, the [annotated parameter example](docs/features.md#reading-a-single-node-command) explains the workload, GEMM tiles, SM budget, forwarding and return policies, and timeouts, with Hopper and Blackwell constraints.

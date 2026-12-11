@@ -212,6 +212,8 @@ int main(int argc, char** argv) {
   "num_nodes": 2,
   "local_gpu_index": 0,
   "num_gpus_per_node": 8,
+  "num_forward_calls": 7,
+  "num_iterations": 2,
   "num_tokens": 5000,
   "token_dimension": 128,
   "tokens_per_chunk": 32,
@@ -250,9 +252,15 @@ int main(int argc, char** argv) {
     };
     const auto cli_config = rdma_proxy::load_config(5, const_cast<char**>(cli_args));
     assert(cli_config.listen_port == 18516);
+    assert(cli_config.num_iterations == 7);
     assert(cli_config.peers.size() == 1);
     assert(cli_config.peers[0].port == 18516);
     assert(cli_config.peers[0].host == "node-b-gpu1.example.com");
+
+    const char* budget_args[] = {"test_config", "--config", single_peer_config,
+                                 "--num_iterations=4", "--num_forward_calls=9", "--num_iterations=3"};
+    assert(rdma_proxy::load_config(5, const_cast<char**>(budget_args)).num_iterations == 9);
+    assert(rdma_proxy::load_config(6, const_cast<char**>(budget_args)).num_iterations == 3);
 
     const char* peer_port_args[] = {
         "test_config",

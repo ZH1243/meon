@@ -60,7 +60,7 @@ def main():
             e, d, h = ep.local_experts, ep.token_dimension, ep.intermediate_size
             w1 = torch.randn(e, 2 * h, d, **kw).mul_(1 / math.sqrt(d)).mT
             w2 = torch.randn(e, h, d, **kw).mul_(1 / math.sqrt(h))
-            for step in range(ep.num_iterations):
+            for step in range(ep.num_forward_calls):
                 x = torch.randn(ep.num_tokens, d, **kw)
                 logits = torch.randn(ep.num_tokens, 128, device=ep.device, generator=generator)
                 if options.check and step == 1:
@@ -80,7 +80,7 @@ def main():
                 if options.check:
                     check_forward(x, ids, scores, w1, w2, output)
                 if rank == 0:
-                    print(f"mode={options.mode} completed forward {step + 1}/{ep.num_iterations}", flush=True)
+                    print(f"mode={options.mode} completed forward {step + 1}/{ep.num_forward_calls}", flush=True)
         if options.report_peak_memory:
             print(f"rank={rank} mode={options.mode} peak_allocated_bytes={torch.cuda.max_memory_allocated()} "
                   f"peak_reserved_bytes={torch.cuda.max_memory_reserved()}", flush=True)

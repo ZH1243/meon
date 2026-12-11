@@ -173,7 +173,7 @@ def main():
     try:
         if options.report_peak_memory:
             torch.cuda.reset_peak_memory_stats()
-        with initialize_proxy(worker_options, num_iterations=NUM_LAYERS * options.num_iterations) as ep:
+        with initialize_proxy(worker_options, num_forward_calls=NUM_LAYERS * options.num_iterations) as ep:
             parameters = make_parameters(ep, options.check)
             for step in range(options.num_iterations):
                 with torch.cuda.nvtx.range("meon/training/step"):

@@ -518,7 +518,8 @@ enum {
 RDMA_PROXY_C_API int rdma_proxy_get_native_local_publication(
     RdmaProxyHandle* handle, uint64_t iteration, int32_t* state);
 
-/* Finite-run iteration control for embedding runtimes that own the main loop. */
+/* Finite-run iteration control for embedding runtimes that own the main loop.
+ * In the embedded MoE API this returns the configured per-rank num_forward_calls. */
 RDMA_PROXY_C_API int rdma_proxy_get_num_iterations(
     RdmaProxyHandle* handle,
     uint64_t* num_iterations);

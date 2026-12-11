@@ -1,4 +1,4 @@
---num_iterations=5
+--num_forward_calls=5
 --num_tokens=8192
 --token_dimension=7168
 --nvlink_forward_prepared_batch_chunks=32

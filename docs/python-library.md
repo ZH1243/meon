@@ -1,6 +1,6 @@
 # Use meon from a PyTorch process
 
-Each torchrun rank owns one GPU, one proxy and eight local experts. The training profile uses 16 ranks across two Hopper nodes, 128 global experts and top-8 SwiGLU routing. Its defaults reproduce the five-iteration H800 configuration with 8,192 tokens per rank, model width 7,168 and expert intermediate width 2,048. [Base launcher settings](../config/two_node_torchrun.args) · [H800 overrides](../config/h800_training.args)
+Each torchrun rank owns one GPU, one proxy and eight local experts. The training profile uses 16 ranks across two Hopper nodes, 128 global experts and top-8 SwiGLU routing. It defaults to five forward calls per rank with 8,192 tokens per call, model width 7,168 and expert intermediate width 2,048. [Base launcher settings](../config/two_node_torchrun.args) · [H800 overrides](../config/h800_training.args)
 
 ## Install on both hosts
 
@@ -30,7 +30,7 @@ With the default `enable_backward=True`, warmup borrows the first backward's gra
 ```python
 from meon import initialize_proxy
 
-with initialize_proxy(enable_backward=False, num_iterations=3) as ep:
+with initialize_proxy(enable_backward=False, num_forward_calls=3) as ep:
     for x, expert_ids, scores in three_batches:
         output, _ = ep.forward_pass(x, expert_ids, scores, w1, w2)
         consume(output)
@@ -41,7 +41,7 @@ with initialize_proxy(enable_backward=False, num_iterations=3) as ep:
 | `enable_backward=True` (default) | `(output, ctx)` | `(output, None)` | `(output, ctx)` |
 | `enable_backward=False` | `(output, None)` | `(output, None)` | Collective error |
 
-The module-level `forward_pass(ep, ...)` follows the same defaults. A forward-only proxy rejects `ep.backward_pass(...)` and the autograd entry point `ep.moe(...)`. Use `forward_pass` even if a caller's weights require gradients. The returned output belongs to the caller and has no autograd history. In either mode `num_iterations` counts successful forward calls per rank. A rejected call leaves the budget available for a retry.
+The module-level `forward_pass(ep, ...)` follows the same defaults. A forward-only proxy rejects `ep.backward_pass(...)` and the autograd entry point `ep.moe(...)`. Use `forward_pass` even if a caller's weights require gradients. The returned output belongs to the caller and has no autograd history. In either mode only successful forward calls consume the budget. A rejected call leaves the budget available for a retry.
 
 Set the initialization keyword on every rank. The ranks agree on the mode over Gloo before native transport initialization. With `MEON_TRAINING_CONTROL=auto` (the default), forward-only sessions use native TCP and node-local shared memory for forward and early-close votes when all 16 ranks report support. Rank 0 prints `meon training_control=native_tcp_shm` at startup. A rank requesting `MEON_TRAINING_CONTROL=gloo`, an older library or worker without forward-only votes, or an unavailable native channel selects Gloo for everyone. Validation errors and call mismatches use Gloo to report details before a retry.
 
@@ -57,8 +57,8 @@ With forward-packed score codes enabled, each rank runs the backward decoder onc
 from meon import initialize_proxy, forward_pass, backward_pass
 
 # w1 and w2 are the application's parameters for this rank's eight experts.
-with initialize_proxy(num_iterations=5) as ep:
-    for step in range(ep.num_iterations):
+with initialize_proxy(num_forward_calls=5) as ep:
+    for step in range(ep.num_forward_calls):
         x = next_token_batch()
         scores, expert_ids = router(x)  # scores for the selected experts
         output, ctx = forward_pass(ep, x, expert_ids, scores, w1, w2)
@@ -94,7 +94,9 @@ Here `T` is the configured local token count, `D` the model width and `I` the in
 
 Pass `save_for_backward=False` on all ranks to receive `(output, None)`. This call skips the packed-X gather, the H store and the context snapshot. It can run while previous layers have outstanding contexts. Outputs, copied activations and returned gradients belong to the caller and survive later calls and teardown. Submit tensors ready on the caller's current CUDA stream. The API joins its private streams before returning.
 
-`initialize_proxy(num_iterations=N)` budgets **N forward calls**, including forward-only calls. All ranks must use the same budget. The session closes automatically after the final forward and consumption of all its outstanding contexts. A collective early close retires any remaining contexts. The application retains ownership of an existing default process group, such as NCCL. With no existing group, meon creates and owns a Gloo default group.
+`initialize_proxy(num_forward_calls=N)` budgets **N forward calls per rank**, one per MoE layer invocation. All ranks must use the same budget. The keyword overrides `--num_forward_calls=N` in the launch profiles. Read the effective value from `ep.num_forward_calls`. Existing Python callers can use `num_iterations` and `ep.num_iterations`, and existing profiles can use `--num_iterations=N`. The three-layer examples take `--num_iterations` as their outer step count and set `num_forward_calls=3 * options.num_iterations`.
+
+The session closes automatically after the final forward and consumption of all its outstanding contexts. A collective early close retires any remaining contexts. The application retains ownership of an existing default process group, such as NCCL. With no existing group, meon creates and owns a Gloo default group.
 
 The buffer settings are ordinary worker options, like `--grouped-gemm-max-swizzle-size`. Both `initialize_proxy()` and `examples/run_meon2.py` inherit the following lines from the H800 training profile. [H800 profile](../config/h800_training.args)
 
@@ -123,7 +125,7 @@ Set `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. Set `MASTER_ADDR` to no
 ```bash
 torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
   --master-addr="$MASTER_ADDR" --master-port="${MASTER_PORT:-29500}" \
-  examples/run_meon.py --check --num_iterations=3 --num_tokens=1024 \
+  examples/run_meon.py --check --num_forward_calls=3 --num_tokens=1024 \
   --token_dimension=512 --grouped-gemm-output-dimension=256
 ```
 
@@ -159,7 +161,7 @@ export RDMA_PROXY_BUILD_DIR="$PWD/build-hopper" MEON_TRAINING_CONTROL=gloo
 launch=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
         --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" examples/run_forward.py)
 for mode in forward-only backward-enabled; do
-    "${launch[@]}" --mode="$mode" --check --num_iterations=3 --num_tokens=1024 \
+    "${launch[@]}" --mode="$mode" --check --num_forward_calls=3 --num_tokens=1024 \
         --top_k=8 --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
 done
 ```
@@ -172,7 +174,7 @@ cache_root=$(mktemp -d)
 for mode in forward-only backward-enabled; do
     stem="meon-${mode}-node${NODE_RANK}"
     QUACK_CACHE_DIR="$cache_root/$mode" nsys profile --trace=cuda,nvtx --sample=none --cuda-memory-usage=true -o "$stem" \
-        "${launch[@]}" --mode="$mode" --report-peak-memory --num_iterations=5 --num_tokens=8192 \
+        "${launch[@]}" --mode="$mode" --report-peak-memory --num_forward_calls=5 --num_tokens=8192 \
         --top_k=8 --token_dimension=7168 --grouped-gemm-output-dimension=2048 \
         2>&1 | tee "$stem.log" || exit 1
 done
@@ -315,6 +317,19 @@ done
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Forward-call budget on the Mac
+
+On an Apple M1 Max running arm64 macOS 15.6.1 and Python 3.9.12, 246 Python tests passed and 17 were skipped. The Debug native suite passed 49 tests and skipped eight CUDA tests. The regressions cover the old and new names, profile and keyword overrides, and three-layer steps in both examples. The two-node H800 check for this rename is pending. [H800 command](#three-layer-forward-only-execution-on-h800)
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+env QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap \
+    OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 \
+    /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+```
 
 ### Forward-only native call agreement on the Mac
 

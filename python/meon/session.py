@@ -89,6 +89,11 @@ class Proxy:
         """Whether the session can save contexts and run backward."""
         return self._enable_backward
 
+    @property
+    def num_forward_calls(self):
+        """Configured number of forward calls per rank."""
+        return self.num_iterations
+
     def bind_runtime(self, metadata, local_experts, intermediate_size, num_iterations, control=None):
         # This runs inside the collectively checked training setup.
         worker.validate_saved_forward_reservation(self._reserve_saved_forward_slots,
@@ -144,7 +149,7 @@ class Proxy:
         return _aligned_contiguous(w1.mT).mT, _aligned_contiguous(w2)
 
     def _stage_forward(self, x, expert_ids, scores, w1, w2):
-        if self._iteration >= self.num_iterations:
+        if self._iteration >= self.num_forward_calls:
             raise RuntimeError("all configured forwards have completed")
         torch, metadata = self._torch, self._metadata
         self._check_tensor("x", x, self._send.shape, (self.dtype,))
@@ -298,13 +303,17 @@ class Proxy:
 
 
 @_accept_saved_forward_aliases
-def initialize_proxy(config=None, *, enable_backward=True, warmup_weights=None, **options):
+def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=True, warmup_weights=None, **options):
     """Collectively initialize the H800 profile for training or forward-only execution.
 
+    num_forward_calls limits successful forwards per rank. Omit it to inherit the
+    configured budget. num_iterations is a compatibility alias.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
     Worker arguments and mappings override the launch profiles. Worker options
     passed as keywords override those settings.
     """
+    if num_forward_calls is not None:
+        options["num_forward_calls"] = num_forward_calls
     args, native_args, rank = resolve_config(config, options, enable_backward=enable_backward)
     device = int(rank["cuda_device_id"])
     torch = worker.import_torch_for_proxy(device)

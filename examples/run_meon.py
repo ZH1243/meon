@@ -72,7 +72,7 @@ def main():
             kw = dict(device=ep.device, dtype=ep.dtype)
             w1 = torch.randn(e, 2 * h, d, **kw).mul_(1 / math.sqrt(d)).mT
             w2 = torch.randn(e, h, d, **kw).mul_(1 / math.sqrt(h))
-            for step in range(ep.num_iterations):
+            for step in range(ep.num_forward_calls):
                 x = torch.randn(ep.num_tokens, d, **kw)
                 logits = torch.randn(ep.num_tokens, e * 16, device=ep.device)
                 if options.check and step == 1:
@@ -96,7 +96,7 @@ def main():
                     w1, w2 = w1.contiguous(), w2.clone()
                     w1[:, :, h:].neg_()
                 if rank == 0:
-                    print(f"Completed step {step + 1}/{ep.num_iterations}, O={tuple(output.shape)}", flush=True)
+                    print(f"Completed step {step + 1}/{ep.num_forward_calls}, O={tuple(output.shape)}", flush=True)
         if options.report_peak_memory:
             print(f"rank={rank} peak_allocated_bytes={torch.cuda.max_memory_allocated()}", flush=True)
     finally:

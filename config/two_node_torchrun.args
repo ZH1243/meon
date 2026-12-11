@@ -8,7 +8,7 @@
 --fill_test_data=false
 --validate_data=false
 --completion_poll_batch_size=64
---max_in_flight_chunks_per_qp=8
+--max_in_flight_chunks_per_qp=4
 --rdma_chunk_per_token_sge_enabled=false
 --rdma_discontinuous_token_payload_enabled=false
 --router_routing_enabled=true

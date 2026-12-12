@@ -552,6 +552,8 @@ class SavedBufferTests(unittest.TestCase):
     @staticmethod
     def backward(call, down):
         # Read the same saved operands as the activation, dW and dX kernels.
+        if call.saved.return_maps is not None:
+            down.intra_node_combine.restore_return_maps(call.saved.return_maps)
         x, h = call.saved.packed_x, down.up.saved_h
         tokens = down.inputs.scatter_row_addresses[:, 0]
         slots = down.packed_score_codes.long()
@@ -801,6 +803,73 @@ class SavedBufferTests(unittest.TestCase):
                 grad = self.checked_backward(entry, grad)
             self.assertEqual([self.pointers(slot) for slot in pool.slots], pointers)
             self.assertFalse(any(slot.in_use for slot in pool.slots))
+
+    def test_saved_combine_maps_survive_overwrite_empty_routes_and_slot_reuse(self):
+        from inter_node_combine import InterNodeCombine
+        from intra_node_combine import IntraNodeCombine
+        from rdma_network_return import NetworkReturn
+        from return_maps import ReturnMaps
+
+        exchange = self.down.return_exchange
+        exchange.torch, exchange.down, exchange.node, exchange.world = torch, self.down, 0, 1
+        exchange.library, exchange.require, exchange.handle = Mock(), Mock(), 1
+        self.up.output, self.up.source_pairs = self.up.output_storage, [(0, 0), (1, 0)]
+        maps = exchange.return_maps = ReturnMaps.reserve_if_supported(exchange, 8, True, 1)
+        intra = self.down.intra_node_combine = IntraNodeCombine.__new__(IntraNodeCombine)
+        intra.exchange, intra.torch, intra.stream = exchange, torch, Mock()
+        intra.rows, intra.nodes, intra.dynamic_capacity = maps.intra_rows, [0, 1], 8
+        intra.output, intra.width, intra.tile, intra.output_tile_n = torch.empty(16 * 3), 3, 1, 1
+        intra.refresh_routes = Mock(side_effect=AssertionError("rebuilt saved route"))
+        net = intra.rdma_return = NetworkReturn.__new__(NetworkReturn)
+        net.receive_storage, net.sources, net.received = {1: torch.empty(8 * 3)}, {}, {}
+        inter = intra.inter_node_combine = InterNodeCombine.__new__(InterNodeCombine)
+        inter.rows = maps.inter_rows
+        bases = (intra.rows.data_ptr(), inter.rows.data_ptr())
+
+        for slots in (0, 1):
+            with self.subTest(slots=slots):
+                pool = self.start_proxy(slots, 0.05, num_forward_calls=4)
+                if pool:
+                    first = pool.slots[0].map_slab.data_ptr()
+                live = []
+                # The empty expert rank still has nonempty combine domains.
+                for layer, (rows, counts, outgoing) in enumerate((
+                        (7, (3, 5), (3, 1)), (0, (0, 4), (0, 6)), (2, (3, 5), (3, 1)))):
+                    maps.slab.copy_(torch.arange(maps.slab.numel()) + 100 * layer)
+                    maps.intra_counts[:], maps.outgoing_counts[:] = counts, outgoing
+                    _, entry = self.checked_forward(rows)
+                    snapshot = entry[0]._saved.return_maps.slab
+                    self.assertNotEqual(snapshot.data_ptr(), maps.slab.data_ptr())
+                    if pool:
+                        self.assertEqual(snapshot.data_ptr(), pool.slots[layer].map_slab.data_ptr())
+                    live.append((entry, counts, outgoing, maps.slab.clone()))
+
+                maps.intra_counts[:], maps.outgoing_counts[:] = (0, 0), (0, 0)
+                for entry, counts, outgoing, expected in reversed(live):
+                    maps.slab.fill_(-1)
+                    inter.token_lists = [[7], [7]]
+                    with patch.object(torch.cuda, "stream", return_value=nullcontext()) as select:
+                        self.checked_backward(entry, torch.randn(8, 3))
+                    select.assert_called_once_with(intra.stream)
+                    self.assertEqual((intra.rows.data_ptr(), inter.rows.data_ptr()), bases)
+                    self.assertEqual(maps.slab.data_ptr(), bases[0])
+                    torch.testing.assert_close(maps.slab, expected)
+                    self.assertEqual(tuple(t.shape[1] for t in intra.outputs.values()), counts)
+                    self.assertEqual(tuple(t.shape[1] for t in inter.inputs), outgoing)
+                    self.assertIs(net.sources[1], intra.outputs[1])
+                    self.assertIsNone(inter.token_lists)
+                intra.stream.synchronize.assert_not_called()
+                if pool:
+                    self.assertEqual(first, pool.slots[0].map_slab.data_ptr())
+                    maps.slab.fill_(42)
+                    _, entry = self.checked_forward(8)
+                    self.assertEqual(entry[0]._saved.return_maps.slab.data_ptr(), first)
+                    maps.slab.zero_()
+                    self.checked_backward(entry, torch.randn(8, 3))
+                    self.assertTrue((maps.slab == 42).all())
+                self.ep.close()
+        exchange.library.rdma_proxy_start_return_maps.assert_not_called()
+        exchange.library.rdma_proxy_wait_return_maps.assert_not_called()
 
     def test_skew_overflow_empty_and_forward_only_with_live_slots(self):
         pool = self.start_proxy(2, 0.05)  # Four rows per reserved slot.

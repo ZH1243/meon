@@ -64,6 +64,7 @@ class IntraNodeCombine:
         self.mapping_ready = torch.cuda.Event()
         self.finished = torch.cuda.Event()
         self.launched = False
+        self._map_restore_pending = False
         self.inter_node_combine = None
         self.check_enabled = options.check_intra_node_combine
         self.cancel = torch.zeros(1, dtype=torch.int32, device=self.device)
@@ -320,12 +321,26 @@ class IntraNodeCombine:
         """Join this epoch's native DMA on both readers and rebind CPU view shapes."""
         maps = self.exchange.return_maps
         maps.wait(iteration, self.stream)
+        if self.inter_node_combine is not None:
+            maps.wait(iteration, self.inter_node_combine.stream)
+        self._bind_return_views(maps)
+
+    def restore_return_maps(self, maps):
+        """Restore both fixed-address maps while backward dispatch runs."""
+        with self.torch.cuda.nvtx.range("meon/backward/restore_return_maps"):
+            # Intra reads on this stream. Inter waits for this pass's finished
+            # event, which follows both the copy and the intra-node kernel.
+            with self.torch.cuda.stream(self.stream):
+                self._map_restore_pending = True
+                self.exchange.return_maps.slab.copy_(maps.slab, non_blocking=True)
+            self._bind_return_views(maps)
+
+    def _bind_return_views(self, maps):
         self._bind_domain_counts(maps.intra_counts)
         if self.rdma_return is not None:
             self.rdma_return.refresh(self, dict(zip(self.nodes, maps.outgoing_counts)))
         inter = self.inter_node_combine
         if inter is not None:
-            maps.wait(iteration, inter.stream)
             inter.bind_return_views(self, maps.outgoing_counts)
 
     def _warmup(self):
@@ -381,6 +396,7 @@ class IntraNodeCombine:
         self.stream.wait_event(self.mapping_ready)
         trace("intra-node combine stream wait-event returned")
         self.launched = True
+        self._map_restore_pending = False
         if self.compiled is not None:
             trace("intra-node combine compiled invocation begin")
             stream = self.cuda.CUstream(self.stream.cuda_stream)
@@ -450,3 +466,7 @@ class IntraNodeCombine:
             if self.cancel_value is not None and self.inter_node_combine is not None:
                 self.inter_node_combine.join()
             self.launched = False
+        elif self._map_restore_pending:
+            # Dispatch or binding failed before launch took over the stream.
+            self.stream.synchronize()
+            self._map_restore_pending = False

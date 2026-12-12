@@ -155,7 +155,9 @@ Set these options one per line in `config/two_node_torchrun.args` or `config/h80
 
 A saved forward copies its live H prefix and gathers X directly into the corresponding slot prefix in the committed GEMM row order. The slot also holds the packed scores, source/slot codes and scatter addresses. Its local dispatch list holds up to `T` tokens. The down-GEMM table and prefixes use the expert-block, column-group and wave counts. Return counts use one entry per source and optional inverse maps use the per-source token capacity. Enabling `--check-projections` also reserves the independent reference's source lists, up table and expert IDs. Registered transport buffers and backward workspaces stay shared. Each context retains its bound weights and native route snapshot.
 
-Backward releases the slot after its readers finish. An oversized route grows one free slot, and an additional outstanding context gets another slot when all are busy. The proxy retains both kinds of allocation until close. An empty local route holds a context with zero live H/X rows. A forward-only call uses zero slots.
+On the H800 profile, each saved forward also keeps both combine maps and their domain lengths. At 8,192 tokens per GPU this costs 1,114,256 bytes of GPU memory per slot (about 3.19 MiB for three slots). Backward restores both maps in one device copy during gradient dispatch. The optimization is automatic when the worker reports `Native return maps reserved`. It also applies to per-forward allocations with `--reserve-saved-forward-slots=0`. Older backends without packed maps retain the CPU rebuild path.
+
+Backward releases the slot after its readers finish. An oversized route grows one free slot, and an additional outstanding context gets another slot when all are busy. The proxy retains both kinds of allocation until close. An empty local route holds a context with zero live H/X rows and keeps the maps needed for incoming results. A forward-only call uses zero slots.
 
 The explicit API accepts a worker argument list, a mapping, a node JSON path and keyword overrides. For example, `initialize_proxy(num_tokens=1024, token_dimension=512, grouped_gemm_output_dimension=256)` runs a smaller layer. Command-line flags, paths and environment variables follow the worker's parsing rules. Arguments apply over the shared launch profile and the H800 overrides. Native options follow the worker's JSON and command-line precedence. Both modes require the weighted, pooled Hopper forward pipeline with inter-node combine. [Worker flags](features.md) · [Native options](native-configuration.md)
 
@@ -336,7 +338,7 @@ done
 
 On a steady nonempty forward and backward, locate the compact zero fills on the reset stream. Their GPU execution starts after both the producer GEMM and final combine end. Compare the first fill with the last `meon/return_tail/send_cq` marker for the same rank and transport epoch to measure overlap with outstanding sends. On a saved forward, compare the end of the last fill with the start of `meon/forward/save_for_backward`. The local reset-event wait completes before the API call returns. [Buffer ownership and completion](architecture.md#return-reduce-and-retire)
 
-Host verification used an Apple M1 Max on macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. The worker tests held transport and completion barriers open across API returns, replayed nonempty and empty routes in reverse order and exercised cancellation, peer checks, late errors and automatic shutdown. The native suite passed 49 tests with eight skips, and the Python suite passed 275 with 18 skips. The dX, score-slot and three-layer dense-reference checks also passed on two local Gloo ranks. The [two-node Hopper numerical check and Nsight measurement](#check-saved-forward-overlap-on-h800) remain outstanding.
+Host verification used an Apple M1 Max on macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. The worker tests held transport and completion barriers open across API returns, replayed nonempty and empty routes in reverse order and exercised cancellation, peer checks, late errors and automatic shutdown. The saved-map tests overwrote the shared tables between forwards, checked map contents and registered addresses on replay, and exercised cleanup after a failed restore. The native suite passed 49 tests with eight skips, and the Python suite passed 290 with 18 skips. The dX, score-slot and three-layer dense-reference checks also passed on two local Gloo ranks. The [two-node Hopper numerical check and Nsight measurement](#check-saved-forward-overlap-on-h800) remain outstanding.
 
 ```bash
 py=/Users/zhuhao/opt/anaconda3/bin/python3
@@ -346,7 +348,7 @@ cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
 PYTHONPATH=tests/python "$py" -B -m unittest -q test_benchmark_routing_worker \
-    test_training_session test_delayed_backward test_backward_activation test_inter_node_combine
+    test_training_session test_delayed_backward test_backward_activation test_inter_node_combine test_async_return_maps
 "$py" -B -m unittest discover -s tests/python -q
 
 export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python
@@ -563,6 +565,8 @@ done
 For each steady forward on the same rank, locate the last compact clear, then `meon/forward/save_for_backward`. When the last `meon/return_tail/send_cq` mark for this epoch falls inside the save range, capture overlapped an outstanding send. The `meon/control/forward_done` range must follow both capture and `meon/return_tail/python_resumed`. With deferral off, `meon/return_tail/python_wait` follows capture. With deferral on, the coordinator can join transport while capture runs.
 
 Compare `meon/forward_pass` and `meon/backward_pass` return times with the end of capture and the last backward clear, respectively. With deferral on, `meon/control/forward_done` and backward's `meon/control/iteration_done` run on the coordinator and may extend beyond those calls. The next call's `meon/control/join_pending` range measures any remaining wait before staging or agreement. Compare the slowest rank's `meon/training/step` durations and total time from the first step's start through the last step's end across all 16 ranks. The final B1 includes the drain and automatic teardown.
+
+To check map reuse in the same captures, find `meon/forward/save_return_maps` inside `meon/forward/save_for_backward`. Each matching backward should show `meon/backward/restore_return_maps` after dispatch submission, including on an empty expert rank. At the default shape the 1,048,704-byte and 65,552-byte host-to-device map copies before dispatch should be absent. Look for one 1,114,256-byte device-to-device restore on the local combine stream. The gradient copy, local gather and native descriptor uploads still precede dispatch. Compare the interval from the end of `meon/control/call_agreement` to the first outgoing peer copy and include forward capture time in the full-step comparison.
 
 ### Check metadata reuse on H800
 

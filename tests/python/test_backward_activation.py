@@ -362,6 +362,29 @@ class BackwardActivationTests(unittest.TestCase):
             # An unsuccessful transport may still own the registered send tensor until teardown.
             self.assertEqual(torch.equal(send, x), failure != "run_backward_payload")
 
+    def test_restore_maps_after_submission_and_before_transport_join(self):
+        from backward_activation import _dispatch_activation
+
+        for rows, fail in ((1, False), (0, False), (1, True)):
+            with self.subTest(rows=rows, fail=fail):
+                calls = Mock()
+                calls.coordinator.submit.return_value = calls.transport
+
+                def native(phase, iteration, count):
+                    self.assertEqual((phase, iteration), ("prepare_backward", 3))
+                    count._obj.value = rows
+
+                if fail:
+                    calls.restore.side_effect = RuntimeError("map restore failed")
+                expected = self.assertRaisesRegex(RuntimeError, "map restore failed") if fail else contextlib.nullcontext()
+                with expected:
+                    _dispatch_activation(3, calls.stream, rows, calls.launch if rows else None,
+                                         calls.coordinator, native, restore_maps=calls.restore)
+                calls.coordinator.submit.assert_called_once_with(native, "run_backward_payload", 3)
+                self.assertEqual([c[0] for c in calls.mock_calls],
+                                 ["coordinator.submit"] + (["launch"] if rows else []) +
+                                 ["restore", "transport.result", "stream.synchronize"])
+
     def test_input_gradient_records_before_wait_and_joins_before_reuse(self):
         calls = Mock()
         stage = InputGradient.__new__(InputGradient)

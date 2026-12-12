@@ -652,6 +652,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     if proxy is not None:
                         controller.send, controller.metadata = proxy._send, proxy._metadata
                         saved = SimpleNamespace(h=proxy._send.clone(), slot=SimpleNamespace(in_use=True),
+                                                return_maps=epoch_installed,
                                                 local_x3=proxy._torch.arange(2), packed_x=proxy._send.clone())
                         down.up = SimpleNamespace(weights=object())
                         down.return_exchange = exchange
@@ -699,6 +700,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 exchange.gather_completion.side_effect = readers
                 exchange.control.gather.side_effect = lambda phase: events.append((phase,))
                 intra.finish.side_effect = lambda: events.append(("local-finish",))
+                intra.restore_return_maps.side_effect = lambda epoch: events.append(("restore-maps", epoch))
                 if inter_combine:
                     inter = Mock()
                     def prepare_output(output):
@@ -1278,6 +1280,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             for i in (2, 1, 0):
                 grad = outputs[i] + 10
                 dx, dw1, dw2, scores = after_return(4 - i, lambda: ep.backward_pass(grad, contexts[i]))
+                self.assertEqual(events.count(("restore-maps", i)), 1)
+                self.assertLess(events.index(("restore-maps", i)), events.index(("gradient-returns-start", i)))
                 for tensor, expected in zip((dx, dw1, dw2, scores), (i + 11, 11, 22, 33)):
                     self.assertTrue((tensor == expected).all())
                     tensor.zero_()  # Caller-owned gradients can be modified immediately.
@@ -1293,6 +1297,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             self.assertIn(("destroy",), events)
             self.assertEqual([e[1] for e in events if e[0] == "iteration-done"], [2, 1, 0])
             self.assertEqual([e[1] for e in events if e[0] == "release-forward"], [0, 1, 2])
+            self.assertEqual([e[1] for e in events if e[0] == "restore-maps"], [2, 1, 0])
             self.assertEqual(events.count(("range-end", "meon/control/join_pending")), 5)
             self.assertEqual(events.count(("range-end", "meon/control/iteration_done")), 3)
             ep.close()

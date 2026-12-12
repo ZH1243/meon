@@ -34,6 +34,7 @@ class ReturnMaps:
         words = intra_words + (math.prod(inter_shape) if include_inter else 0)
         slab = torch.empty(words, dtype=torch.int32, device=exchange.down.up.output.device)
         obj = cls()
+        obj.slab = slab
         obj.intra_rows = slab[:intra_words].view(intra_shape)
         obj.inter_rows = slab[intra_words:].view(inter_shape) if include_inter else None
         obj.intra_counts = (C.c_uint64 * n)()

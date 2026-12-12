@@ -1,10 +1,14 @@
 """Live expert rows and launch operands owned by a training forward."""
 
+from collections import namedtuple
 from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import replace
 
 from .score_gradients import packed_score_slots
+
+
+_SavedReturnMaps = namedtuple("_SavedReturnMaps", "slab intra_counts outgoing_counts")
 
 
 class _SavedForwardSlot:
@@ -13,6 +17,8 @@ class _SavedForwardSlot:
         self.local_x3 = pool.x3.new_empty((len(pool.source),))
         self.counts = pool.counts.new_empty(pool.counts.shape)
         self.inverse = None if pool.inverse is None else pool.inverse.new_empty(pool.inverse.shape)
+        if pool.map_slab is not None:
+            self.map_slab = pool.torch.empty_like(pool.map_slab)
         if pool.validation is not None:
             table, indices, weights, ids = pool.validation
             self.up_table = pool.torch.empty_like(table)
@@ -47,6 +53,8 @@ class SavedForwardPool:
         codes = down.packed_score_codes
         self.code_dtype = codes.dtype if codes is not None else self.torch.int16
         self.counts, self.inverse = down.return_exchange.rows_host, inverse
+        maps = getattr(down.return_exchange, "return_maps", None)
+        self.map_slab = maps.slab if maps is not None else None
         self.geometry, self.initial_rows = geometry, rows
         up = down.up
         self.validation = (up.table_storage, up.index_storage, up.weight_storage, metadata.r) if validate else None
@@ -98,6 +106,14 @@ class SavedForward:
         start, end = metadata.plan.node_offsets[metadata.node:metadata.node + 2].tolist()
         self.local_x3 = snapshot(metadata.plan.x3[start:end], "local_x3")
         self.counts = snapshot(down.return_exchange.rows_host, "counts")
+        # Both combine readers have passed the forward upload event. Even an
+        # empty expert rank may need to reduce contributions from its peers.
+        maps = getattr(down.return_exchange, "return_maps", None)
+        self.return_maps = None
+        if maps is not None:
+            with scope("meon/forward/save_return_maps"):
+                self.return_maps = _SavedReturnMaps(snapshot(maps.slab, "map_slab"),
+                                                    tuple(maps.intra_counts), tuple(maps.outgoing_counts))
         inverse = down.combine_output_to_input
         self.inverse = snapshot(inverse[:, :self.counts.max().item()], "inverse") if inverse is not None else None
         self.weights = snapshot(down.route_weights[:rows], "weights")
@@ -128,7 +144,7 @@ class SavedForward:
 
     @contextmanager
     def replay(self, current):
-        """Reconstruct both combine maps from the selected native x3/x4 route."""
+        """Bind saved operands. Packed return maps can wait until dispatch is running."""
         down, up = copy(current), copy(current.up)
         down.up, down.inputs = up, self.inputs
         down.routes = len(self.h)
@@ -148,7 +164,9 @@ class SavedForward:
         down.combine_output_to_input = self.inverse
         exchange.down = down
         try:
-            down.intra_node_combine.refresh_routes()
+            if self.return_maps is None:
+                # Legacy builders require an idle route before prepare_backward.
+                down.intra_node_combine.refresh_routes()
             yield down
             current._written_output_rows = down._written_output_rows
         finally:

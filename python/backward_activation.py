@@ -70,7 +70,7 @@ def check_activation_gradient(torch, up, down, dh, weighted_a, *, batches=None):
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
 
 
-def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call):
+def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call, *, restore_maps=None):
     native_rows = ctypes.c_uint64()
     native_call("prepare_backward", iteration, ctypes.byref(native_rows))
     if rows != native_rows.value:
@@ -80,6 +80,8 @@ def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_ca
     try:
         if launch is not None:
             launch()
+        if restore_maps is not None:
+            restore_maps()
     finally:
         # A transport error publishes empty suffix descriptors to retire polling CTAs.
         try:
@@ -260,8 +262,13 @@ class BackwardActivation:
                 torch.index_select(self.send, 0, saved.local_x3,
                                    out=self.metadata.staging.destination[:len(saved.local_x3)])
             stream.synchronize()
+            # The first map reader is dX combine, even on a rank without a local GEMM.
+            restore_maps = None
+            if saved is not None and saved.return_maps is not None:
+                restore_maps = partial(down.intra_node_combine.restore_return_maps, saved.return_maps)
             # Only a completed dispatch releases the registered send buffer for restoration.
-            elapsed_ms = _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call)
+            elapsed_ms = _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call,
+                                              restore_maps=restore_maps)
             try:
                 if grad_output is not None:
                     from meon.score_gradients import packed_score_slots, scatter_score_gradients

@@ -14,6 +14,25 @@ from inter_node_combine import InterNodeCombine, TokenOrderCombine, inverse_toke
 
 
 class LaunchTests(unittest.TestCase):
+    def test_abort_joins_partial_map_restore_before_combine_launch(self):
+        from intra_node_combine import IntraNodeCombine
+
+        combine = IntraNodeCombine.__new__(IntraNodeCombine)
+        calls = Mock()
+        combine.launched, combine.stream = False, calls.stream
+        combine.exchange = SimpleNamespace(return_maps=SimpleNamespace(slab=calls.slab))
+        combine.torch = SimpleNamespace(cuda=SimpleNamespace(stream=lambda _: nullcontext(),
+                                                            nvtx=SimpleNamespace(range=nullcontext)))
+        combine._bind_return_views = Mock(side_effect=RuntimeError("view binding failed"))
+        maps = SimpleNamespace(slab=object())
+        with self.assertRaisesRegex(RuntimeError, "view binding failed"):
+            combine.restore_return_maps(maps)
+        calls.slab.copy_.assert_called_once_with(maps.slab, non_blocking=True)
+        calls.stream.synchronize.assert_not_called()
+        combine.abort()
+        combine.abort()
+        calls.stream.synchronize.assert_called_once_with()
+
     def test_abort_wakes_and_joins_both_consumers(self):
         from intra_node_combine import IntraNodeCombine
         combine = IntraNodeCombine.__new__(IntraNodeCombine)

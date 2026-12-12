@@ -77,8 +77,8 @@ class InputGradient:
         combine.prepare_iteration(stream=stream)
         native_call("start_backward_returns", iteration)
         try:
-            # Forward already joined this route's map upload. Record a fresh event
-            # after resetting the consumer's slots, before the producer starts.
+            # The map restore is ordered on the combine stream. This event
+            # orders the compute stream's slot resets before the consumer.
             combine.mapping_ready.record(stream)
             self.start.record(stream)
             with self.torch.cuda.nvtx.range("meon/backward/up_act_grad"):

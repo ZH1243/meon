@@ -143,7 +143,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False,
                    prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None,
                    worker_check=None, defer_completion=None, iteration_done=None, proxy=None, abort_event=None,
-                   hold_payload_until_save=(), on_phase=None):
+                   hold_payload_until_save=(), on_phase=None, receiver_support="all"):
         events, output = [], io.StringIO()
         saving = {epoch: threading.Event() for epoch in hold_payload_until_save}
 
@@ -207,6 +207,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             library.rdma_proxy_activate_saved_forward = status("activate-context")
             library.rdma_proxy_release_forward = status("release-forward")
             library.rdma_proxy_prepare_backward = status("backward-start")
+            if proxy is not None and receiver_support != "missing":
+                def prepare_receivers(handle, epoch, operation, rows):
+                    events.append(("prepare-receivers", epoch, operation))
+                    rows._obj.value = rows_per_epoch[epoch]
+                    return 0
+                library.rdma_proxy_prepare_backward_receivers = prepare_receivers
+                library.rdma_proxy_resolve_backward_receivers = status("resolve-receivers")
             library.rdma_proxy_run_backward_payload = status("gradient-dispatch")
             library.rdma_proxy_start_backward_returns = status("gradient-returns-start")
             library.rdma_proxy_finish_backward_returns = status("gradient-returns-done")
@@ -322,6 +329,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             @staticmethod
             def _setup_step(description, work, *, gather_status=False):
                 result = work()
+                if description == "finishing compute reservation" and receiver_support == "mixed":
+                    return [result] * 15 + [True]  # An older worker with native publication only.
                 return [result] * 16 if gather_status else result
 
             def reserve_first_compute(self, enabled):
@@ -346,7 +355,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 events.append(("check-reuse", epoch))
 
             def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute, weighted):
-                self.handle = handle
+                self.library, self.handle = lib, handle
                 self._check = lambda status, msg: test.assertEqual(status, 0, msg)
                 self.device_indices = object() if native_publication else None
                 test.assertIs(device_buffers, buffers)
@@ -605,8 +614,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                           side_effect=lambda up, rows: events.append(("ready-replay", up.epoch, rows))))
             if backward:
                 def run(epoch, stream, down, coordinator, call, *, validate, grad_output=None, outputs=None, saved=None,
-                        reset_stream=None, defer_completion=None):
+                        reset_stream=None, defer_completion=None, prepared_rows=None):
                     test.assertIsNone(defer_completion)
+                    test.assertIsNone(prepared_rows)
                     if training_driver:
                         test.assertEqual(saved, ("saved", epoch))
                         events.append(("grad-input", grad_output, outputs))
@@ -656,7 +666,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                                 local_x3=proxy._torch.arange(2), packed_x=proxy._send.clone())
                         down.up = SimpleNamespace(weights=object())
                         down.return_exchange = exchange
-                        def replay(current):
+                        def replay(current, epoch=epoch_installed):
+                            if receiver_support == "all":
+                                controller.bind.return_value = (rows_per_epoch[epoch], None)
                             down.dx_done = stage.gemm_done
                             return contextlib.nullcontext(down)
                         saved.replay = replay
@@ -1232,6 +1244,154 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         for native in (False, True):
             with self.subTest(native=native):
                 self.run_forward_session(scenario, native=native)
+
+    def test_backward_vote_overlaps_staging_and_gates_dispatch(self):
+        for native in (True, False):
+            def scenario(ep, forward, events):
+                output, ctx = forward(0)
+                grad = output + 10
+                grad[0].add_(3)
+                ctx._saved.local_x3 = ep._torch.tensor([1, 0])
+                stream = ep._torch.cuda.current_stream(ep.device)
+                vote = ep._control.call_votes
+
+                def voting(*args):
+                    self.assertIn(("prepare-receivers", 0, 1), events)
+                    stream.record_event.assert_called_once()
+                    stream.record_event.return_value.synchronize.assert_not_called()
+                    ep._torch.testing.assert_close(ep._send, grad)
+                    ep._torch.testing.assert_close(ep._metadata.staging.destination, grad.flip(0))
+                    return vote(*args)
+
+                def waiting():
+                    self.assertNotIn(("resolve-receivers", 0, 1), events)
+                    self.assertNotIn(("gradient-dispatch", 0), events)
+                    events.append(("staged",))
+
+                stream.reset_mock()
+                stream.record_event.return_value.synchronize.side_effect = waiting
+                with patch.object(ep._control, "call_votes", side_effect=voting) as votes, \
+                        patch.object(ep._torch, "index_select", wraps=ep._torch.index_select) as gather:
+                    ep.backward_pass(grad, ctx)
+                    votes.assert_called_once_with(("backward", 0), 1, None)
+                    gather.assert_called_once()
+                stream.synchronize.assert_not_called()
+                ep.close()
+                start = events.index(("prepare-receivers", 0, 1))
+                tail = events[start:]
+                order = [("range-end", "meon/backward/prepare_receivers"),
+                         ("range-end", "meon/backward/stage_inputs"),
+                         ("range-end", "meon/control/call_agreement"), ("staged",),
+                         ("resolve-receivers", 0, 1), ("gradient-dispatch", 0), ("iteration-done", 0)]
+                self.assertEqual(sorted(order, key=tail.index), order)
+                self.assertFalse(any(e[0] in ("backward-start", "activate-context") for e in events))
+
+            with self.subTest(native=native):
+                _, report = self.run_forward_session(scenario, backward=True, native=native, trace_up_launch=True)
+                self.assertIn("meon backward_start=call_agreement", report)
+
+    def test_backward_rejection_releases_receivers_and_preserves_context(self):
+        def scenario(ep, forward, events):
+            output, ctx = forward(0)
+            slot = ctx._saved.slot
+            stream = ep._torch.cuda.current_stream(ep.device)
+            with self.assertRaisesRegex(ValueError, "grad_output"):
+                ep.backward_pass(output[:1], ctx)
+            self.assertNotIn(("prepare-receivers", 0, 1), events)
+            for phase in (("forward", 1, False), ("backward", 1), ("backward", 0)):
+                error = "invalid peer gradient" if phase == ("backward", 0) else None
+                with patch.object(ep._metadata, "_all", side_effect=lambda v: [v, (phase, 1, error)]), \
+                        self.assertRaisesRegex((RuntimeError, ValueError), error or "different meon calls"):
+                    ep.backward_pass(output, ctx)
+            with patch.object(stream, "record_event", side_effect=RuntimeError("partial submission")), \
+                    self.assertRaisesRegex(ValueError, "partial submission"):
+                ep.backward_pass(output, ctx)
+            stream.synchronize.assert_called_once()
+            self.assertEqual(events.count(("resolve-receivers", 0, 0)), 4)
+            self.assertNotIn(("gradient-dispatch", 0), events)
+            self.assertTrue(slot.in_use)
+            self.assertEqual(ep._operation, 1)
+            forward(1, save_for_backward=False)
+            ep.backward_pass(output, ctx)
+            self.assertIn(("prepare-receivers", 0, 2), events)
+            self.assertEqual(events.count(("gradient-dispatch", 0)), 1)
+            ep.close()
+
+        self.run_forward_session(scenario, backward=True, defer=False, native=False)
+
+    def test_backward_peer_close_or_broken_vote_drains_staging(self):
+        for broken in (True, False):
+            def scenario(ep, forward, events):
+                output, ctx = forward(0)
+                stream = ep._torch.cuda.current_stream(ep.device)
+                stream.record_event.return_value.synchronize.side_effect = lambda: events.append(("drained",))
+
+                def vote(*args):
+                    if broken:
+                        raise RuntimeError("lost peer")
+                    return True, ()
+
+                with patch.object(ep._control, "call_votes", side_effect=vote), \
+                        self.assertRaisesRegex(RuntimeError, "lost peer" if broken else "peer closed"):
+                    ep.backward_pass(output, ctx)
+                self.assertIsNone(ep._engine)
+                self.assertNotIn(("gradient-dispatch", 0), events)
+                self.assertLess(events.index(("drained",)), events.index(("shutdown",)))
+                if not broken:
+                    self.assertLess(events.index(("resolve-receivers", 0, 0)), events.index(("shutdown",)))
+                self.assertIn(("close", not broken), events)
+
+            with self.subTest(broken=broken):
+                self.run_forward_session(scenario, backward=True)
+
+    def test_backward_start_fallback_is_collective(self):
+        def scenario(ep, forward, events):
+            output, ctx = forward(0)
+            ep.backward_pass(output, ctx)
+            ep.close()
+            self.assertEqual(events.count(("activate-context", 0)), 1)
+            self.assertEqual(sum(e[0] == "backward-start" for e in events), 1)
+            self.assertFalse(any(e[0] == "prepare-receivers" for e in events))
+
+        for support in ("missing", "mixed"):
+            with self.subTest(support=support):
+                _, report = self.run_forward_session(scenario, backward=True, receiver_support=support)
+                self.assertNotIn("backward_start=call_agreement", report)
+
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
+    def test_backward_gloo_disagreement_retry_and_peer_close(self):
+        import torch.distributed as dist
+
+        dist.init_process_group("gloo")
+        self.addCleanup(dist.destroy_process_group)
+        rank = dist.get_rank()
+
+        def votes(value):
+            result = [None, None]
+            dist.all_gather_object(result, value)
+            return result
+
+        def scenario(ep, forward, events):
+            ep._metadata._all = votes
+            output, first = forward(0)
+            _, second = forward(1)
+            with self.assertRaisesRegex(RuntimeError, "different meon calls"):
+                ep.backward_pass(output, first if rank else second)
+            with self.assertRaisesRegex(ValueError, "grad_output"):
+                ep.backward_pass(output if rank else output[:1], second)
+            self.assertFalse(any(e[0] == "gradient-dispatch" for e in events))
+            ep.backward_pass(output, second)
+            self.assertEqual(events.count(("gradient-dispatch", 1)), 1)
+            if rank:
+                ep.close()
+            else:
+                with self.assertRaisesRegex(RuntimeError, "peer closed"):
+                    ep.backward_pass(output, first)
+                self.assertIn(("resolve-receivers", 0, 0), events)
+            self.assertNotIn(("gradient-dispatch", 0), events)
+            self.assertIsNone(ep._engine)
+
+        self.run_forward_session(scenario, backward=True, defer=False, native=False)
 
     def test_deferred_training_returns_ready_tensors_and_joins_before_next_call(self):
         # Hold both transport and the actual native barriers across API returns.

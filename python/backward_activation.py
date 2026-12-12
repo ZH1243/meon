@@ -70,11 +70,14 @@ def check_activation_gradient(torch, up, down, dh, weighted_a, *, batches=None):
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
 
 
-def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call, *, restore_maps=None):
-    native_rows = ctypes.c_uint64()
-    native_call("prepare_backward", iteration, ctypes.byref(native_rows))
-    if rows != native_rows.value:
-        raise RuntimeError(f"backward descriptor count mismatch: QuACK={rows}, proxy={native_rows.value}")
+def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call, *, restore_maps=None,
+                         prepared_rows=None):
+    if prepared_rows is None:
+        native_rows = ctypes.c_uint64()
+        native_call("prepare_backward", iteration, ctypes.byref(native_rows))
+        prepared_rows = native_rows.value
+    if rows != prepared_rows:
+        raise RuntimeError(f"backward descriptor count mismatch: QuACK={rows}, proxy={prepared_rows}")
     start = time.perf_counter_ns()
     transport = coordinator.submit(native_call, "run_backward_payload", iteration)
     try:
@@ -225,11 +228,13 @@ class BackwardActivation:
                     slot.in_use = False
 
     def run(self, iteration, stream, down, coordinator, native_call, *, validate, grad_output=None, outputs=None,
-            saved=None, reset_stream=None, defer_completion=None):
+            saved=None, reset_stream=None, defer_completion=None, prepared_rows=None):
         from benchmark_metadata_backend import _generation_seed
 
         torch = self.torch
-        stream.wait_stream(torch.cuda.current_stream(self.send.device))
+        # Admission already joined the caller event on the combined path.
+        if prepared_rows is None:
+            stream.wait_stream(torch.cuda.current_stream(self.send.device))
         route = saved.replay(down) if saved is not None else nullcontext(down)
         with torch.inference_mode(), torch.cuda.stream(stream), route as down:
             if saved is not None and down.output_reset_policy == "before-down":
@@ -255,20 +260,22 @@ class BackwardActivation:
             else:
                 self.input_grad.output, self.weight_grads.dw1, self.weight_grads.dw2, ds = outputs
                 self.input_grad.refresh_weights(up.weights)
-                self.send.copy_(grad_output)
-            if saved is None:
-                self.metadata.staging.launch(stream)
-            else:
-                torch.index_select(self.send, 0, saved.local_x3,
-                                   out=self.metadata.staging.destination[:len(saved.local_x3)])
-            stream.synchronize()
+            if prepared_rows is None:
+                if grad_output is not None:
+                    self.send.copy_(grad_output)
+                if saved is None:
+                    self.metadata.staging.launch(stream)
+                else:
+                    torch.index_select(self.send, 0, saved.local_x3,
+                                       out=self.metadata.staging.destination[:len(saved.local_x3)])
+                stream.synchronize()
             # The first map reader is dX combine, even on a rank without a local GEMM.
             restore_maps = None
             if saved is not None and saved.return_maps is not None:
                 restore_maps = partial(down.intra_node_combine.restore_return_maps, saved.return_maps)
             # Only a completed dispatch releases the registered send buffer for restoration.
             elapsed_ms = _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call,
-                                              restore_maps=restore_maps)
+                                              restore_maps=restore_maps, prepared_rows=prepared_rows)
             try:
                 if grad_output is not None:
                     from meon.score_gradients import packed_score_slots, scatter_score_gradients

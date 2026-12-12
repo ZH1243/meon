@@ -747,11 +747,12 @@ extern "C" int rdma_proxy_get_num_iterations(
     return 0;
 }
 
-enum class IterationAction { Run, RunPayload, ForwardDone, BeginSaved, BeginUnsaved, ReleaseForward, ActivateSaved, PrepareBackward, RunBackward,
+enum class IterationAction { Run, RunPayload, ForwardDone, BeginSaved, BeginUnsaved, ReleaseForward, ActivateSaved,
+                             PrepareReceivers, AcceptReceivers, RejectReceivers, PrepareBackward, RunBackward,
                              StartBackwardReturns, FinishBackwardReturns, Complete };
 
 static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, IterationAction action,
-                             uint64_t* backward_rows = nullptr) {
+                             uint64_t* backward_rows = nullptr, uint64_t operation = 0) {
     clear_error();
     if (handle == nullptr) {
         last_error = "rdma_proxy_run_iteration received a null handle";
@@ -770,10 +771,11 @@ static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, Iterat
         return -1;
     }
     const bool backward = action == IterationAction::PrepareBackward || action == IterationAction::RunBackward ||
+        action == IterationAction::AcceptReceivers || action == IterationAction::RejectReceivers ||
         action == IterationAction::StartBackwardReturns || action == IterationAction::FinishBackwardReturns ||
         action == IterationAction::Complete;
     const bool selected = handle->config.router_delayed_backward_enabled && backward;
-    if (action != IterationAction::ActivateSaved &&
+    if (action != IterationAction::ActivateSaved && action != IterationAction::PrepareReceivers &&
         (selected ? !handle->proxy.selected_backward(iteration) : iteration != handle->next_iteration)) {
         last_error = "proxy iterations must be submitted in increasing order";
         return -1;
@@ -804,9 +806,15 @@ static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, Iterat
             handle->proxy.complete_forward_step(iteration);
             return 0;
         }
-        if (action == IterationAction::PrepareBackward) {
+        if (action == IterationAction::PrepareBackward || action == IterationAction::PrepareReceivers) {
             if (!backward_rows) throw std::runtime_error("missing backward table extent");
-            *backward_rows = handle->proxy.prepare_backward_step(iteration);
+            *backward_rows = action == IterationAction::PrepareReceivers
+                ? handle->proxy.prepare_backward_receivers(iteration, operation)
+                : handle->proxy.prepare_backward_step(iteration);
+            return 0;
+        }
+        if (action == IterationAction::AcceptReceivers || action == IterationAction::RejectReceivers) {
+            handle->proxy.resolve_backward_receivers(iteration, action == IterationAction::AcceptReceivers);
             return 0;
         }
         if (action == IterationAction::RunBackward) {
@@ -880,6 +888,17 @@ extern "C" int rdma_proxy_activate_saved_forward(RdmaProxyHandle* handle, uint64
 }
 extern "C" int rdma_proxy_prepare_backward(RdmaProxyHandle* handle, uint64_t iteration, uint64_t* table_rows) {
     return execute_iteration(handle, iteration, IterationAction::PrepareBackward, table_rows);
+}
+extern "C" int rdma_proxy_prepare_backward_receivers(RdmaProxyHandle* handle, uint64_t iteration, uint64_t operation,
+                                                      uint64_t* table_rows) {
+    return execute_iteration(handle, iteration, IterationAction::PrepareReceivers, table_rows, operation);
+}
+extern "C" int rdma_proxy_resolve_backward_receivers(RdmaProxyHandle* handle, uint64_t iteration, int32_t accepted) {
+    if (accepted != 0 && accepted != 1) {
+        last_error = "accepted must be zero or one";
+        return -1;
+    }
+    return execute_iteration(handle, iteration, accepted ? IterationAction::AcceptReceivers : IterationAction::RejectReceivers);
 }
 extern "C" int rdma_proxy_run_backward_payload(RdmaProxyHandle* handle, uint64_t iteration) {
     return execute_iteration(handle, iteration, IterationAction::RunBackward);

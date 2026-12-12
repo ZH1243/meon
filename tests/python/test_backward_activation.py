@@ -385,6 +385,14 @@ class BackwardActivationTests(unittest.TestCase):
                                  ["coordinator.submit"] + (["launch"] if rows else []) +
                                  ["restore", "transport.result", "stream.synchronize"])
 
+    def test_prepared_backward_still_checks_descriptor_count_before_dispatch(self):
+        from backward_activation import _dispatch_activation
+
+        calls = Mock()
+        with self.assertRaisesRegex(RuntimeError, "QuACK=1, proxy=0"):
+            _dispatch_activation(3, calls.stream, 1, calls.launch, calls.coordinator, calls.native, prepared_rows=0)
+        self.assertEqual(calls.mock_calls, [])
+
     def test_input_gradient_records_before_wait_and_joins_before_reuse(self):
         calls = Mock()
         stage = InputGradient.__new__(InputGradient)

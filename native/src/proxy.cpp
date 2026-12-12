@@ -1372,6 +1372,10 @@ int32_t Proxy::training_vote(uint32_t call, uint64_t operation, uint64_t generat
         (call == RDMA_PROXY_TRAINING_SAVED_FORWARD || call == RDMA_PROXY_TRAINING_BACKWARD);
     TrainingBallot local{operation, generation, call, static_cast<uint32_t>(failed || unsupported)};
     if (payload_state_ == PayloadState::Failed) local.failed = invalid_state;
+    if (payload_state_ == PayloadState::BackwardVoting &&
+        (call != RDMA_PROXY_TRAINING_BACKWARD || operation != transport_epoch_.load() ||
+         !selected_backward(generation)))
+        local.failed = invalid_state;
     if (finish) {
         local.operation = forward_epoch(generation);
         if (!config_.router_delayed_backward_enabled || prepared_iteration_ != generation ||
@@ -1488,7 +1492,7 @@ bool Proxy::selected_backward(uint64_t iteration) const {
            transport_route_.load() == iteration;
 }
 
-uint64_t Proxy::prepare_backward_step(uint64_t iteration) {
+uint64_t Proxy::arm_backward_receivers(uint64_t iteration) {
     const bool delayed = config_.router_delayed_backward_enabled;
     if (!config_.router_backward_dispatch_enabled || routing_iteration_ != iteration ||
         payload_state_ != (delayed ? PayloadState::SavedRouteActive : PayloadState::ForwardDone))
@@ -1504,17 +1508,72 @@ uint64_t Proxy::prepare_backward_step(uint64_t iteration) {
             prepare_local_forwarding_routing_table();
         }
         iteration_prepared_ = true;
-        const auto epoch = backward_epoch(iteration);
-        if (forwarding_rounds_) forwarding_round_requested_.store(epoch + 1, std::memory_order_release);
-        // All QP baselines and device readiness cells are reset before peers
-        // leave backward_start. No gradient transfer has been enqueued yet.
-        backward_transfer_ = prepare_forward_transfer(epoch, false);
-        payload_state_ = PayloadState::BackwardPrepared;
+        backward_transfer_ = build_transfer(backward_epoch(iteration));
+        payload_state_ = PayloadState::BackwardVoting;
         return rows;
     } catch (...) {
         payload_state_ = PayloadState::Failed;
         throw;
     }
+}
+
+void Proxy::commit_backward_receivers(uint64_t epoch) {
+    // A fast peer can already have sent a notification. The receiver holds
+    // future epochs in their queues until this request. Never start a round
+    // for a rejected call, which can retry with a different route at this epoch.
+    if (forwarding_rounds_) forwarding_round_requested_.store(epoch + 1, std::memory_order_release);
+    if (config_.router_local_input_early_ready_enabled)
+        backward_transfer_->start = std::chrono::steady_clock::now();
+    payload_state_ = PayloadState::BackwardPrepared;
+}
+
+uint64_t Proxy::prepare_backward_step(uint64_t iteration) {
+    const auto rows = arm_backward_receivers(iteration);
+    try {
+        const auto epoch = backward_epoch(iteration);
+        synchronize_iteration_start(epoch);
+        commit_backward_receivers(epoch);
+        return rows;
+    } catch (...) {
+        payload_state_ = PayloadState::Failed;
+        throw;
+    }
+}
+
+uint64_t Proxy::prepare_backward_receivers(uint64_t iteration, uint64_t operation) {
+    // In delayed training every accepted API operation consumes one transport
+    // epoch. The collective will compare operation and saved ID across ranks.
+    if (operation != transport_epoch_.load())
+        throw std::runtime_error("backward operation does not match the transport epoch");
+    activate_saved_forward(iteration);
+    return arm_backward_receivers(iteration);
+}
+
+void Proxy::resolve_backward_receivers(uint64_t iteration, bool accepted) {
+    if (payload_state_ != PayloadState::BackwardVoting || !selected_backward(iteration))
+        throw std::runtime_error("no matching backward receiver preparation to resolve");
+    if (accepted) {
+        commit_backward_receivers(backward_epoch(iteration));
+        return;
+    }
+
+    // All ranks rejected before dispatch. Give ownership back to the saved
+    // context without advancing the transport or metadata generation.
+    cuda_buffers_.discard_backward_gather(iteration);
+    std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+    backward_transfer_.reset();
+    auto& saved = saved_routes_.at(iteration);
+    saved.source = std::move(iteration_source_);
+    for (std::size_t i = 0; i < peers_.size(); ++i) {
+        saved.peers[i].masks = std::move(peers_[i].router_x4);
+        saved.peers[i].chunks = std::move(peers_[i].receive_chunks);
+    }
+    const auto completed = completed_routing_iterations_.load();
+    routing_iteration_ = prepared_iteration_ = completed - 1;
+    transport_route_.store(completed);
+    selected_backward_epoch_.store(UINT64_MAX);
+    iteration_prepared_ = false;
+    payload_state_ = PayloadState::Pending;
 }
 
 void Proxy::run_backward_payload(uint64_t iteration) {
@@ -2082,10 +2141,14 @@ void Proxy::shutdown() {
     cancel_local_nvlink_return_batch_sync();
     down_ready_trace_.cancel();
     std::exception_ptr shutdown_error;
-    if (payload_state_ == PayloadState::BackwardPrepared) {
-        // An embedder may abandon the armed phase before submitting transport.
+    if (backward_transfer_) {
+        // The transfer is still local, including when a broken vote already
+        // marked the proxy failed. Only a committed pass can have polling CTAs.
         try {
-            cuda_buffers_.finish_backward_gather(prepared_iteration_, true);
+            if (payload_state_ == PayloadState::BackwardPrepared)
+                cuda_buffers_.finish_backward_gather(prepared_iteration_, true);
+            else
+                cuda_buffers_.discard_backward_gather(prepared_iteration_);
         } catch (...) {
             shutdown_error = std::current_exception();
         }
@@ -4278,17 +4341,7 @@ Proxy::ForwardTransfer Proxy::prepare_forward_transfer(uint64_t iteration, bool 
         if (forwarding_rounds_ && !config_.nvlink_forward_local_staging_prepared_enabled)
             forwarding_round_requested_.store(iteration + 1, std::memory_order_release);
     }
-    ForwardTransfer transfer;
-    transfer.chunks.reserve(peers_.size());
-    transfer.baselines.reserve(peers_.size());
-    transfer.dispatchers.resize(peers_.size());
-    for (const auto& peer : peers_) {
-        transfer.chunks.push_back(make_chunks(peer.peer_rank));
-        for (const auto& chunk : transfer.chunks.back()) transfer.total_bytes += chunk.length_bytes;
-    }
-    fill_iteration_send_buffers(iteration);
-    for (const auto& peer : peers_)
-        transfer.baselines.push_back(capture_baselines(peer, peer.receive_chunks));
+    auto transfer = build_transfer(iteration);
     synchronize_iteration_start(iteration, early);
     if (config_.router_local_input_early_ready_enabled)
         transfer.start = std::chrono::steady_clock::now();
@@ -4300,6 +4353,21 @@ Proxy::ForwardTransfer Proxy::prepare_forward_transfer(uint64_t iteration, bool 
         transfer.dispatchers[0] = enqueue_chunks(peers_[0], cuda_buffers_.peer_buffers()[0],
                                                  std::move(transfer.chunks[0]), iteration);
     }
+    return transfer;
+}
+
+Proxy::ForwardTransfer Proxy::build_transfer(uint64_t iteration) {
+    ForwardTransfer transfer;
+    transfer.chunks.reserve(peers_.size());
+    transfer.baselines.reserve(peers_.size());
+    transfer.dispatchers.resize(peers_.size());
+    for (const auto& peer : peers_) {
+        transfer.chunks.push_back(make_chunks(peer.peer_rank));
+        for (const auto& chunk : transfer.chunks.back()) transfer.total_bytes += chunk.length_bytes;
+    }
+    fill_iteration_send_buffers(iteration);
+    for (const auto& peer : peers_)
+        transfer.baselines.push_back(capture_baselines(peer, peer.receive_chunks));
     return transfer;
 }
 

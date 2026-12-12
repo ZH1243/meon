@@ -2101,6 +2101,12 @@ def load_proxy_library(path: Path, *, torch_cuda_version=None) -> ctypes.CDLL:
     if prepare_backward is not None:
         prepare_backward.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
         prepare_backward.restype = ctypes.c_int
+    prepare_receivers = getattr(library, "rdma_proxy_prepare_backward_receivers", None)
+    resolve_receivers = getattr(library, "rdma_proxy_resolve_backward_receivers", None)
+    if prepare_receivers is not None and resolve_receivers is not None:
+        prepare_receivers.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+        resolve_receivers.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32]
+        prepare_receivers.restype = resolve_receivers.restype = ctypes.c_int
     begin_training = getattr(library, "rdma_proxy_begin_training_forward", None)
     if begin_training is not None:
         begin_training.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32]
@@ -2490,6 +2496,7 @@ class BackwardCall(NamedTuple):
     saved: object
     grad_output: object
     outputs: tuple
+    prepared_rows: int | None = None
 
 
 def proxy_iterations(
@@ -2865,9 +2872,17 @@ def proxy_iterations(
                                   and getattr(benchmark_metadata, "device_indices", None) is not None
                                   and bind_native is not None and query_native is not None)
         if first_reserved:
+            # Preserve the truth value used by older workers. A legacy True
+            # still enables native publication, but requires backward_start.
+            with_backward_receivers = 2
+
             def finish_reservation():
                 if delayed_backward:
                     backward.saved_forward_pool = training.reserve_saved_forwards(down, down_options, async_scatter)
+                    if (use_native_publication and return_maps is not None
+                            and getattr(library, "rdma_proxy_prepare_backward_receivers", None) is not None
+                            and getattr(library, "rdma_proxy_resolve_backward_receivers", None) is not None):
+                        return with_backward_receivers
                 return use_native_publication
 
             # Use the existing capability vote to report a partial allocation
@@ -2875,6 +2890,10 @@ def proxy_iterations(
             votes = benchmark_metadata._setup_step("finishing compute reservation", finish_reservation,
                                                    gather_status=True)
             use_native_publication = all(votes)
+            if delayed_backward and all(vote == with_backward_receivers for vote in votes):
+                control.combined_backward = True
+                if node_rank == 0 and local_gpu_index == 0:
+                    print("meon backward_start=call_agreement", flush=True)
 
         def bind_publication_storage():
             scatter, size = None, 0
@@ -3337,11 +3356,13 @@ def proxy_iterations(
                     success = True
                     return
                 if isinstance(call, BackwardCall):
-                    backward_call("activate_saved_forward", call.generation)
+                    if call.prepared_rows is None:
+                        backward_call("activate_saved_forward", call.generation)
                     backward.run(call.generation, kernel_stream, down, coordinator, backward_call,
                                  validate=down_options.check_projections, grad_output=call.grad_output,
                                  outputs=call.outputs, saved=call.saved, reset_stream=reset_stream,
-                                 defer_completion=defer_backward if defer_completion else None)
+                                 defer_completion=defer_backward if defer_completion else None,
+                                 prepared_rows=call.prepared_rows)
                     result = call.outputs
                     outstanding -= 1
                     del call

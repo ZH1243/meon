@@ -169,6 +169,12 @@ Before voting, each rank joins pending completion and checks that its previous r
 
 If a worker or library lacks support, the session keeps the separate reuse check and local launch barrier. To force a separate Gloo reuse barrier and the local launch barrier, pass `--no-benchmark-peer-reuse` or `initialize_proxy(benchmark_peer_reuse=False)`. Selecting `MEON_TRAINING_CONTROL=gloo` only changes how ranks agree on the call.
 
+### Backward start at call agreement
+
+Rebuild `rdma_cpu_proxy_shared` and update the Python package on both hosts. With the default H800 training profile, rank 0 prints `meon backward_start=call_agreement` when all ranks support the combined vote. It works with native or Gloo control, with or without deferred completion. No additional flag is required. Older workers and libraries, configurations without native local publication or packed return maps, and the standalone synthetic backward benchmark retain their separate `backward_start`.
+
+Before voting, each rank prepares its receivers for the saved forward ID and queues the gradient copy and local x3 gather on the caller stream. The GPU can run those operations during the vote. Each sender waits for a successful vote and its own staging event before dispatch. A validation error or mismatched call leaves the context available for retry. Peer close drains staging before teardown. The NVLink batch barriers and final `iteration_done` still apply. [Ordering and recovery](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
+
 ## Run the example on both nodes
 
 Set `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. Set `MASTER_ADDR` to node 0's rendezvous address on both hosts and `PEER_HOST` to the other host's reachable proxy address on each. In both shells, run
@@ -566,7 +572,17 @@ For each steady forward on the same rank, locate the last compact clear, then `m
 
 Compare `meon/forward_pass` and `meon/backward_pass` return times with the end of capture and the last backward clear, respectively. With deferral on, `meon/control/forward_done` and backward's `meon/control/iteration_done` run on the coordinator and may extend beyond those calls. The next call's `meon/control/join_pending` range measures any remaining wait before staging or agreement. Compare the slowest rank's `meon/training/step` durations and total time from the first step's start through the last step's end across all 16 ranks. The final B1 includes the drain and automatic teardown.
 
-To check map reuse in the same captures, find `meon/forward/save_return_maps` inside `meon/forward/save_for_backward`. Each matching backward should show `meon/backward/restore_return_maps` after dispatch submission, including on an empty expert rank. At the default shape the 1,048,704-byte and 65,552-byte host-to-device map copies before dispatch should be absent. Look for one 1,114,256-byte device-to-device restore on the local combine stream. The gradient copy, local gather and native descriptor uploads still precede dispatch. Compare the interval from the end of `meon/control/call_agreement` to the first outgoing peer copy and include forward capture time in the full-step comparison.
+To check map reuse in the same captures, find `meon/forward/save_return_maps` inside `meon/forward/save_for_backward`. Each matching backward should show `meon/backward/restore_return_maps` after dispatch submission, including on an empty expert rank. At the default shape the 1,048,704-byte and 65,552-byte host-to-device map copies before dispatch should be absent. Look for one 1,114,256-byte device-to-device restore on the local combine stream. Include forward capture time in the full-step comparison.
+
+### Check backward start on H800
+
+Use the [training checks and separate unchecked captures](#check-saved-forward-overlap-on-h800) above. Confirm `meon backward_start=call_agreement` at startup. Within a steady `meon/backward_pass` with `--trace-up-launch`, look for the following order.
+
+1. `meon/control/join_pending` drains any deferred work. `meon/backward/prepare_receivers` includes the descriptor uploads and receive resets.
+2. `meon/backward/stage_inputs` submits the gradient copy and gather. Compare their GPU timestamps with the CPU range `meon/control/call_agreement` to measure overlap.
+3. `meon/backward/wait_input_staging` covers the remaining event wait. The first outgoing NVLink payload copy follows it. No separate `backward_start` exchange intervenes.
+
+For a baseline, run the same workload with the previous shared library on both nodes. Check the interval from the end of `join_pending` (or backward entry when absent) through the first outgoing peer copy. Starting at the end of `call_agreement` would omit the work moved before the vote. Compare the slowest rank's full training time including final drain.
 
 ### Check metadata reuse on H800
 
@@ -628,7 +644,7 @@ Expect 120 saves and eight save threads per node. `expanded_saves` counts saves 
 
 ### Compare native and Gloo training control
 
-The updated library selects native training control when all 16 ranks support it. Rank 0 prints `meon training_control=native_tcp_shm` or `meon training_control=gloo` at startup. On the native path each of the six calls checks its requested operation through TCP and node-local shared memory. The three saved forwards include their save status in the existing forward-completion handshake. Gloo handles startup, clean teardown, fallback and detailed validation or save errors. Setting `MEON_TRAINING_CONTROL=gloo` on either host selects the original path for the session. [Control protocol and buffer lifetime](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
+The updated library selects native training control when all 16 ranks support it. Rank 0 prints `meon training_control=native_tcp_shm` or `meon training_control=gloo` at startup. On the native path each of the six calls checks its requested operation through TCP and node-local shared memory. The three saved forwards include their save status in the existing forward-completion handshake. Gloo handles startup, clean teardown, fallback and detailed validation or save errors. Setting `MEON_TRAINING_CONTROL=gloo` on either host selects Gloo for the vote. Both modes support [combined backward start](#backward-start-at-call-agreement). [Control protocol and buffer lifetime](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
 
 With the Bash `launch` array above, run this block on both H800 hosts. Use matching launch arguments and separate reports per node and mode.
 
@@ -644,6 +660,31 @@ done
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Backward start at call agreement on the Mac
+
+On an Apple M1 Max with 32 GB of RAM, macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1, the Debug native suite passed 49 tests and skipped eight CUDA tests. Python discovery passed 295 and skipped 19. The native test held back one of eight local receivers, exchanged votes with eight simulated peers and verified payloads after rejection and retry. The Python tests checked event ordering, empty routes, partial staging, deferred completion and fallback to the separate barrier. Four two-process Gloo tests passed separately, including a mismatched context, invalid gradient, retry and peer close. [Numerical checks and timing on two H800 nodes](#check-backward-start-on-h800) remain outstanding.
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug && cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+PYTHONPATH=tests/python "$py" -B -m unittest -q test_training_session test_delayed_backward \
+    test_benchmark_routing_worker test_backward_activation
+"$py" -B -m unittest discover -s tests/python -q
+export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python
+gloo=(torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1)
+"${gloo[@]}" --master_port=29971 --rdzv_conf=timeout=15 --module unittest -q \
+    test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_backward_gloo_disagreement_retry_and_peer_close
+"${gloo[@]}" --master_port=29967 --rdzv_conf=timeout=15 --module unittest -q \
+    test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks
+"${gloo[@]}" --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q \
+    test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
+"${gloo[@]}" --master_port=29969 --rdzv_conf=timeout=15 --module unittest -q \
+    test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
+```
 
 ### Input staging overlap on the Mac
 

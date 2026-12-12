@@ -339,6 +339,7 @@ public:
     };
     SavedGather save_backward_gather(uint64_t iteration);
     std::size_t prepare_backward_gather(uint64_t iteration, const SavedGather* saved = nullptr);
+    void discard_backward_gather(uint64_t iteration);
     void ingest_backward_completion(int node, int gpu, uint64_t iteration, std::size_t start, std::size_t count);
     void publish_backward_gather(uint64_t iteration);
     void finish_backward_gather(uint64_t iteration, bool cancel);

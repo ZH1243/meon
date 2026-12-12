@@ -375,7 +375,13 @@ int main(int argc, char** argv) {
         rdma_proxy_destroy(handle);
         return 1;
     }
-    if (rdma_proxy_training_vote_available(handle, &benchmark_enabled) != 0 || benchmark_enabled ||
+    uint64_t backward_rows{};
+    if (rdma_proxy_prepare_backward_receivers(handle, 0, 0, nullptr) == 0 ||
+        rdma_proxy_prepare_backward_receivers(handle, 0, 0, &backward_rows) == 0 ||
+        rdma_proxy_resolve_backward_receivers(handle, 0, 2) == 0 ||
+        rdma_proxy_resolve_backward_receivers(handle, 0, 1) == 0 ||
+        rdma_proxy_resolve_backward_receivers(handle, 0, 0) == 0 ||
+        rdma_proxy_training_vote_available(handle, &benchmark_enabled) != 0 || benchmark_enabled ||
         rdma_proxy_training_vote(handle, RDMA_PROXY_TRAINING_FORWARD, 0, 0, 0, &benchmark_enabled) == 0 ||
         rdma_proxy_benchmark_metadata_reuse_available(handle, &benchmark_enabled) != 0 || benchmark_enabled ||
         rdma_proxy_benchmark_metadata_reuse_available(handle, nullptr) == 0 ||

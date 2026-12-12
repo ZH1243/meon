@@ -591,6 +591,18 @@ RDMA_PROXY_C_API int rdma_proxy_begin_training_forward(RdmaProxyHandle* handle, 
 RDMA_PROXY_C_API int rdma_proxy_release_forward(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_activate_saved_forward(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_prepare_backward(RdmaProxyHandle* handle, uint64_t iteration, uint64_t* table_rows);
+/* Optional delayed-training alternative to activate_saved_forward + prepare_backward.
+ * Negotiate on all ranks. Prepare selects the saved ID and arms local receives
+ * without a barrier or dispatch. operation is the accepted call count. Only
+ * vote success after preparation. Collectively agree on BACKWARD, operation
+ * and iteration (training_vote or equivalent). Resolve each successful
+ * preparation once, with accepted=0 on rejection or close to retain the saved
+ * context, or accepted=1 after unanimous success and local gradient staging.
+ * Only then launch the GEMM and run_backward_payload. Tear down on a broken
+ * collective. Neither of these calls performs inter-rank synchronization. */
+RDMA_PROXY_C_API int rdma_proxy_prepare_backward_receivers(
+    RdmaProxyHandle* handle, uint64_t iteration, uint64_t operation, uint64_t* table_rows);
+RDMA_PROXY_C_API int rdma_proxy_resolve_backward_receivers(RdmaProxyHandle* handle, uint64_t iteration, int32_t accepted);
 RDMA_PROXY_C_API int rdma_proxy_run_backward_payload(RdmaProxyHandle* handle, uint64_t iteration);
 
 /* With router_backward_combine_enabled, start a second per-group return on the

@@ -1,5 +1,6 @@
 #include "logging.hpp"
 #include "proxy.hpp"
+#include "rdma_proxy_c_api.h"
 
 #include <algorithm>
 #include <array>
@@ -126,6 +127,7 @@ struct BenchmarkRoutingTestAccess {
         peer_fd = fds[1];
         return server;
     }
+    static void detach_peer(Proxy& proxy) { proxy.peers_.at(0).iteration_control.reset(); }
 };
 }
 
@@ -385,7 +387,46 @@ void wait_for_staged_descriptor(const Rank& rank, int epoch, int source) {
     }
 }
 
-void dispatch_test_gradient(Rank& rank, int gpu, int epoch, const ExpectedForward& saved) {
+// Drive the actual paired vote with eight mock peers. Leave GPU 7 unprepared
+// until every other same-index pair has exchanged its vote.
+std::array<uint64_t, gpus> vote_backward(std::array<Rank, gpus>& ranks, uint64_t id,
+                                         uint64_t operation, uint64_t round, bool reject) {
+    std::array<std::future<int32_t>, gpus> decisions;
+    std::array<uint64_t, gpus> rows;
+    for (int gpu = 0; gpu < gpus; ++gpu) {
+        auto& proxy = *ranks[gpu].proxy;
+        if (gpu == gpus - 1 && decisions[0].wait_for(std::chrono::seconds(0)) != std::future_status::timeout)
+            throw std::runtime_error("backward vote released before the last receiver was ready");
+        const auto before = BenchmarkRoutingTestAccess::forward_completions(proxy);
+        expect_error([&] { proxy.prepare_backward_receivers(id, operation + 1); });
+        rows[gpu] = proxy.prepare_backward_receivers(id, operation);
+        expect_error([&] { proxy.run_backward_payload(id); });
+        expect_error([&] { proxy.resolve_backward_receivers(id + 1, true); });
+        if (BenchmarkRoutingTestAccess::forward_completions(proxy) != before ||
+            *static_cast<int32_t*>(proxy.router_notification_publication_buffers().device_ready_rows.ptr))
+            throw std::runtime_error("preparation sent payload or published a gather prefix");
+        int fd;
+        auto peer = BenchmarkRoutingTestAccess::attach_peer(proxy, fd);
+        decisions[gpu] = std::async(std::launch::async, [&, gpu] {
+            return ranks[gpu].proxy->training_vote(RDMA_PROXY_TRAINING_BACKWARD, operation, id, false);
+        });
+        const TrainingBallot remote{operation, id + (reject && gpu == gpus - 1), RDMA_PROXY_TRAINING_BACKWARD, 0};
+        const auto local = peer->exchange_training_vote(remote, round, gpus + gpu, gpu, 5000, nullptr);
+        if (local.operation != operation || local.generation != id || local.call != remote.call || local.failed)
+            throw std::runtime_error("backward vote lost the operation or saved ID");
+    }
+    for (int gpu = 0; gpu < gpus; ++gpu) {
+        if (decisions[gpu].get() != (reject ? RDMA_PROXY_TRAINING_DIAGNOSE : RDMA_PROXY_TRAINING_PROCEED))
+            throw std::runtime_error("wrong backward vote result");
+        auto& proxy = *ranks[gpu].proxy;
+        BenchmarkRoutingTestAccess::detach_peer(proxy);
+        if (reject) proxy.resolve_backward_receivers(id, false);
+    }
+    return rows;
+}
+
+void dispatch_test_gradient(Rank& rank, int gpu, int epoch, const ExpectedForward& saved,
+                            std::optional<uint64_t> prepared = std::nullopt) {
     // Use a distinct payload with the original token identity in every byte.
     for (int token = 0; token < tokens; ++token)
         std::memset(rank.send + token * row_bytes, payload_value(epoch, gpu, token) + 128, row_bytes);
@@ -393,7 +434,11 @@ void dispatch_test_gradient(Rank& rank, int gpu, int epoch, const ExpectedForwar
         std::memcpy(rank.inputs[gpu] + row * row_bytes, rank.send + saved.local_x3[row] * row_bytes, row_bytes);
     const auto& pub = rank.proxy->router_notification_publication_buffers();
     const auto* indices = static_cast<const int32_t*>(pub.device_pooled_a_idx.ptr);
-    const auto entries = rank.proxy->prepare_backward_step(epoch);
+    if (prepared) {
+        rank.proxy->resolve_backward_receivers(epoch, true);
+        expect_error([&] { rank.proxy->resolve_backward_receivers(epoch, true); });
+    }
+    const auto entries = prepared ? *prepared : rank.proxy->prepare_backward_step(epoch);
     expect_error([&] { rank.proxy->prepare_backward_step(epoch); });
     rank.proxy->run_backward_payload(epoch);
     if (static_cast<uint64_t>(*static_cast<int32_t*>(pub.device_ready_rows.ptr)) != entries ||
@@ -1498,10 +1543,26 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 }
             }
         }
+        if (delayed && epoch == 0) {
+            // A rejected tentative backward can be followed by a forward
+            // at the same transport epoch and a later retry of context zero.
+            for (auto& rank : ranks) {
+                rank.proxy->prepare_backward_receivers(0, 1);
+                rank.proxy->resolve_backward_receivers(0, false);
+                expect_error([&] { rank.proxy->run_backward_payload(0); });
+            }
+        }
         if (!delayed || epoch % 3 != 2) continue;
         // The exchange records (including x3/x4 and expert lists) have been poisoned.
         // Replaying a context must reproduce its exact maps, packed rows and gradient payload.
+        uint64_t operation = 3, vote_round = 0;
         for (int id = epoch; id > epoch - 3; --id) {
+            // First FFFBBB uses combined admission, second uses backward_start.
+            std::optional<std::array<uint64_t, gpus>> prepared_rows;
+            if (epoch == 2 && !(skip_middle && id == 1)) {
+                vote_backward(ranks, id, operation, ++vote_round, true);
+                prepared_rows = vote_backward(ranks, id, operation++, ++vote_round, false);
+            }
             on_all_gpus([&](int gpu) {
                 auto& rank = ranks[gpu];
                 if (skip_middle && id % 3 == 1) {
@@ -1509,19 +1570,23 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                     return;
                 }
                 auto& forward = rank.forwards[id % 3];
-                rank.proxy->activate_saved_forward(id);
+                if (!prepared_rows) rank.proxy->activate_saved_forward(id);
                 if (rank.proxy->original_router_experts() != forward.expert_ids ||
                     rank.proxy->original_router_weights() != forward.weights)
                     throw std::runtime_error("restored source assignments disagree with original forward");
-                const std::array<int32_t, nodes> domain_nodes{1, 0};
-                std::array<uint64_t, nodes> counts{};
-                rank.proxy->build_inter_node_combine_rows(domain_nodes.data(), nodes, tokens,
-                    rank.inter_rows.data(), rank.inter_rows.size());
-                rank.proxy->build_intra_node_combine_rows(domain_nodes.data(), nodes, tokens,
-                    rank.combine_rows.data(), rank.combine_rows.size(), counts.data());
-                if (rank.inter_rows != forward.inter_rows || rank.combine_rows != forward.intra_rows)
-                    throw std::runtime_error("restored combine maps disagree with original forward");
-                dispatch_test_gradient(rank, gpu, id, forward);
+                if (prepared_rows) {
+                    dispatch_test_gradient(rank, gpu, id, forward, (*prepared_rows)[gpu]);
+                } else {
+                    const std::array<int32_t, nodes> domain_nodes{1, 0};
+                    std::array<uint64_t, nodes> counts{};
+                    rank.proxy->build_inter_node_combine_rows(domain_nodes.data(), nodes, tokens,
+                        rank.inter_rows.data(), rank.inter_rows.size());
+                    rank.proxy->build_intra_node_combine_rows(domain_nodes.data(), nodes, tokens,
+                        rank.combine_rows.data(), rank.combine_rows.size(), counts.data());
+                    if (rank.inter_rows != forward.inter_rows || rank.combine_rows != forward.intra_rows)
+                        throw std::runtime_error("restored combine maps disagree with original forward");
+                    dispatch_test_gradient(rank, gpu, id, forward);
+                }
                 rank.proxy->complete_iteration_step(id);
                 expect_error([&] { rank.proxy->activate_saved_forward(id); });
             });

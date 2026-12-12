@@ -15,6 +15,7 @@ class TrainingControl:
         self.metadata = metadata
         self.scope = scope
         self.native = None
+        self.combined_backward = False
 
     def bind(self, library, handle, prepare):
         weights = None
@@ -56,6 +57,19 @@ class TrainingControl:
         if result.value not in (PROCEED, CLOSE_ALL, DIAGNOSE):
             raise RuntimeError(f"unknown native training decision {result.value}")
         return result.value
+
+    def prepare_backward(self, generation, operation):
+        meta = self.metadata
+        rows = C.c_uint64()
+        with self.scope("meon/backward/prepare_receivers"):
+            status = meta.library.rdma_proxy_prepare_backward_receivers(meta.handle, generation, operation, C.byref(rows))
+            meta._check(status, f"preparing backward receivers for forward {generation}")
+        return rows.value
+
+    def resolve_backward(self, generation, accepted):
+        meta = self.metadata
+        status = meta.library.rdma_proxy_resolve_backward_receivers(meta.handle, generation, int(accepted))
+        meta._check(status, f"resolving backward receivers for forward {generation}")
 
     def call_votes(self, phase, operation, error):
         with self.scope("meon/control/call_agreement"):

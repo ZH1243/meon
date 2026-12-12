@@ -3035,6 +3035,16 @@ void CudaBuffers::publish_backward_gather(uint64_t iteration) {
     }
 }
 
+void CudaBuffers::discard_backward_gather(uint64_t iteration) {
+    std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
+    auto& replay = backward_gather_;
+    if (replay.iteration != iteration || replay.published_tiles)
+        throw std::runtime_error("expected an unconsumed backward gather");
+    // Preparation joined the descriptor upload. No polling CTA was launched
+    // for a rejected call, so leave the device prefix at zero.
+    replay.iteration.reset();
+}
+
 void CudaBuffers::finish_backward_gather(uint64_t iteration, bool cancel) {
     std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
     auto& replay = backward_gather_;

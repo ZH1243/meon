@@ -24,19 +24,31 @@ def _aligned_contiguous(tensor):
     return dense.clone() if dense.data_ptr() % 16 else dense
 
 
-class _ForwardStaging(AbstractContextManager):
-    """Keep a single forward's caller-stream writes inside its admission attempt."""
+class _InputStaging(AbstractContextManager):
+    """Keep one call's registered input writes inside its admission attempt."""
 
     def __init__(self, control):
         self.control = control
         self.stream = self.done = None
+        self.backward_rows = None
 
-    def enqueue(self, stream, metadata, x, expert_ids, scores):
+    def enqueue_forward(self, stream, metadata, x, expert_ids, scores):
         self.stream = stream
         metadata.staging.source.copy_(x)
         metadata.r.copy_(expert_ids)
         metadata.session.weights[0].copy_(scores)
         self.done = stream.record_event()
+
+    def enqueue_backward(self, torch, metadata, grad, ctx, operation):
+        self.backward_rows = self.control.prepare_backward(ctx._generation, operation)
+        # These are this rank's send buffer and its own source slice. Peers
+        # can write other slices on acceptance while these writes finish.
+        with self.control.scope("meon/backward/stage_inputs"), torch.inference_mode():
+            self.stream = torch.cuda.current_stream(grad.device)
+            local = ctx._saved.local_x3
+            metadata.staging.source.copy_(grad)
+            torch.index_select(metadata.staging.source, 0, local, out=metadata.staging.destination[:len(local)])
+            self.done = self.stream.record_event()
 
     def __exit__(self, *exc):
         if self.stream is None:
@@ -45,10 +57,11 @@ class _ForwardStaging(AbstractContextManager):
             # A copy or event record failed after a partial submission.
             self.stream.synchronize()
             return
-        # The installer can post NIC reads before the GPU gather completes.
-        # Join on the host, including on rejection, peer close or a broken vote.
+        # Both transports can post NIC reads. Join on the host, including
+        # on rejection, peer close or a broken vote.
         try:
-            with self.control.scope("meon/forward/wait_input_staging"):
+            direction = "forward" if self.backward_rows is None else "backward"
+            with self.control.scope(f"meon/{direction}/wait_input_staging"):
                 self.done.synchronize()
         except BaseException:
             # An interrupted wait must not race teardown with pending writes.
@@ -199,7 +212,7 @@ class Proxy:
             if not (torch.isfinite(scores) & (scores >= 0)).all().item():
                 raise ValueError("scores must be finite and nonnegative")
         output = torch.empty_like(self._send)
-        staging.enqueue(torch.cuda.current_stream(self.device), metadata, x, expert_ids, scores)
+        staging.enqueue_forward(torch.cuda.current_stream(self.device), metadata, x, expert_ids, scores)
         return (*weights, output)
 
     def _validate_backward(self, grad_output, ctx):
@@ -236,6 +249,10 @@ class Proxy:
                 except Exception as exc:
                     error = f"rank {self._metadata.rank}: {exc}"
                 close, votes = self._control.call_votes(phase, self._operation, error)
+            mismatch = any(vote[:2] != (phase, self._operation) for vote in votes)
+            errors = [message for _, _, message in votes if message]
+            if staging is not None and staging.backward_rows is not None:
+                self._control.resolve_backward(phase[1], not (close or mismatch or errors))
         except BaseException:
             # A broken vote or a CUDA failure after voting is terminal. Peers
             # may already have left agreement, so do not vote again or retry.
@@ -248,9 +265,8 @@ class Proxy:
             if phase != "close":
                 raise RuntimeError(f"a peer closed the proxy before {phase}")
             return None
-        if any(vote[:2] != (phase, self._operation) for vote in votes):
+        if mismatch:
             raise RuntimeError(f"ranks submitted different meon calls: {votes}")
-        errors = [message for _, _, message in votes if message]
         if errors:
             raise ValueError(" | ".join(errors))
         return result
@@ -310,7 +326,7 @@ class Proxy:
         with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
             reuse_after_agreement = getattr(self._metadata, "reuse_after_agreement", False)
             vote_save = save_for_backward if isinstance(save_for_backward, bool) else None
-            staging = _ForwardStaging(self._control)
+            staging = _InputStaging(self._control)
             inputs = self._agree(("forward", self._iteration, vote_save), prepare, staging=staging)
             if reuse_after_agreement:
                 # Only an accepted forward authorizes one graph submission.
@@ -327,13 +343,20 @@ class Proxy:
 
     def backward_pass(self, grad_output, ctx):
         """Return owned dX, dW1, dW2 and FP32 dScores in the original top-k slot order."""
+        def prepare():
+            grad, outputs = self._validate_backward(grad_output, ctx)
+            if self._control.combined_backward:
+                staging.enqueue_backward(torch, self._metadata, grad, ctx, self._operation)
+            return grad, outputs
+
         torch = self._torch
         with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
             generation = ctx._generation if isinstance(ctx, ForwardContext) else None
-            grad, outputs = self._agree(("backward", generation), lambda: self._validate_backward(grad_output, ctx))
-            self.first_gradients = None
+            staging = _InputStaging(self._control)
             with torch.autocast("cuda", enabled=False):
-                result = self._resume(worker.BackwardCall(generation, ctx._saved, grad, outputs))
+                grad, outputs = self._agree(("backward", generation), prepare, staging=staging)
+                self.first_gradients = None
+                result = self._resume(worker.BackwardCall(generation, ctx._saved, grad, outputs, staging.backward_rows))
             if self._pending_completion is None:
                 ctx._retire()
             else:

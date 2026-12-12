@@ -77,6 +77,8 @@ public:
     void activate_saved_forward(uint64_t iteration);
     bool selected_backward(uint64_t iteration) const;
     uint64_t prepare_backward_step(uint64_t iteration);
+    uint64_t prepare_backward_receivers(uint64_t iteration, uint64_t operation);
+    void resolve_backward_receivers(uint64_t iteration, bool accepted);
     void run_backward_payload(uint64_t iteration);
     void start_backward_returns(uint64_t iteration);
     void finish_backward_returns(uint64_t iteration);
@@ -213,6 +215,9 @@ private:
         std::chrono::steady_clock::time_point start;
     };
     std::optional<ForwardTransfer> backward_transfer_;
+    uint64_t arm_backward_receivers(uint64_t iteration);
+    void commit_backward_receivers(uint64_t epoch);
+    ForwardTransfer build_transfer(uint64_t iteration);
     ForwardTransfer prepare_forward_transfer(uint64_t iteration, bool early);
     void queue_early_forward(uint64_t iteration);
     void early_forward_loop();
@@ -685,8 +690,8 @@ private:
     std::vector<double> rdma_iteration_bandwidth_gbps_;
     std::vector<std::string> metadata_exchange_reports_;
     std::vector<std::string> rdma_bandwidth_reports_;
-    enum class PayloadState { Pending, ReadyForDone, ForwardDone, SavedRouteActive, BackwardPrepared, BackwardDone,
-                              BackwardReturnsActive, BackwardReturnsDone, Failed };
+    enum class PayloadState { Pending, ReadyForDone, ForwardDone, SavedRouteActive, BackwardVoting,
+                              BackwardPrepared, BackwardDone, BackwardReturnsActive, BackwardReturnsDone, Failed };
     PayloadState payload_state_{PayloadState::Pending};
     bool iteration_prepared_{false};
     uint64_t prepared_iteration_{0};

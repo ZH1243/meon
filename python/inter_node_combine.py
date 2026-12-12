@@ -193,7 +193,9 @@ class TokenOrderCombine:
                 if (scores.shape != (self.num_tokens, 8) or scores.dtype != self.torch.float32
                         or scores.device != self.output.device or not scores.is_contiguous()):
                     raise ValueError("dScores requires a contiguous FP32 [tokens, 8] output on the combine device")
-                self.score_compiled(*arguments, stream, self.score_buffers, (from_dlpack(scores),))
+                score_args = (from_dlpack(scores),)
+                self._pending = (output, arguments, scores, score_args)
+                self.score_compiled(*arguments, stream, self.score_buffers, score_args)
         self.end.record(self.stream)
 
     def join(self):
@@ -206,7 +208,7 @@ class TokenOrderCombine:
             raise RuntimeError("no inter-node combine is pending")
         output = self._pending[0]
         # enqueue recorded the current launch. Do not wait on any later work
-        # when a deferred forward finishes after control returned to the caller.
+        # when a deferred pass finishes after control returned to the caller.
         self.end.synchronize()
         self._pending = None
         self.elapsed_ms = self.start.elapsed_time(self.end)

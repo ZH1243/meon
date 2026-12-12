@@ -55,10 +55,24 @@ class InputGradient:
         with self.torch.cuda.nvtx.range("meon/backward/repack_w1"):
             pairs.copy_(w1.mT.unflatten(1, (2, channels // 2)).transpose(1, 2))
 
-    def run(self, iteration, stream, down, dh, native_call, *, scores=None, reset_stream=None):
+    def run(self, iteration, stream, down, dh, native_call, *, scores=None, reset_stream=None, defer_completion=None):
         combine = down.intra_node_combine
         inter = combine.inter_node_combine
         exchange = down.return_exchange
+
+        def finish_returns():
+            native_call("finish_backward_returns", iteration)
+            if inter.per_group:
+                inter.finish()
+            else:
+                with self.torch.cuda.nvtx.range("meon/backward/inter_node_combine"):
+                    inter.run(local_finished=combine.finished, output=self.output, scores=scores)
+            if exchange.needs_return_counts:
+                exchange.finish_iteration(f"backward-{iteration}")
+            combine.finish()
+            # The last group can be visible before every producer CTA exits.
+            self.gemm_done.synchronize()
+
         launch = bind_input_gradient(down, dh, self.weights)
         combine.prepare_iteration(stream=stream)
         native_call("start_backward_returns", iteration)
@@ -77,20 +91,16 @@ class InputGradient:
                     inter.enqueue(local_finished=combine.finished, output=self.output, scores=scores)
                 if reset_stream is not None:
                     down.enqueue_reset_after_combine(reset_stream, self.gemm_done, inter.end)
-            native_call("finish_backward_returns", iteration)
-            if inter.per_group:
-                inter.finish()
-            else:
-                with self.torch.cuda.nvtx.range("meon/backward/inter_node_combine"):
-                    inter.run(local_finished=combine.finished, output=self.output, scores=scores)
-            if exchange.needs_return_counts:
-                exchange.finish_iteration(f"backward-{iteration}")
-            combine.finish()
-            # The last group can be visible before every producer CTA exits.
-            self.gemm_done.synchronize()
+            if defer_completion is None:
+                finish_returns()
         except BaseException:
             combine.abort()
             raise
+        if defer_completion is not None:
+            # Keep the bound GEMM and replay alive through the local clear.
+            # The coordinator owns cancellation once this job is submitted.
+            defer_completion(iteration, down, finish_returns)
+            return
         return self.start.elapsed_time(self.gemm_done), self.start.elapsed_time(inter.end)
 
 

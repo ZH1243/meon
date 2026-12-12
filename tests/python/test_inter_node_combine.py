@@ -105,6 +105,27 @@ class LaunchTests(unittest.TestCase):
             calls.launch.assert_called_once_with(buffers, rows, descriptors[idx], addresses, combine.launch_stream)
             calls.check.assert_called_once_with(output=outputs[idx])
 
+    def test_backward_keeps_both_output_descriptors_through_the_current_end_event(self):
+        combine = TokenOrderCombine.__new__(TokenOrderCombine)
+        combine.stream, combine.start, combine.end = Mock(), Mock(), Mock()
+        combine.compiled, combine.score_compiled, combine.score_buffers = Mock(), Mock(), object()
+        combine.check_enabled, combine.launch_stream = False, object()
+        combine.num_tokens, combine.torch = 2, SimpleNamespace(float32="fp32")
+        combine.output = SimpleNamespace(device=0)
+        dx, dx_args, score_arg = object(), (object(),), object()
+        scores = SimpleNamespace(shape=(2, 8), device=0, dtype="fp32", is_contiguous=lambda: True)
+        combine._output_arguments = Mock(return_value=dx_args)
+        combine.cuda = SimpleNamespace(CUstream=lambda _: combine.launch_stream)
+        with patch.dict(sys.modules, {"cutlass.cute.runtime": SimpleNamespace(from_dlpack=lambda _: score_arg)}):
+            combine.enqueue(output=dx, scores=scores)
+        combine.score_compiled.assert_called_once_with(*dx_args, combine.launch_stream, combine.score_buffers,
+                                                       (score_arg,))
+        combine.end.synchronize.side_effect = lambda: self.assertEqual(combine._pending,
+                                                                      (dx, dx_args, scores, (score_arg,)))
+        combine.finish()
+        self.assertIsNone(combine._pending)
+        combine.stream.synchronize.assert_not_called()
+
     def test_preparing_zero_tokens_preserves_the_output_and_producer_wait(self):
         combine = TokenOrderCombine.__new__(TokenOrderCombine)
         combine.compiled = None

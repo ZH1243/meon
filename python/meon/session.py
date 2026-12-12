@@ -49,7 +49,7 @@ class ForwardContext:
     def saved_h(self):
         """Take an owned copy of the live packed SwiGLU preactivation before backward."""
         with self._proxy._lock:
-            if self._saved is None:
+            if self._saved is None or self._proxy._retiring_context is self:
                 raise RuntimeError("this forward context has retired")
             with self._proxy._torch.inference_mode(False), self._proxy._torch.no_grad():
                 result = self._saved.h.clone()
@@ -80,6 +80,7 @@ class Proxy:
         self._lock = threading.Lock()
         self._engine = self._metadata = self._send = None
         self._pending_completion = None
+        self._retiring_context = None
         self._contexts = {}
         self.first_gradients = None
         self._iteration = 0
@@ -190,14 +191,15 @@ class Proxy:
             raise RuntimeError("proxy is closed" if self.enable_backward else
                                "forward-only proxy is closed (enable_backward=False)")
         # prepare() can overwrite registered inputs. The vote itself can use the
-        # same TCP channel as the previous forward's iteration_done.
+        # same TCP channel as the previous pass's completion barrier.
         if self._pending_completion is not None:
             try:
-                self._pending_completion.result()
+                with self._control.scope("meon/control/join_pending"):
+                    self._pending_completion.result()
             except BaseException:
                 self._abort()
                 raise
-            self._pending_completion = None
+            self._release_pending()
         result = error = None
         try:
             result = prepare()
@@ -240,12 +242,18 @@ class Proxy:
             self._release()
             raise
 
+    def _release_pending(self):
+        self._pending_completion = None
+        if self._retiring_context is not None:
+            self._retiring_context._retire()
+            self._retiring_context = None
+
     def _release(self):
+        self._release_pending()
         for ctx in self._contexts.values():
             ctx._retire()
         self._contexts.clear()
         self._engine = self._metadata = self._control = self._send = self.first_gradients = None
-        self._pending_completion = None
         self._warmup_weights = None
 
     def forward_pass(self, x, expert_ids, scores, w1, w2, save_for_backward=_DEFAULT_SAVE):
@@ -288,7 +296,12 @@ class Proxy:
             self.first_gradients = None
             with torch.autocast("cuda", enabled=False):
                 result = self._resume(worker.BackwardCall(generation, ctx._saved, grad, outputs))
-            ctx._retire()
+            if self._pending_completion is None:
+                ctx._retire()
+            else:
+                # Consume the context immediately, but keep its slot, weights
+                # and replay operands reserved until the background join.
+                self._retiring_context = ctx
             self._contexts.pop(generation, None)
             self._operation += 1
             return result
@@ -324,8 +337,8 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     configured budget. num_iterations is a compatibility alias.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
     With inter_node_combine_per_group=True and down_output_reset="end-of-iteration",
-    defer_iteration_completion=True lets unchecked forward-only calls return after
-    the local clear. By default each call waits for transport and route retirement.
+    defer_iteration_completion=True lets unchecked passes return after the local
+    clear and any forward capture. By default calls wait for transport and retirement.
     The next operation, close(), or final automatic shutdown joins deferred work.
     Worker arguments and mappings override the launch profiles. Worker options
     passed as keywords override those settings.

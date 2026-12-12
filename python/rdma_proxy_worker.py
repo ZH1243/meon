@@ -795,9 +795,9 @@ def add_down_arguments(parser):
     parser.add_argument("--inter-node-combine-per-group", action=argparse.BooleanOptionalAction, default=False,
                         help="after local combine, reduce each column group as incoming RDMA returns become visible")
     parser.add_argument("--defer-iteration-completion", action=argparse.BooleanOptionalAction, default=False,
-                        help="let forward-only sessions return after the local clear and join transport and "
-                             "route retirement at the next call or close (requires per-group inter-node "
-                             "combine and end-of-iteration reset)")
+                        help="return from embedded passes after the local clear and any forward capture, "
+                             "joining transport and retirement at the next call or close (requires "
+                             "per-group inter-node combine and end-of-iteration reset)")
     parser.add_argument("--inter-node-combine-ctas", type=int, default=None,
                         help="positive CTA count for inter-node combine; defaults to GPU SM count")
     parser.add_argument("--prebind-combine-output", action="store_true",
@@ -881,8 +881,6 @@ def add_down_arguments(parser):
 
 
 def validate_deferred_completion(args):
-    if getattr(args, "benchmark_backward", False):
-        raise ValueError("--defer-iteration-completion requires a forward-only session (enable_backward=False)")
     if not args.inter_node_combine_per_group or args.down_output_reset != "end-of-iteration":
         raise ValueError("--defer-iteration-completion requires --inter-node-combine-per-group "
                          "and --down-output-reset=end-of-iteration")
@@ -2519,7 +2517,7 @@ def proxy_iterations(
     up_gemm_workspace_capacity_factor: float = DEFAULT_UP_GEMM_WORKSPACE_CAPACITY_FACTOR,
     training=None,
 ):
-    """Suspend outside private CUDA streams. At most one forward can be retiring."""
+    """Suspend outside private CUDA streams. At most one pass can be retiring."""
 
     # Validate before native initialization can allocate buffers or contact peers.
     # Like down GEMM, oversized budgets are accepted and capped by QuACK's
@@ -2532,10 +2530,10 @@ def proxy_iterations(
     defer_completion = getattr(down_options, "defer_iteration_completion", False)
     if defer_completion:
         validate_deferred_completion(down_options)
-        if training is None or training.enable_backward:
-            raise ValueError("--defer-iteration-completion requires a forward-only session (enable_backward=False)")
+        if training is None:
+            raise ValueError("--defer-iteration-completion requires an embedded proxy session")
         # Keep all validation and peer reader barriers on the synchronous
-        # path. In particular, the caller can mutate O as soon as we return.
+        # path. The caller can mutate the output or gradients as soon as we return.
         defer_completion = not (down_options.check_return_token_results or down_options.check_intra_node_combine
                                 or down_options.check_rdma_return_token_results or down_options.check_inter_node_combine
                                 or down_options.check_projections)
@@ -2736,7 +2734,12 @@ def proxy_iterations(
 
         def backward_call(name, iteration, *args):
             fn = getattr(library, "rdma_proxy_" + name)
-            require_proxy_success(library, fn(handle, iteration, *args), f"{name} for iteration {iteration}")
+            if delayed_backward and name == "complete_iteration":
+                with control.scope("meon/control/iteration_done"):
+                    status = fn(handle, iteration, *args)
+            else:
+                status = fn(handle, iteration, *args)
+            require_proxy_success(library, status, f"{name} for iteration {iteration}")
 
         computation_tokens = ctypes.c_uint64()
         kernel_stream = torch.cuda.Stream(device=cuda_device_id)
@@ -3123,13 +3126,18 @@ def proxy_iterations(
             if payload.done():
                 payload.result()  # Never save a cancelled combine.
 
-        def finish_iteration(iteration, routing_stats, *, join_after_save=None):
+        def finish_iteration(iteration, routing_stats, *, join_after_save=None, captured=None):
             # All send and receive markers and the last GPU reader precede
             # the completion vote, whether this runs inline or on the coordinator.
             saved = None
             if delayed_backward:
-                save_context = partial(backward.save_forward, kernel_stream, down,
-                                       validate=down_options.check_projections) if save else None
+                if captured is not None:
+                    # The foreground owns the capture. Both success and a local
+                    # save exception go through the ordinary collective vote.
+                    save_context = captured.result
+                else:
+                    save_context = partial(backward.save_forward, kernel_stream, down,
+                                           validate=down_options.check_projections) if save else None
                 saved = control.complete_forward(iteration, save_context, partial(backward_call, "complete_forward"),
                                                  join_after_save=join_after_save)
             elif complete_iteration is not None:
@@ -3166,7 +3174,8 @@ def proxy_iterations(
                 if return_exchange is not None:
                     return_exchange.control.gather(f"projections-checked-{iteration}")
                 print(f"Projection numerical checks passed: iteration={iteration}", flush=True)
-            if down is not None and down.output_reset_policy == "end-of-iteration" and join_after_save is None:
+            if (down is not None and down.output_reset_policy == "end-of-iteration"
+                    and join_after_save is None and captured is None):
                 reset_started_ns = time.perf_counter_ns()
                 if reset_stream is not None:
                     # Transport and the completion barrier could overlap this clear.
@@ -3250,16 +3259,17 @@ def proxy_iterations(
                     benchmark_timings.append((stats, up_submitted_ns))
             return saved
 
-        def finish_deferred(iteration, payload, combine_output, routing_stats, cancelled):
+        def finish_deferred(operation, generation, join, complete, combine, cancelled):
             # The generator holds the runners, maps and event records stable
             # until this job is joined. The loop counter can advance meanwhile.
             joined = False
             try:
                 with torch.cuda.device(cuda_device_id):
-                    join_forward(iteration, payload, combine_output)
+                    join()
                     joined = True
-                    finish_iteration(iteration, routing_stats)
+                    complete()
             except BaseException as error:
+                message = f"deferred completion of {operation} {generation} failed: {error}"
                 if not joined:
                     # A failed receive can leave the final kernel polling forever.
                     # Mark its output invalid *before* abort unblocks reset_end.
@@ -3267,9 +3277,35 @@ def proxy_iterations(
                     try:
                         combine.abort()
                     except BaseException as abort_error:
-                        raise RuntimeError(f"deferred completion of forward {iteration} failed: {error} "
-                                           f"(combine cancellation failed: {abort_error})") from error
-                raise RuntimeError(f"deferred completion of forward {iteration} failed: {error}") from error
+                        raise RuntimeError(f"{message} (combine cancellation failed: {abort_error})") from error
+                raise RuntimeError(message) from error
+
+        def defer_until_reset(operation, generation, runner, join, complete, *, captured=None):
+            nonlocal pending_completion
+            # Start transport completion before the event wait. A failed
+            # receive must be able to cancel the polling GPU consumer now.
+            cancelled = threading.Event()
+            try:
+                pending_completion = coordinator.submit(finish_deferred, operation, generation, join, complete,
+                                                         runner.intra_node_combine, cancelled)
+                runner.reset_end.synchronize()
+                if cancelled.is_set():
+                    pending_completion.result()
+                if captured is not None:
+                    context = backward.save_forward(kernel_stream, runner, validate=False)
+                    captured.set_result(context)
+                    return context
+            except BaseException as error:
+                if captured is not None and not captured.done():
+                    # Never strand the coordinator waiting for a partial save.
+                    captured.set_exception(error)
+                    if pending_completion is not None and isinstance(error, Exception):
+                        pending_completion.result()
+                raise
+
+        def defer_backward(generation, runner, join):
+            defer_until_reset("backward", generation, runner, join,
+                              partial(backward_call, "complete_iteration", generation))
 
         # The early clear covers the producer and final combine. Preserve the
         # existing transport/check order for validation of the node sums and O.
@@ -3284,6 +3320,8 @@ def proxy_iterations(
             benchmark_metadata._barrier()
         while iteration < num_iterations.value or outstanding:
             if training is not None:
+                if pending_completion is not None:
+                    training._pending_completion = pending_completion
                 call = yield result
                 result = None
                 if pending_completion is not None:
@@ -3300,7 +3338,8 @@ def proxy_iterations(
                     backward_call("activate_saved_forward", call.generation)
                     backward.run(call.generation, kernel_stream, down, coordinator, backward_call,
                                  validate=down_options.check_projections, grad_output=call.grad_output,
-                                 outputs=call.outputs, saved=call.saved, reset_stream=reset_stream)
+                                 outputs=call.outputs, saved=call.saved, reset_stream=reset_stream,
+                                 defer_completion=defer_backward if defer_completion else None)
                     result = call.outputs
                     outstanding -= 1
                     del call
@@ -3492,20 +3531,12 @@ def proxy_iterations(
                 wait_payload(iteration, payload, kernel_error)
                 raise
             if defer_completion and kernel_error is None:
-                # The single coordinator runs this job immediately after payload.
-                # Queue it before blocking on the clear so it can also cancel a
-                # stalled consumer without waiting for another application call.
-                cancelled = threading.Event()
-                pending_completion = coordinator.submit(
-                    finish_deferred, iteration, payload, combine_output, routing_stats, cancelled)
-                down.reset_end.synchronize()
-                if cancelled.is_set() or iteration + 1 == num_iterations.value:
-                    # The last call owns automatic finish and collective shutdown.
-                    pending_completion.result()
-                    pending_completion = None
-                else:
-                    training._pending_completion = pending_completion
-                saved = None
+                captured = Future() if delayed_backward and save else None
+                saved = defer_until_reset("forward", iteration, down,
+                                          partial(join_forward, iteration, payload, combine_output),
+                                          partial(finish_iteration, iteration, routing_stats, captured=captured),
+                                          captured=captured)
+                del captured
             elif overlap_save and save and kernel_error is None:
                 # Outgoing RDMA reads the node sums. Capture H, packed X and
                 # the route on the compute stream while those sends finish.
@@ -3523,6 +3554,11 @@ def proxy_iterations(
                     outstanding += int(save)
             iteration += 1
 
+        # The last saved forward may still have several backwards to run.
+        # Drain only when the budget and all outstanding contexts are exhausted.
+        if pending_completion is not None:
+            pending_completion.result()
+            pending_completion = None
         coordinator.shutdown(wait=True)
         coordinator = None
         require_proxy_success(library, library.rdma_proxy_finish(handle), "proxy finish")

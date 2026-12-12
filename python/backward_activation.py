@@ -223,7 +223,7 @@ class BackwardActivation:
                     slot.in_use = False
 
     def run(self, iteration, stream, down, coordinator, native_call, *, validate, grad_output=None, outputs=None,
-            saved=None, reset_stream=None):
+            saved=None, reset_stream=None, defer_completion=None):
         from benchmark_metadata_backend import _generation_seed
 
         torch = self.torch
@@ -272,7 +272,7 @@ class BackwardActivation:
                 with torch.cuda.nvtx.range("meon/backward/up_act_grad_combine"):
                     dx_times = self.input_grad.run(iteration, stream, down, self.dh, native_call,
                                                    scores=ds if grad_output is not None else None,
-                                                   reset_stream=reset_stream)
+                                                   reset_stream=reset_stream, defer_completion=defer_completion)
                 if validate:
                     source_orders = check_gradient_payload(torch, self.metadata, up, self.send,
                                                            saved.validation[3] if saved is not None else None)
@@ -289,7 +289,12 @@ class BackwardActivation:
                     self.send.copy_(self.original)
                 else:
                     self.input_grad.output = self.weight_grads.dw1 = self.weight_grads.dw2 = None
-                stream.synchronize()
+                if defer_completion is None:
+                    stream.synchronize()
+            if defer_completion is not None:
+                # reset_end already covered the compute stream through dX,
+                # including dW1/dW2, and the final dX/dScores consumer.
+                return
             native_call("complete_iteration", iteration)
             if reset_stream is not None:
                 down.reset_end.synchronize()

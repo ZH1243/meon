@@ -166,16 +166,17 @@ class ConfigurationTests(unittest.TestCase):
                     ([], {"defer_iteration_completion": True}, True),
                     ([flag], {"defer_iteration_completion": False}, False),
                 ):
-                    args, native, _ = resolve_config(common + flags, overrides, enable_backward=False)
-                    self.assertIs(args.defer_iteration_completion, expected)
-                    self.assertFalse(any("defer_iteration_completion" in arg.replace("-", "_") for arg in native))
+                    for backward in (False, True):
+                        args, native, _ = resolve_config(common + flags, overrides, enable_backward=backward)
+                        self.assertIs(args.defer_iteration_completion, expected)
+                        self.assertIs(args.benchmark_backward, backward)
+                        self.assertFalse(any("defer_iteration_completion" in arg.replace("-", "_") for arg in native))
                 with self.assertRaisesRegex(TypeError, "requires a boolean"):
                     meon.initialize_proxy(common, enable_backward=False, defer_iteration_completion="false")
-                with self.assertRaisesRegex(ValueError, "enable_backward=False"):
-                    meon.initialize_proxy(common, defer_iteration_completion=True)
                 for flags in ([], [common[0], "--down-output-reset=before-down"]):
-                    with self.assertRaisesRegex(ValueError, "per-group.*end-of-iteration"):
-                        meon.initialize_proxy(flags, enable_backward=False, defer_iteration_completion=True)
+                    for backward in (False, True):
+                        with self.assertRaisesRegex(ValueError, "end-of-iteration"):
+                            meon.initialize_proxy(flags, enable_backward=backward, defer_iteration_completion=True)
 
 
 class TrainingControlTests(unittest.TestCase):

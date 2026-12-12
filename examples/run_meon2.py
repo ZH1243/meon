@@ -1,6 +1,7 @@
 """Train a three-layer expert stack through one meon proxy on two Hopper nodes."""
 
 import argparse
+from contextlib import nullcontext
 import math
 import os
 
@@ -127,12 +128,14 @@ def check_stack(x, routes, parameters, grad_output, outputs, gradients):
 
 def training_step(ep, parameters, step, check):
     x = torch.randn(ep.num_tokens, ep.token_dimension, dtype=ep.dtype, device=ep.device)
+    scope = torch.cuda.nvtx.range if x.is_cuda else nullcontext
     value = x
     routes, outputs, contexts = [], [], []
     for layer, (w1, w2) in enumerate(parameters):
         # Router scores are independent inputs, so each layer passes only dX upstream.
         ids, scores = layer_route(ep, step, layer, check)
-        value, ctx = ep.forward_pass(value, ids, scores, w1, w2)
+        with scope("meon/forward_pass"):
+            value, ctx = ep.forward_pass(value, ids, scores, w1, w2)
         contexts.append(ctx)
         if check:
             outputs.append(value)
@@ -142,7 +145,8 @@ def training_step(ep, parameters, step, check):
     grad_output = grad if check else None
     gradients, updates = [], []
     for ctx, (w1, w2) in zip(reversed(contexts), reversed(parameters)):
-        grad, dw1, dw2, dscores = ep.backward_pass(grad, ctx)
+        with scope("meon/backward_pass"):
+            grad, dw1, dw2, dscores = ep.backward_pass(grad, ctx)
         updates.append((w1, dw1, w2, dw2))
         if check:
             gradients.append((grad, dw1, dw2, dscores))

@@ -1683,18 +1683,20 @@ returns reuses the host copy made for returns. GPU scatter without returns
 reads the per-source count vector after down completes.
 
 With per-group inter-node combine, a separate stream clears those prefixes after
-the producer GEMM and final combine finish. Forward and backward can both overlap
-the clears with outstanding sends of node sums and with the completion barrier.
+the producer GEMM and final combine finish. Both passes can overlap the clears
+with outstanding sends of node sums. Saved forwards then capture activations
+before the completion barrier. Other passes can overlap the clear with that barrier.
 Saved-route backward uses the per-source counts captured by that forward.
 `--check-return-token-results`, `--check-intra-node-combine`, or
 `--check-projections` keeps the clear after compact-buffer validation, including
 peer reads. Whole-return combine also keeps its existing tail clear.
 
 Both placements are Python worker settings for `--down-projection2`. The tail
-policy joins the reset event before the pass returns. In a forward-only
-session with per-group combine, [`--defer-iteration-completion`](python-library.md#deferring-forward-completion)
-can leave the transport barrier and route retirement running after this wait.
-The next proxy operation or automatic shutdown drains that work. `reset_ms` measures the
+policy joins the reset event before the pass returns. With per-group combine,
+[`--defer-iteration-completion`](python-library.md#deferring-forward-and-backward-completion)
+lets embedded forward and backward calls return after this wait and any forward
+capture. The next proxy operation or automatic shutdown drains the remaining
+transport, barrier and route retirement. `reset_ms` measures the
 clear on its CUDA stream and `up_plus_down_ms` includes that duration in its
 sum of stages. Complete pipeline time counts overlapped work once and excludes
 projection validation.

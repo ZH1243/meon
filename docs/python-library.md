@@ -49,27 +49,38 @@ The forward-only proxy runs the caller's weighted routing, up-GEMM, activated Sw
 
 The single keyword overrides the H800 profile's benchmark backward setting. It skips all three saved packed X/H slots, the shared preactivation store, gradient buffers and scratch, score-slot packing and score returns, backward warmup, and native backward dispatch and combine. The shared up-GEMM workspace capacity still applies to the activated output. [H800 comparison commands](#check-and-profile-forward-only-execution-on-h800)
 
-### Deferring forward completion
+### Deferring forward and backward completion
 
-On two Hopper nodes with eight GPUs each, set the following options on every rank to let caller work overlap the end of a forward.
+On two Hopper nodes with eight GPUs each, set the following options on every rank to overlap caller work with transport and completion. Both training and forward-only sessions support this option.
 
 ```python
-with initialize_proxy(enable_backward=False, num_forward_calls=3,
+with initialize_proxy(enable_backward=True, num_forward_calls=3,
                       inter_node_combine_per_group=True,
                       down_output_reset="end-of-iteration",
                       defer_iteration_completion=True) as ep:
-    for x, ids, scores in three_batches:
-        output, _ = ep.forward_pass(x, ids, scores, w1, w2)
+    for x, ids, scores, grad in three_batches:
+        output, ctx = ep.forward_pass(x, ids, scores, w1, w2)
         consume(output)
+        dx, dw1, dw2, dscores = ep.backward_pass(grad, ctx)
+        consume_gradients(dx, dw1, dw2, dscores)
 ```
 
-`defer_iteration_completion` defaults to `False`. The worker accepts `--defer-iteration-completion` and `--no-defer-iteration-completion`. Enabling it requires a forward-only session, per-group inter-node combine and end-of-iteration reset. Passing `save_for_backward=False` to a training session does not enable it.
+`defer_iteration_completion` defaults to `False`. The embedded worker accepts `--defer-iteration-completion` and `--no-defer-iteration-completion` in the launch profiles or after either example's script name. It requires `--inter-node-combine-per-group --down-output-reset=end-of-iteration`. With just these two settings, the clear can overlap reverse RDMA and each call waits for its completion barrier and retirement.
 
-With just the combine and reset settings, the GPU clear can overlap reverse RDMA, and `forward_pass()` waits for the clear, `iteration_done` and route retirement. With deferral enabled, an intermediate forward returns `(output, None)` once its local `reset_end` event completes. The dense output is ready to read or modify. Outgoing sends read separate node sums. The coordinator finishes transport, joins the barrier and retires the route even if the caller stays idle.
+With deferral enabled, each intermediate call returns ready tensors. The local `reset_end` event follows the producer GEMM and final combine. Outgoing RDMA sends read separate node sums. The coordinator continues running even if the caller stays idle.
 
-The next proxy operation, including `close()`, waits **before** staging inputs or voting on the call. The final budgeted forward drains its own completion and closes automatically. Use the context manager or call `close()` if you stop early. A failure that cancels a pending combine fails that forward. A late error fails the next operation or close with the original zero-based forward number and cause, and the session shuts down. A failure during the final drain is reported by the final forward.
+| Call | Foreground return point | Coordinator work |
+| --- | --- | --- |
+| Saved training forward | Local clear and `save_for_backward` complete. Returns `(output, ctx)`. | Finish transport, vote on capture at `forward_done`, release the forward and retire borrowed metadata. |
+| Unsaved training forward | Local clear completes. Returns `(output, None)`. | Finish transport, enter `forward_done` and release the route. |
+| Forward with `enable_backward=False` | Local clear completes. Returns `(output, None)`. | Finish transport, enter `iteration_done` and retire the route. |
+| Backward | Local clear completes. Returns `dX`, `dW1`, `dW2` and `dScores`. | Finish reverse transport, enter `iteration_done` and retire the selected route. |
 
-Worker checks for return copies, RDMA returns, intra-node combine, inter-node combine or projections keep synchronous completion. This protects peer reads of compact rows and validation of the dense output. The example's `--check` compares the returned tensors in the application and still exercises early return. [Paired validation and profiling commands](#checking-deferred-completion-on-h800)
+The next forward, backward or `close()` joins the previous pass **before** staging inputs, validating a context or voting on the call. A backward consumes its context immediately. Its storage remains reserved until the join. Automatic shutdown drains the final operation once all budgeted forwards and outstanding backwards have finished. The last saved forward can therefore still return early. Use the context manager or `close()` if you stop early.
+
+A failure that cancels a polling combine fails the current call. A local capture failure waits for collective error reporting on that forward. A late error, including a peer's failed save, surfaces on the next call or close and shuts down the session. Errors identify the pass direction and the original zero-based forward ID, including when backwards run in reverse order. The final operation reports any failure during its own drain.
+
+Worker checks for return copies, RDMA returns, intra-node combine, inter-node combine or projections keep synchronous completion. This protects peer reads of compact rows and validation of caller outputs. In both examples, `--check` compares returned tensors in the application and still exercises early return. [Forward-only checks](#checking-deferred-completion-on-h800) · [Training checks](#check-saved-forward-overlap-on-h800)
 
 ### Training
 
@@ -114,9 +125,9 @@ Here `T` is the configured local token count, `D` the model width and `I` the in
 
 `ep.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward=True)` returns `(output, ctx)` after combine and activation capture. The module-level `forward_pass(ep, ...)` accepts the same flag. Each saved forward owns its live packed input rows, preactivations and route, and retains the weight buffers used by its projections. Keep each layer's parameters unchanged until its backward finishes. `ep.backward_pass(grad_output, ctx)` consumes that context once and returns `(dx, dw1, dw2, dscores)`. The session can hold multiple contexts at once. On every rank, select the context from the same forward call. Explicit and autograd calls use the same transport and compute paths.
 
-With `--inter-node-combine-per-group --down-output-reset=end-of-iteration` and worker result checks off, saving starts as soon as the local clear finishes. It can overlap outstanding reverse RDMA sends. Training still waits for capture, transport, `forward_done` and route release before returning. Errors surface on the same call. This scheduling is automatic and requires no additional flag. [Check the overlap on H800](#check-saved-forward-overlap-on-h800)
+With `--inter-node-combine-per-group --down-output-reset=end-of-iteration` and worker result checks off, saving starts as soon as the local clear finishes. It can overlap outstanding reverse RDMA sends. Training waits for capture, transport, `forward_done` and route release by default. [Deferring completion](#deferring-forward-and-backward-completion) allows the call to return after capture.
 
-Pass `save_for_backward=False` on all ranks to receive `(output, None)`. This call skips the packed-X gather, the H store and the context snapshot. It can run while previous layers have outstanding contexts. Outputs, copied activations and returned gradients belong to the caller and survive later calls and teardown. Submit tensors ready on the caller's current CUDA stream. The API joins its private streams before returning.
+Pass `save_for_backward=False` on all ranks to receive `(output, None)`. This call skips the packed-X gather, the H store and the context snapshot. It can run while previous layers have outstanding contexts. Outputs, copied activations and returned gradients belong to the caller and survive later calls and teardown. Submit tensors ready on the caller's current CUDA stream. The API waits for the GPU work producing the returned tensors before returning.
 
 `initialize_proxy(num_forward_calls=N)` budgets **N forward calls per rank**, one per MoE layer invocation. All ranks must use the same budget. The keyword overrides `--num_forward_calls=N` in the launch profiles. Read the effective value from `ep.num_forward_calls`. Existing Python callers can use `num_iterations` and `ep.num_iterations`, and existing profiles can use `--num_iterations=N`. The three-layer examples take `--num_iterations` as their outer step count and set `num_forward_calls=3 * options.num_iterations`.
 
@@ -311,7 +322,7 @@ done
 
 On a steady nonempty forward and backward, locate the compact zero fills on the reset stream. Their GPU execution starts after both the producer GEMM and final combine end. Compare the first fill with the last `meon/return_tail/send_cq` marker for the same rank and transport epoch to measure overlap with outstanding sends. On a saved forward, compare the end of the last fill with the start of `meon/forward/save_for_backward`. The local reset-event wait completes before the API call returns. [Buffer ownership and completion](architecture.md#return-reduce-and-retire)
 
-Host verification used an Apple M1 Max on macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. The worker tests held transport open until capture started on nonempty and empty routes, replayed saved forwards in reverse order and exercised peer checks, cancellation during the clear and failures after capture. The native suite passed 49 tests with eight skips, and the Python suite passed 268 with 18 skips. The dX, score-slot and three-layer dense-reference checks also passed on two local Gloo ranks. The [two-node Hopper numerical check and Nsight measurement](#check-saved-forward-overlap-on-h800) remain outstanding.
+Host verification used an Apple M1 Max on macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. The worker tests held transport and completion barriers open across API returns, replayed nonempty and empty routes in reverse order and exercised cancellation, peer checks, late errors and automatic shutdown. The native suite passed 49 tests with eight skips, and the Python suite passed 275 with 18 skips. The dX, score-slot and three-layer dense-reference checks also passed on two local Gloo ranks. The [two-node Hopper numerical check and Nsight measurement](#check-saved-forward-overlap-on-h800) remain outstanding.
 
 ```bash
 py=/Users/zhuhao/opt/anaconda3/bin/python3
@@ -321,7 +332,7 @@ cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
 PYTHONPATH=tests/python "$py" -B -m unittest -q test_benchmark_routing_worker \
-    test_training_session test_delayed_backward test_backward_activation
+    test_training_session test_delayed_backward test_backward_activation test_inter_node_combine
 "$py" -B -m unittest discover -s tests/python -q
 
 export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python
@@ -519,19 +530,25 @@ To exercise different initial capacities, run this command in the same shells on
 
 ### Check saved-forward overlap on H800
 
-Use the `launch` array for `examples/run_meon2.py` above on both nodes. The example's `--check` validates the returned tensors and exercises the overlap. Worker checks for return copies, RDMA returns, either combine or projections retain the original transport-before-save order.
+Use the `launch` array for `examples/run_meon2.py` above on both nodes. The example's `--check` validates returned tensors and exercises deferral. Worker checks for return copies, RDMA returns, either combine or projections keep synchronous completion.
 
 ```bash
 training=(--backward-dx-use-forward-w1 --inter-node-combine-per-group
           --down-output-reset=end-of-iteration --reserve-saved-forward-slots=3
           --saved-for-backward-slot-capacity-factor=1.5 --up-gemm-workspace-capacity-factor=1.5)
-"${launch[@]}" "${training[@]}" --check --num_iterations=3 --num_tokens=1024 \
-    --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
-nsys profile --trace=cuda,nvtx --sample=none -o "meon-save-node${NODE_RANK}" \
-    "${launch[@]}" "${training[@]}" --num_iterations=5 --trace-return-tail --trace-up-launch
+for mode in off on; do
+    flag=--no-defer-iteration-completion
+    if [[ $mode == on ]]; then flag=--defer-iteration-completion; fi
+    "${launch[@]}" "${training[@]}" "$flag" --check --num_iterations=3 --num_tokens=1024 \
+        --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
+    nsys profile --trace=cuda,nvtx --sample=none -o "meon-training-$mode-node${NODE_RANK}" \
+        "${launch[@]}" "${training[@]}" "$flag" --num_iterations=5 --trace-return-tail --trace-up-launch || exit 1
+done
 ```
 
-For each steady forward on the same rank, locate the last compact clear, then `meon/forward/save_for_backward`. The `meon/return_tail/python_wait` mark should follow capture. When the last `meon/return_tail/send_cq` mark for this epoch falls inside the save range, capture overlapped an outstanding send. Some ranks may have completed all sends before the clear ended. The `meon/control/forward_done` range must follow both the save and `meon/return_tail/python_resumed`. Compare the gap from the last clear to the first H copy and the slowest rank's `meon/training/step` time against the same workload before the change.
+For each steady forward on the same rank, locate the last compact clear, then `meon/forward/save_for_backward`. When the last `meon/return_tail/send_cq` mark for this epoch falls inside the save range, capture overlapped an outstanding send. The `meon/control/forward_done` range must follow both capture and `meon/return_tail/python_resumed`. With deferral off, `meon/return_tail/python_wait` follows capture. With deferral on, the coordinator can join transport while capture runs.
+
+Compare `meon/forward_pass` and `meon/backward_pass` return times with the end of capture and the last backward clear, respectively. With deferral on, `meon/control/forward_done` and backward's `meon/control/iteration_done` run on the coordinator and may extend beyond those calls. The next call's `meon/control/join_pending` range measures any remaining wait before staging or agreement. Compare the slowest rank's `meon/training/step` durations and total time from the first step's start through the last step's end across all 16 ranks. The final B1 includes the drain and automatic teardown.
 
 ### Compare saved-forward allocations and peak memory
 

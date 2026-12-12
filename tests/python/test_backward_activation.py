@@ -318,8 +318,9 @@ class BackwardActivationTests(unittest.TestCase):
                 self.assertTrue(torch.equal(up.x_pool, send.flip([0])))
                 observed.append("weight_gradients")
             model.weight_grads.launch.side_effect = weights
-            def input_grad(iteration, stream, down, dh, call, *, scores=None, reset_stream=None):
+            def input_grad(iteration, stream, down, dh, call, *, scores=None, reset_stream=None, defer_completion=None):
                 self.assertIsNone(scores)
+                self.assertIsNone(defer_completion)
                 self.assertIs(reset_stream, clear_stream)
                 self.assertEqual(observed[-1], "weight_gradients")
                 call("start_backward_returns", iteration)
@@ -351,7 +352,7 @@ class BackwardActivationTests(unittest.TestCase):
                 if phase == failure:
                     raise RuntimeError(phase)
             model.weight_grads.launch.side_effect = lambda *args: fail_at("weight_gradients")
-            def input_stage(*args, scores=None, reset_stream=None):
+            def input_stage(*args, scores=None, reset_stream=None, defer_completion=None):
                 fail_at("finish_backward_returns")
                 return 1., 2.
             model.input_grad.run.side_effect = input_stage

@@ -142,8 +142,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    first_reserved=False, ready_replay=False, fail_scatter_reservation=False, training_driver=None,
                    native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False,
                    prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None,
-                   worker_check=None, defer_completion=None, iteration_done=None, proxy=None, abort_event=None):
+                   worker_check=None, defer_completion=None, iteration_done=None, proxy=None, abort_event=None,
+                   hold_payload_until_save=()):
         events, output = [], io.StringIO()
+        saving = {epoch: threading.Event() for epoch in hold_payload_until_save}
 
         def status(name):
             def status_call(*args):
@@ -187,6 +189,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             enqueued = [threading.Event() for _ in rows_per_epoch]
             def wait_for_consumer(handle, epoch):
                 self.assertTrue(enqueued[epoch].wait(3), "worker waited for transport before submitting combine")
+                if epoch in saving:
+                    self.assertTrue(saving[epoch].wait(3), "worker waited for transport before saving")
                 events.append(("payload-ready", epoch))
                 if epoch == fail_receive_epoch:
                     raise RuntimeError("injected RDMA receive failure")
@@ -596,6 +600,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 controller.run.side_effect = run
                 def save_forward(stream, down, *, validate):
                     events.append(("save", epoch_installed))
+                    if epoch_installed in saving:
+                        saving[epoch_installed].set()
                     return "saved", epoch_installed
                 controller.save_forward.side_effect = save_forward
                 stack.enter_context(patch("backward_activation.BackwardActivation", return_value=controller))
@@ -826,6 +832,18 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                 weighted_routes=True, down_output_reset="end-of-iteration", down_factory=self.down_factory,
                                 backward=True, training_driver=driver)
 
+    def run_streamed_training(self, drive, *, native=True, wait_clear=None, **kwargs):
+        waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
+        with patch.dict(os.environ, MEON_TRAINING_CONTROL="auto"), \
+                patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=waves):
+            return self.run_worker(
+                compute=True, rows_per_epoch=(2, 0, 1), first_reserved=True, early=True,
+                native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
+                scatter_publication="threaded", native_returns=True, inter_combine=True,
+                weighted_routes=True, down_output_reset="end-of-iteration",
+                down_factory=lambda events: self.down_factory(events, wait_clear=wait_clear),
+                backward=True, training_driver=drive, native_training_control=native, combine_per_group=True, **kwargs)
+
     def test_training_driver_selects_delayed_contexts_and_skips_unsaved_routes(self):
         for saves in ((True, True, True), (True, False, True), (False, False, False)):
             def drive(engine, training, events):
@@ -852,9 +870,15 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                         self.assertNotIn(("saved-forward-done", epoch), events)
                     completion = ("saved-forward-done" if save else "forward-done", epoch)
                     rows = (2, 0, 1)[epoch]
-                    order = [("enqueue-reset", rows), ("inter-finish", epoch), completion,
-                             ("join-reset", rows), ("release-forward", epoch)]
+                    if save:
+                        order = [("enqueue-reset", rows), ("join-reset", rows), ("save", epoch),
+                                 ("payload-ready", epoch), ("inter-finish", epoch), completion,
+                                 ("release-forward", epoch), ("retire", epoch)]
+                    else:
+                        order = [("enqueue-reset", rows), ("inter-finish", epoch), completion,
+                                 ("join-reset", rows), ("release-forward", epoch)]
                     self.assertEqual(sorted(order, key=events.index), order)
+                    self.assertEqual(events.count(("join-reset", rows)), 1)
                 self.assertEqual([event[1] for event in events if event[0] == "write-H"], list(saves))
                 for epoch, saved in reversed(pending):
                     gradients = tuple(object() for _ in range(4))
@@ -869,14 +893,62 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                  [epoch for epoch, _ in reversed(pending)])
                 self.assertIn(("destroy",), events)
 
-            waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
-            with self.subTest(saves=saves), patch.dict(os.environ, MEON_TRAINING_CONTROL="auto"), \
-                    patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=waves):
-                self.run_worker(compute=True, rows_per_epoch=(2, 0, 1), first_reserved=True, early=True,
-                                native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
-                                scatter_publication="threaded", native_returns=True, inter_combine=True,
-                                weighted_routes=True, down_output_reset="end-of-iteration", down_factory=self.down_factory,
-                                backward=True, training_driver=drive, native_training_control=True, combine_per_group=True)
+            with self.subTest(saves=saves):
+                self.run_streamed_training(drive, hold_payload_until_save=[i for i, save in enumerate(saves) if save])
+
+    def test_training_save_joins_transport_before_gloo_and_preserves_worker_checks(self):
+        def drive(engine, training, events):
+            next(engine)
+            _, saved = engine.send(worker.ForwardCall("w1", "w2", object(), True))
+            self.assertEqual(saved, ("saved", 0))
+            self.assertIn(("retire", 0), events)
+            with self.assertRaises(StopIteration):
+                engine.send(training.close_request)
+
+        events, _ = self.run_streamed_training(drive, native=False, hold_payload_until_save=(0,),
+                                               trace_up_launch=True, trace_return_tail=True)
+        order = [("join-reset", 2), ("save", 0), ("mark", "meon/return_tail/python_wait"),
+                 ("mark", "meon/return_tail/python_resumed"), ("inter-finish", 0),
+                 ("range-start", "meon/control/save_status"), ("range-start", "meon/control/forward_done"),
+                 ("forward-done", 0), ("release-forward", 0)]
+        self.assertEqual(sorted(order, key=events.index), order)
+        self.assertLess(events.index(("payload-ready", 0)), events.index(("mark", "meon/return_tail/python_resumed")))
+        for check in ("check_return_token_results", "check_intra_node_combine", "check_projections",
+                      "check_inter_node_combine", "check_rdma_return_token_results"):
+            with self.subTest(check=check):
+                events, _ = self.run_streamed_training(drive, worker_check=check)
+                order = [("payload-ready", 0), ("inter-finish", 0), ("save", 0), ("saved-forward-done", 0),
+                         ("intra-node-done", 0)]
+                if check == "check_projections":
+                    order.append(("projections-checked-0",))
+                if check in ("check_return_token_results", "check_intra_node_combine", "check_projections"):
+                    order.append(("tail-reset", 2))
+                else:
+                    order.append(("join-reset", 2))
+                order.append(("release-forward", 0))
+                self.assertEqual(sorted(order, key=events.index), order)
+
+    def test_training_transport_failure_before_and_after_capture_skips_vote(self):
+        def drive(engine, training, events):
+            next(engine)
+            engine.send(worker.ForwardCall("w1", "w2", object(), True))
+            self.fail("failed transport returned a context")
+
+        aborted = threading.Event()
+
+        def wait_clear():
+            self.assertTrue(aborted.wait(3), "failed receive must cancel polling to unblock the clear")
+
+        for after_save in (False, True):
+            with self.subTest(after_save=after_save):
+                events, _ = self.run_streamed_training(
+                    drive, fail_receive_epoch=0, abort_event=aborted,
+                    wait_clear=None if after_save else wait_clear, hold_payload_until_save=(0,) if after_save else ())
+                self.assertEqual(("save", 0) in events, after_save)
+                for name in ("saved-forward-done", "forward-done", "release-forward", "retire"):
+                    self.assertNotIn((name, 0), events)
+                order = [("payload-ready", 0), ("abort-combines",), ("drain-reset",), ("shutdown",), ("close", False)]
+                self.assertEqual(sorted(order, key=events.index), order)
 
     def test_embedded_forward_only_retires_after_combine_and_closes_at_a_joined_boundary(self):
         from meon.control import CLOSE, FORWARD, SAVED_FORWARD
@@ -979,16 +1051,6 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         ep.bind_runtime = Mock(side_effect=setup)
         w1, w2 = torch.randn(8, 8, 4).mT, torch.randn(8, 4, 4)
 
-        def down_factory(events):
-            create = self.down_factory(events)
-
-            def make_down(*args, **kwargs):
-                down = create(*args, **kwargs)
-                if wait_clear and kwargs.get("previous") is not None:
-                    down.reset_end.synchronize.side_effect = wait_clear
-                return down
-            return make_down
-
         def drive(engine, training, events):
             ep._engine = engine
             ep._resume(None)
@@ -1021,7 +1083,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 compute=True, rows_per_epoch=(2, 0, 1), first_reserved=True, early=True,
                 native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
                 scatter_publication="threaded", native_returns=True, inter_combine=True,
-                weighted_routes=True, down_output_reset="end-of-iteration", down_factory=down_factory,
+                weighted_routes=True, down_output_reset="end-of-iteration",
+                down_factory=lambda events: self.down_factory(events, wait_clear=wait_clear),
                 training_driver=drive, proxy=ep, native_training_control=True, combine_per_group=True,
                 prebind_combine_output=True, defer_completion=defer, **kwargs)
 
@@ -1375,7 +1438,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             self.assertEqual(events.count(("payload", epoch)), 1)
         self.assertEqual(output.count("bound_to_handoff_us="), 2)
 
-    def down_factory(self, events):
+    def down_factory(self, events, *, wait_clear=None):
         prepared_options = SimpleNamespace(external_scatter_addresses=True)
 
         def create(torch, up, counts, options, *, defer_wave_schedule=False, external_wave_schedule=None,
@@ -1396,6 +1459,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             clock.elapsed_time.return_value = 1.0
             reset_end = Mock()
             reset_end.synchronize.side_effect = lambda: events.append(("join-reset", rows))
+            if wait_clear and previous is not None:
+                reset_end.synchronize.side_effect = wait_clear
             reset_event = "tail-reset" if options.down_output_reset == "end-of-iteration" else "snapshot-down-rows"
             down = SimpleNamespace(
                 routes=rows, cpu_scatter=bool(rows), cpu_scatter_publication="threaded", combine=True, combine_rows=4,

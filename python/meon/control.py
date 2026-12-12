@@ -75,13 +75,18 @@ class TrainingControl:
             votes = self.metadata._all((phase, operation, error))
             return any(submitted == "close" for submitted, _, _ in votes), votes
 
-    def complete_forward(self, iteration, save, complete):
+    def complete_forward(self, iteration, save, complete, *, join_after_save=None):
         saved = error = None
         if save is not None:
             try:
                 saved = save()  # Joins the CUDA stream after its last read of the receive pool.
             except Exception as exc:
                 error = f"rank {self.metadata.rank}: {type(exc).__name__}: {exc}"
+            finally:
+                # Even a failed capture must drain transport before a status
+                # vote. A transport failure itself must bypass both protocols.
+                if join_after_save is not None:
+                    join_after_save()
 
             if self.native is not None:
                 with self.scope("meon/control/forward_done"):

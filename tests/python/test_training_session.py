@@ -222,6 +222,34 @@ class TrainingControlTests(unittest.TestCase):
         self.control._vote.assert_called_with(FINISH_SAVED, 0, 9, False)
         complete.assert_called_once_with(8)
 
+    def test_failed_capture_drains_transport_before_reporting_and_failed_transport_skips_vote(self):
+        for native in (False, True):
+            with self.subTest(native=native):
+                events = []
+                control = TrainingControl(self.meta)
+                if native:
+                    control.native = Mock()
+                    control._vote = Mock(side_effect=lambda *args: events.append("vote") or DIAGNOSE)
+                self.meta._all.side_effect = lambda status: events.append("diagnose") or [status]
+                complete = Mock()
+
+                def save():
+                    events.append("save")
+                    raise MemoryError("saving H")
+
+                with self.assertRaisesRegex(RuntimeError, "rank 3: MemoryError: saving H"):
+                    control.complete_forward(7, save, complete, join_after_save=lambda: events.append("join"))
+                self.assertEqual(events, ["save", "join"] + (["vote"] if native else []) + ["diagnose"])
+                if native:
+                    control._vote.assert_called_once_with(FINISH_SAVED, 0, 7, True)
+
+                events.clear()
+                failed_join = Mock(side_effect=RuntimeError("transport failed"))
+                with self.assertRaisesRegex(RuntimeError, "transport failed"):
+                    control.complete_forward(8, save, complete, join_after_save=failed_join)
+                self.assertEqual(events, ["save"])
+                complete.assert_not_called()
+
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class SessionTests(unittest.TestCase):

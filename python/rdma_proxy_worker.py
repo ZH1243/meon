@@ -3098,14 +3098,40 @@ def proxy_iterations(
                 early_up_iteration = None
             log_startup("GPU iteration complete")
 
-        def finish_iteration(iteration, routing_stats):
+        def wait_for_save_reset(payload, reset_end, combine):
+            # A failed receive can leave the final combine polling and the
+            # reset stream waiting for it. Arm cancellation only after both
+            # launches, even when the coordinator has already failed.
+            lock = threading.Lock()
+            waiting = True
+
+            def cancel_failed_receive(done):
+                if done.cancelled() or done.exception() is not None:
+                    with lock:
+                        if waiting:
+                            with torch.cuda.device(cuda_device_id):
+                                combine.abort()
+
+            payload.add_done_callback(cancel_failed_receive)
+            try:
+                reset_end.synchronize()
+            finally:
+                # Join an active abort or disarm it before saving or unwinding.
+                # Later errors are handled by the ordinary payload join.
+                with lock:
+                    waiting = False
+            if payload.done():
+                payload.result()  # Never save a cancelled combine.
+
+        def finish_iteration(iteration, routing_stats, *, join_after_save=None):
             # All send and receive markers and the last GPU reader precede
             # the completion vote, whether this runs inline or on the coordinator.
             saved = None
             if delayed_backward:
                 save_context = partial(backward.save_forward, kernel_stream, down,
                                        validate=down_options.check_projections) if save else None
-                saved = control.complete_forward(iteration, save_context, partial(backward_call, "complete_forward"))
+                saved = control.complete_forward(iteration, save_context, partial(backward_call, "complete_forward"),
+                                                 join_after_save=join_after_save)
             elif complete_iteration is not None:
                 # Both final-combine schedules have joined their GPU reads.
                 if backward is not None:
@@ -3140,7 +3166,7 @@ def proxy_iterations(
                 if return_exchange is not None:
                     return_exchange.control.gather(f"projections-checked-{iteration}")
                 print(f"Projection numerical checks passed: iteration={iteration}", flush=True)
-            if down is not None and down.output_reset_policy == "end-of-iteration":
+            if down is not None and down.output_reset_policy == "end-of-iteration" and join_after_save is None:
                 reset_started_ns = time.perf_counter_ns()
                 if reset_stream is not None:
                     # Transport and the completion barrier could overlap this clear.
@@ -3245,6 +3271,10 @@ def proxy_iterations(
                                            f"(combine cancellation failed: {abort_error})") from error
                 raise RuntimeError(f"deferred completion of forward {iteration} failed: {error}") from error
 
+        # The early clear covers the producer and final combine. Preserve the
+        # existing transport/check order for validation of the node sums and O.
+        overlap_save = (delayed_backward and reset_stream is not None
+                        and not (down_options.check_rdma_return_token_results or down_options.check_inter_node_combine))
         initial_weights = None
         result = None
         score_codes_supported = down_options.pack_score_codes
@@ -3476,6 +3506,12 @@ def proxy_iterations(
                 else:
                     training._pending_completion = pending_completion
                 saved = None
+            elif overlap_save and save and kernel_error is None:
+                # Outgoing RDMA reads the node sums. Capture H, packed X and
+                # the route on the compute stream while those sends finish.
+                wait_for_save_reset(payload, down.reset_end, combine)
+                saved = finish_iteration(iteration, routing_stats,
+                                         join_after_save=partial(join_forward, iteration, payload, combine_output))
             else:
                 join_forward(iteration, payload, combine_output)
                 saved = finish_iteration(iteration, routing_stats)

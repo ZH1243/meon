@@ -114,6 +114,8 @@ Here `T` is the configured local token count, `D` the model width and `I` the in
 
 `ep.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward=True)` returns `(output, ctx)` after combine and activation capture. The module-level `forward_pass(ep, ...)` accepts the same flag. Each saved forward owns its live packed input rows, preactivations and route, and retains the weight buffers used by its projections. Keep each layer's parameters unchanged until its backward finishes. `ep.backward_pass(grad_output, ctx)` consumes that context once and returns `(dx, dw1, dw2, dscores)`. The session can hold multiple contexts at once. On every rank, select the context from the same forward call. Explicit and autograd calls use the same transport and compute paths.
 
+With `--inter-node-combine-per-group --down-output-reset=end-of-iteration` and worker result checks off, saving starts as soon as the local clear finishes. It can overlap outstanding reverse RDMA sends. Training still waits for capture, transport, `forward_done` and route release before returning. Errors surface on the same call. This scheduling is automatic and requires no additional flag. [Check the overlap on H800](#check-saved-forward-overlap-on-h800)
+
 Pass `save_for_backward=False` on all ranks to receive `(output, None)`. This call skips the packed-X gather, the H store and the context snapshot. It can run while previous layers have outstanding contexts. Outputs, copied activations and returned gradients belong to the caller and survive later calls and teardown. Submit tensors ready on the caller's current CUDA stream. The API joins its private streams before returning.
 
 `initialize_proxy(num_forward_calls=N)` budgets **N forward calls per rank**, one per MoE layer invocation. All ranks must use the same budget. The keyword overrides `--num_forward_calls=N` in the launch profiles. Read the effective value from `ep.num_forward_calls`. Existing Python callers can use `num_iterations` and `ep.num_iterations`, and existing profiles can use `--num_iterations=N`. The three-layer examples take `--num_iterations` as their outer step count and set `num_forward_calls=3 * options.num_iterations`.
@@ -307,27 +309,28 @@ for example in run_forward2 run_meon2; do
 done
 ```
 
-On a steady nonempty forward and backward, locate the compact zero fills on the reset stream. Their GPU execution starts after both the producer GEMM and final combine end. Compare the first fill with the last `meon/return_tail/send_cq` marker for the same rank and transport epoch to measure overlap with outstanding sends. On a saved forward, also compare the fill interval with `meon/control/forward_done`. The local reset-event wait completes before the API call returns. [Buffer ownership and completion](architecture.md#return-reduce-and-retire)
+On a steady nonempty forward and backward, locate the compact zero fills on the reset stream. Their GPU execution starts after both the producer GEMM and final combine end. Compare the first fill with the last `meon/return_tail/send_cq` marker for the same rank and transport epoch to measure overlap with outstanding sends. On a saved forward, compare the end of the last fill with the start of `meon/forward/save_for_backward`. The local reset-event wait completes before the API call returns. [Buffer ownership and completion](architecture.md#return-reduce-and-retire)
 
-Host verification used an Apple M1 Max on macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. The ordering tests exercised consecutive nonempty and empty routes, saved forwards replayed in reverse order, checks that read peer buffers and cancellation with a clear queued. The native suite passed 49 tests with eight skips, and the Python suite passed 256 with 18 skips. The dX, score-slot and three-layer dense-reference checks also passed on two local Gloo ranks. The two-node Hopper numerical checks and Nsight overlap measurement above remain outstanding.
+Host verification used an Apple M1 Max on macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. The worker tests held transport open until capture started on nonempty and empty routes, replayed saved forwards in reverse order and exercised peer checks, cancellation during the clear and failures after capture. The native suite passed 49 tests with eight skips, and the Python suite passed 268 with 18 skips. The dX, score-slot and three-layer dense-reference checks also passed on two local Gloo ranks. The [two-node Hopper numerical check and Nsight measurement](#check-saved-forward-overlap-on-h800) remain outstanding.
 
 ```bash
 py=/Users/zhuhao/opt/anaconda3/bin/python3
 export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
 export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
 PYTHONPATH=tests/python "$py" -B -m unittest -q test_benchmark_routing_worker \
-    test_backward_activation test_delayed_backward test_cpu_scatter_publication
+    test_training_session test_delayed_backward test_backward_activation
 "$py" -B -m unittest discover -s tests/python -q
 
 export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python
 gloo=(torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1)
-"${gloo[@]}" --master_port=29964 --rdzv_conf=timeout=15 --module unittest -q \
+"${gloo[@]}" --master_port=29967 --rdzv_conf=timeout=15 --module unittest -q \
     test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks
-"${gloo[@]}" --master_port=29965 --rdzv_conf=timeout=15 --module unittest -q \
+"${gloo[@]}" --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q \
     test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
-"${gloo[@]}" --master_port=29966 --rdzv_conf=timeout=15 --module unittest -q \
+"${gloo[@]}" --master_port=29969 --rdzv_conf=timeout=15 --module unittest -q \
     test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
 ```
 
@@ -513,6 +516,22 @@ To exercise different initial capacities, run this command in the same shells on
     --reserve-saved-forward-slots=3 --saved-for-backward-slot-capacity-factor=1.5 \
     --up-gemm-workspace-capacity-factor=1.25
 ```
+
+### Check saved-forward overlap on H800
+
+Use the `launch` array for `examples/run_meon2.py` above on both nodes. The example's `--check` validates the returned tensors and exercises the overlap. Worker checks for return copies, RDMA returns, either combine or projections retain the original transport-before-save order.
+
+```bash
+training=(--backward-dx-use-forward-w1 --inter-node-combine-per-group
+          --down-output-reset=end-of-iteration --reserve-saved-forward-slots=3
+          --saved-for-backward-slot-capacity-factor=1.5 --up-gemm-workspace-capacity-factor=1.5)
+"${launch[@]}" "${training[@]}" --check --num_iterations=3 --num_tokens=1024 \
+    --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
+nsys profile --trace=cuda,nvtx --sample=none -o "meon-save-node${NODE_RANK}" \
+    "${launch[@]}" "${training[@]}" --num_iterations=5 --trace-return-tail --trace-up-launch
+```
+
+For each steady forward on the same rank, locate the last compact clear, then `meon/forward/save_for_backward`. The `meon/return_tail/python_wait` mark should follow capture. When the last `meon/return_tail/send_cq` mark for this epoch falls inside the save range, capture overlapped an outstanding send. Some ranks may have completed all sends before the clear ended. The `meon/control/forward_done` range must follow both the save and `meon/return_tail/python_resumed`. Compare the gap from the last clear to the first H copy and the slowest rank's `meon/training/step` time against the same workload before the change.
 
 ### Compare saved-forward allocations and peak memory
 

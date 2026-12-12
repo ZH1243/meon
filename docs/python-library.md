@@ -125,7 +125,9 @@ Here `T` is the configured local token count, `D` the model width and `I` the in
 
 Meon checks router values on every forward by default. If your router guarantees **eight distinct IDs from 0 through 127 per token and finite, nonnegative scores**, you can pass `initialize_proxy(check_router_inputs=False)` or add `--no-check-router-inputs` to the example command or `config/h800_training.args`. Use `--check-router-inputs` to restore checks. This applies to training, forward-only sessions and autograd. Invalid values can reach GPU routing unchecked and produce incorrect results or execution failures.
 
-Disabling these checks skips the validation sort, comparisons, reductions and two `.item()` calls. Meon still checks tensor shape, layout, dtype and device, stages tokens, expert IDs and scores in original slot order, and synchronizes the caller stream before call agreement. Native `--benchmark-metadata-validation` and the examples' `--check` remain independent. [H800 comparison](#compare-router-input-checks-on-h800)
+Disabling these checks skips the validation sort, comparisons, reductions and two `.item()` calls. Meon still checks tensor shape, layout, dtype and device and stages tokens, expert IDs and scores in original slot order. Native `--benchmark-metadata-validation` and the examples' `--check` remain independent. [H800 comparison](#compare-router-input-checks-on-h800)
+
+In training and forward-only sessions, GPU input staging automatically overlaps native or Gloo call agreement when work is available. Each forward records a CUDA event after its copies on the caller stream. Meon waits for the event after the vote and before submitting metadata or starting transport. Rejected calls and peer close drain pending copies first. A CUDA error during the post-vote wait aborts the session. This behavior is independent of `--defer-iteration-completion`.
 
 `ep.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward=True)` returns `(output, ctx)` after combine and activation capture. The module-level `forward_pass(ep, ...)` accepts the same flag. Each saved forward owns its live packed input rows, preactivations and route, and retains the weight buffers used by its projections. Keep each layer's parameters unchanged until its backward finishes. `ep.backward_pass(grad_output, ctx)` consumes that context once and returns `(dx, dw1, dw2, dscores)`. The session can hold multiple contexts at once. On every rank, select the context from the same forward call. Explicit and autograd calls use the same transport and compute paths.
 
@@ -592,7 +594,9 @@ for flag in --check-router-inputs --no-check-router-inputs; do
 done
 ```
 
-In steady `meon/forward_pass` ranges, compare the interval from the end of `meon/control/join_pending` to the start of `meon/control/call_agreement`. With checks off, the expert-ID validation sort and the two scalar reads should disappear. Expect the token copy, int64-to-int32 ID conversion, score copy and final stream wait in both traces.
+In steady `meon/forward_pass` ranges, compare the interval from the end of `meon/control/join_pending` to the start of `meon/control/call_agreement`. With checks off, the expert-ID validation sort and the two scalar reads should disappear. In both traces, look for the token copy, int64-to-int32 ID conversion and score copy on the caller stream. Their GPU execution can extend into `meon/control/call_agreement` on the CPU.
+
+With `--trace-up-launch`, `meon/forward/wait_input_staging` shows the remaining host wait after agreement. The first metadata graph kernel must follow that wait. To measure the benefit, compare the interval from the end of `join_pending` through the first metadata kernel launch with the same unchecked workload on the previous Python revision. Compare the slowest rank's total elapsed time through the last backward and final drain as well.
 
 ### Compare saved-forward allocations and peak memory
 
@@ -636,6 +640,22 @@ done
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Input staging overlap on the Mac
+
+On an Apple M1 Max running arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1, Python discovery passed 287 tests and skipped 18. Both focused Debug native tests passed. A simulated CUDA event held staging open across agreement and blocked metadata submission in training and forward-only sessions. Two local Gloo processes exercised a failed event recording on one rank, retry and peer close. [H800 numerical checks and overlap measurements](#compare-router-input-checks-on-h800) remain outstanding.
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+PYTHONPATH=tests/python "$py" -B -m unittest -q test_training_session test_benchmark_routing_worker test_delayed_backward
+"$py" -B -m unittest discover -s tests/python -q
+ctest --test-dir build/mock -R '^test_(iteration_control|c_api)$' --output-on-failure
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python torchrun --master_addr=127.0.0.1 \
+    --master_port=29970 --nnodes=1 --nproc_per_node=2 --rdzv_conf=timeout=15 --module unittest -q \
+    test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+```
 
 ### Metadata reuse at call agreement on the Mac
 

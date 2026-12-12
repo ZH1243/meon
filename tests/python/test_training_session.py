@@ -410,9 +410,69 @@ class SessionTests(unittest.TestCase):
         self.ep._control.native = Mock()
         self.ep._control._vote = Mock(return_value=CLOSE_ALL)
         self.meta._all = Mock()
-        with self.assertRaisesRegex(RuntimeError, "peer closed"):
+        stream = Mock()
+        done = stream.record_event.return_value
+        done.synchronize.side_effect = lambda: self.assertFalse(self.closed)
+        with patch.object(torch.cuda, "current_stream", return_value=stream), \
+                self.assertRaisesRegex(RuntimeError, "peer closed"):
             self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        done.synchronize.assert_called_once_with()
         self.meta._all.assert_not_called()
+        self.assertEqual(self.closed, [True])
+
+    def test_rejected_forward_drains_its_own_event_before_retry(self):
+        streams = [Mock(), Mock()]
+        first, retry = [s.record_event.return_value for s in streams]
+        args = self.x, self.ids, self.s, self.w1, self.w2
+        with patch.object(torch.cuda, "current_stream", side_effect=streams):
+            with patch.object(self.meta, "_all", side_effect=lambda v: [v, (*v[:2], "peer error")]), \
+                    self.assertRaisesRegex(ValueError, "peer error"):
+                self.ep.forward_pass(*args)
+            first.synchronize.assert_called_once_with()
+            retry.synchronize.assert_not_called()
+            self.assertEqual((self.ep._operation, self.ep._iteration), (0, 0))
+            self.ep.forward_pass(*args, save_for_backward=False)
+            retry.synchronize.assert_called_once_with()
+        for stream in streams:
+            stream.synchronize.assert_not_called()
+
+    def test_partial_staging_drains_before_retry(self):
+        stream = Mock()
+        args = self.x, self.ids, self.s, self.w1, self.w2
+        with patch.object(torch.cuda, "current_stream", return_value=stream):
+            for failure in (patch.object(self.meta.r, "copy_"), patch.object(stream, "record_event")):
+                stream.reset_mock()
+                with failure as failed, self.assertRaisesRegex(ValueError, "partial staging"):
+                    failed.side_effect = RuntimeError("partial staging")
+                    self.ep.forward_pass(*args)
+                stream.synchronize.assert_called_once_with()
+                self.assertEqual(self.ep._iteration, 0)
+            self.ep.forward_pass(*args, save_for_backward=False)
+            stream.record_event.return_value.synchronize.assert_called_once_with()
+
+    def test_asynchronous_staging_failure_aborts_before_dispatch(self):
+        stream = Mock()
+        stream.record_event.return_value.synchronize.side_effect = RuntimeError("staging failed")
+        self.meta._all = Mock(side_effect=lambda value: [value])
+        self.meta.reuse_after_agreement = True
+        self.meta.agreed_forward = None
+        self.meta.check_forward_ready = Mock()
+        with patch.object(torch.cuda, "current_stream", return_value=stream), \
+                patch.object(self.ep, "_resume") as submit, self.assertRaisesRegex(RuntimeError, "staging failed"):
+            self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        self.meta._all.assert_called_once_with((("forward", 0, True), 0, None))
+        submit.assert_not_called()
+        self.assertIsNone(self.meta.agreed_forward)
+        self.assertEqual(self.closed, [True])
+        self.assertIsNone(self.ep._engine)
+
+    def test_interrupted_staging_wait_drains_before_teardown(self):
+        stream = Mock()
+        stream.record_event.return_value.synchronize.side_effect = KeyboardInterrupt()
+        stream.synchronize.side_effect = lambda: self.assertFalse(self.closed)
+        with patch.object(torch.cuda, "current_stream", return_value=stream), self.assertRaises(KeyboardInterrupt):
+            self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        stream.synchronize.assert_called_once_with()
         self.assertEqual(self.closed, [True])
 
     def test_unexplained_native_rejection_cannot_authorize_metadata(self):
@@ -524,8 +584,13 @@ class SessionTests(unittest.TestCase):
 
     def test_broken_control_group_unwinds_the_generator(self):
         self.meta._all = Mock(side_effect=RuntimeError("disconnected"))
-        with self.assertRaisesRegex(RuntimeError, "disconnected"):
+        stream = Mock()
+        done = stream.record_event.return_value
+        done.synchronize.side_effect = lambda: self.assertFalse(self.closed)
+        with patch.object(torch.cuda, "current_stream", return_value=stream), \
+                self.assertRaisesRegex(RuntimeError, "disconnected"):
             self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        done.synchronize.assert_called_once_with()
         self.assertEqual(self.closed, [True])
 
 @unittest.skipIf(torch is None, "requires PyTorch")

@@ -605,7 +605,7 @@ class SavedBufferTests(unittest.TestCase):
         return tuple(getattr(slot, key).data_ptr() for key in (
             "h", "packed_x", "weights", "codes", "addresses", "table", "prefix", "local_x3", "counts"))
 
-    def test_trusted_router_skips_value_checks_and_still_stages_before_agreement(self):
+    def test_trusted_router_enqueues_inputs_before_agreement_and_waits_afterwards(self):
         x = torch.randn(8, 3)
         ids = torch.arange(8).roll(3).repeat(8, 1)
         scores = torch.rand(8, 8)
@@ -620,7 +620,9 @@ class SavedBufferTests(unittest.TestCase):
                 self.assertEqual(self.ep._iteration, 0)
 
                 def vote(value):
-                    self.stream.synchronize.assert_called_once_with()
+                    self.stream.record_event.assert_called_once_with()
+                    self.stream.record_event.return_value.synchronize.assert_not_called()
+                    self.stream.synchronize.assert_not_called()
                     self.assertTrue(torch.equal(self.meta.staging.source, x))
                     self.assertTrue(torch.equal(self.meta.r, ids.int()))
                     self.assertTrue(torch.equal(self.meta.session.weights[0], scores))
@@ -634,6 +636,8 @@ class SavedBufferTests(unittest.TestCase):
                     _, ctx = self.ep.forward_pass(x, ids, scores, w1, w2, save_for_backward=False)
                 self.assertIsNone(ctx)
                 votes.assert_called_once()
+                self.stream.record_event.return_value.synchronize.assert_called_once_with()
+                self.stream.synchronize.assert_not_called()
                 self.ep.close()
 
     def test_trusted_router_preserves_outputs_and_score_slots(self):
@@ -745,6 +749,17 @@ class SavedBufferTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "previous route still borrowed"):
             self.checked_forward(4)
         self.meta.check_forward_ready.side_effect = None
+        self.stream.reset_mock()
+        if rank == 1:
+            self.stream.record_event.side_effect = RuntimeError("failed to record staging event")
+        with self.assertRaisesRegex(ValueError, "failed to record staging event"):
+            self.checked_forward(4)
+        self.stream.record_event.side_effect = None
+        if rank == 1:
+            self.stream.synchronize.assert_called_once_with()
+        else:
+            self.stream.record_event.return_value.synchronize.assert_called_once_with()
+            self.stream.synchronize.assert_not_called()
         with self.assertRaisesRegex(RuntimeError, "different meon calls"):
             if rank == 0:
                 self.ep.backward_pass(None, None)

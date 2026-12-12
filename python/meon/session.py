@@ -2,6 +2,7 @@
 
 import math
 import threading
+from contextlib import AbstractContextManager, nullcontext
 from functools import wraps
 
 import rdma_proxy_worker as worker
@@ -21,6 +22,38 @@ def _aligned_contiguous(tensor):
     dense = tensor.detach().contiguous()
     # A contiguous slice may begin inside an allocation at a non-TMA-aligned offset.
     return dense.clone() if dense.data_ptr() % 16 else dense
+
+
+class _ForwardStaging(AbstractContextManager):
+    """Keep a single forward's caller-stream writes inside its admission attempt."""
+
+    def __init__(self, control):
+        self.control = control
+        self.stream = self.done = None
+
+    def enqueue(self, stream, metadata, x, expert_ids, scores):
+        self.stream = stream
+        metadata.staging.source.copy_(x)
+        metadata.r.copy_(expert_ids)
+        metadata.session.weights[0].copy_(scores)
+        self.done = stream.record_event()
+
+    def __exit__(self, *exc):
+        if self.stream is None:
+            return  # Validation failed before any registered input was written.
+        if self.done is None:
+            # A copy or event record failed after a partial submission.
+            self.stream.synchronize()
+            return
+        # The installer can post NIC reads before the GPU gather completes.
+        # Join on the host, including on rejection, peer close or a broken vote.
+        try:
+            with self.control.scope("meon/forward/wait_input_staging"):
+                self.done.synchronize()
+        except BaseException:
+            # An interrupted wait must not race teardown with pending writes.
+            self.stream.synchronize()
+            raise
 
 
 def _accept_saved_forward_aliases(init):
@@ -79,7 +112,7 @@ class Proxy:
         self._reserve_saved_forward_slots = reserve_saved_forward_slots
         self._saved_for_backward_slot_capacity_factor = saved_for_backward_slot_capacity_factor
         self._lock = threading.Lock()
-        self._engine = self._metadata = self._send = None
+        self._engine = self._metadata = self._control = self._send = None
         self._pending_completion = None
         self._retiring_context = None
         self._contexts = {}
@@ -151,7 +184,7 @@ class Proxy:
         self._check_tensor("w2", w2, (e, h, d), (self.dtype,))
         return _aligned_contiguous(w1.mT).mT, _aligned_contiguous(w2)
 
-    def _stage_forward(self, x, expert_ids, scores, w1, w2):
+    def _stage_forward(self, x, expert_ids, scores, w1, w2, staging):
         torch, metadata = self._torch, self._metadata
         self._check_tensor("x", x, self._send.shape, (self.dtype,))
         self._check_tensor("expert_ids", expert_ids, metadata.r.shape, (torch.int32, torch.int64))
@@ -166,12 +199,7 @@ class Proxy:
             if not (torch.isfinite(scores) & (scores >= 0)).all().item():
                 raise ValueError("scores must be finite and nonnegative")
         output = torch.empty_like(self._send)
-        self._send.copy_(x)
-        metadata.r.copy_(expert_ids)
-        metadata.session.weights[0].copy_(scores)
-        # The native installer can post a NIC read before local staging completes.
-        # Finish caller-stream copies and weight layout conversion before releasing either reader.
-        torch.cuda.current_stream(self.device).synchronize()
+        staging.enqueue(torch.cuda.current_stream(self.device), metadata, x, expert_ids, scores)
         return (*weights, output)
 
     def _validate_backward(self, grad_output, ctx):
@@ -185,7 +213,7 @@ class Proxy:
         outputs = self.first_gradients if self.first_gradients is not None else self._allocate_gradients()
         return grad_output, outputs
 
-    def _agree(self, phase, prepare):
+    def _agree(self, phase, prepare, *, staging=None):
         # No rank may submit metadata before all ranks have joined the previous call.
         if self._engine is None:
             raise RuntimeError("proxy is closed" if self.enable_backward else
@@ -202,14 +230,15 @@ class Proxy:
             self._release_pending()
         result = error = None
         try:
-            result = prepare()
-        except Exception as exc:
-            error = f"rank {self._metadata.rank}: {exc}"
-        try:
-            close, votes = self._control.call_votes(phase, self._operation, error)
+            with staging or nullcontext():
+                try:
+                    result = prepare()
+                except Exception as exc:
+                    error = f"rank {self._metadata.rank}: {exc}"
+                close, votes = self._control.call_votes(phase, self._operation, error)
         except BaseException:
-            # The control group can no longer agree on a clean IPC disconnect.
-            # Unwind through the worker's failed-shutdown path while it owns every buffer.
+            # A broken vote or a CUDA failure after voting is terminal. Peers
+            # may already have left agreement, so do not vote again or retry.
             self._abort()
             raise
         if close:
@@ -275,13 +304,14 @@ class Proxy:
                 raise RuntimeError("all configured forwards have completed")
             if reuse_after_agreement:
                 self._metadata.check_forward_ready(self._iteration)
-            return self._stage_forward(x, expert_ids, scores, w1, w2)
+            return self._stage_forward(x, expert_ids, scores, w1, w2, staging)
 
         torch = self._torch
         with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
             reuse_after_agreement = getattr(self._metadata, "reuse_after_agreement", False)
             vote_save = save_for_backward if isinstance(save_for_backward, bool) else None
-            inputs = self._agree(("forward", self._iteration, vote_save), prepare)
+            staging = _ForwardStaging(self._control)
+            inputs = self._agree(("forward", self._iteration, vote_save), prepare, staging=staging)
             if reuse_after_agreement:
                 # Only an accepted forward authorizes one graph submission.
                 self._metadata.agreed_forward = self._iteration

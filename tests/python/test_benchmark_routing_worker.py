@@ -1154,6 +1154,55 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 training_driver=drive, proxy=ep, native_training_control=native, combine_per_group=True, backward=backward,
                 prebind_combine_output=True, defer_completion=defer, **kwargs)
 
+    def test_input_staging_waits_after_agreement_before_metadata_submission(self):
+        for native, backward in itertools.product((False, True), repeat=2):
+            waiting, ready = threading.Event(), threading.Event()
+            observed = []
+
+            def scenario(ep, forward, events):
+                stream = ep._torch.cuda.current_stream(ep.device)
+                observed.append((ep._metadata, events))
+
+                def record():
+                    epoch = ep._iteration
+                    events.append(("record-inputs", epoch))
+
+                    def synchronize():
+                        events.append(("wait-inputs", epoch))
+                        if epoch == 0:
+                            waiting.set()
+                            self.assertTrue(ready.wait(5))
+
+                    return SimpleNamespace(synchronize=synchronize)
+
+                stream.record_event.side_effect = record
+                for i in range(3):
+                    forward(i)
+                ep.close()
+                stream.synchronize.assert_not_called()
+
+            with self.subTest(native=native, backward=backward), ThreadPoolExecutor(max_workers=1) as caller:
+                job = caller.submit(self.run_forward_session, scenario, native=native, backward=backward,
+                                    defer=backward, trace_up_launch=True)
+                try:
+                    self.assertTrue(waiting.wait(5))
+                    meta, events = observed[0]
+                    self.assertIn(("range-end", "meon/control/call_agreement"), events)
+                    self.assertIsNone(meta.agreed_forward)
+                    self.assertNotIn(("exchange-submitted", 0), events)
+                finally:
+                    ready.set()
+                events, _ = job.result(timeout=5)
+                for i in range(3):
+                    start = events.index(("stage", i))
+                    end = events.index(("exchange-submitted", i))
+                    actual = events[start:end]
+                    order = [("record-inputs", i), ("range-start", "meon/control/call_agreement"),
+                             ("range-end", "meon/control/call_agreement"), ("wait-inputs", i),
+                             ("range-end", "meon/forward/wait_input_staging")]
+                    self.assertEqual(sorted(order, key=actual.index), order)
+                    self.assertEqual(events.count(("wait-inputs", i)), 1)
+
     def test_only_accepted_forward_can_reuse_metadata(self):
         def scenario(ep, forward, events):
             meta = ep._metadata

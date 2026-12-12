@@ -49,6 +49,28 @@ The forward-only proxy runs the caller's weighted routing, up-GEMM, activated Sw
 
 The single keyword overrides the H800 profile's benchmark backward setting. It skips all three saved packed X/H slots, the shared preactivation store, gradient buffers and scratch, score-slot packing and score returns, backward warmup, and native backward dispatch and combine. The shared up-GEMM workspace capacity still applies to the activated output. [H800 comparison commands](#check-and-profile-forward-only-execution-on-h800)
 
+### Deferring forward completion
+
+On two Hopper nodes with eight GPUs each, set the following options on every rank to let caller work overlap the end of a forward.
+
+```python
+with initialize_proxy(enable_backward=False, num_forward_calls=3,
+                      inter_node_combine_per_group=True,
+                      down_output_reset="end-of-iteration",
+                      defer_iteration_completion=True) as ep:
+    for x, ids, scores in three_batches:
+        output, _ = ep.forward_pass(x, ids, scores, w1, w2)
+        consume(output)
+```
+
+`defer_iteration_completion` defaults to `False`. The worker accepts `--defer-iteration-completion` and `--no-defer-iteration-completion`. Enabling it requires a forward-only session, per-group inter-node combine and end-of-iteration reset. Passing `save_for_backward=False` to a training session does not enable it.
+
+With just the combine and reset settings, the GPU clear can overlap reverse RDMA, and `forward_pass()` waits for the clear, `iteration_done` and route retirement. With deferral enabled, an intermediate forward returns `(output, None)` once its local `reset_end` event completes. The dense output is ready to read or modify. Outgoing sends read separate node sums. The coordinator finishes transport, joins the barrier and retires the route even if the caller stays idle.
+
+The next proxy operation, including `close()`, waits **before** staging inputs or voting on the call. The final budgeted forward drains its own completion and closes automatically. Use the context manager or call `close()` if you stop early. A failure that cancels a pending combine fails that forward. A late error fails the next operation or close with the original zero-based forward number and cause, and the session shuts down. A failure during the final drain is reported by the final forward.
+
+Worker checks for return copies, RDMA returns, intra-node combine, inter-node combine or projections keep synchronous completion. This protects peer reads of compact rows and validation of the dense output. The example's `--check` compares the returned tensors in the application and still exercises early return. [Paired validation and profiling commands](#checking-deferred-completion-on-h800)
+
 ### Training
 
 With forward-packed score codes enabled, each rank runs the backward decoder once during initialization. It widens 1,024 scratch codes to int64, shifts right by three for the source index and masks the low three bits for the original top-k slot. The scratch tensor uses the same dtype and CUDA device as the forward codes. The existing backward warmup synchronizes the compute stream before the first route.
@@ -306,6 +328,92 @@ gloo=(torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1)
 "${gloo[@]}" --master_port=29965 --rdzv_conf=timeout=15 --module unittest -q \
     test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
 "${gloo[@]}" --master_port=29966 --rdzv_conf=timeout=15 --module unittest -q \
+    test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
+```
+
+#### Checking deferred completion on H800
+
+Use the [installed two-node environment](#install-on-both-hosts) and the same fabric settings in both shells. Set `NODE_RANK` to 0 and 1 on the respective hosts. Run the two numerical checks first, then capture two separate unchecked profiles. The baseline omits the new option.
+
+```bash
+set -o pipefail
+export MEON_TRAINING_CONTROL=auto
+run=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
+     --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}"
+     examples/run_forward2.py --mode=forward-only --inter-node-combine-per-group
+     --down-output-reset=end-of-iteration)
+for mode in off on; do
+    extra=()
+    if [[ $mode == on ]]; then extra+=(--defer-iteration-completion); fi
+    "${run[@]}" "${extra[@]}" --check --num_iterations=3 --num_tokens=1024 \
+        --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
+done
+for mode in off on; do
+    extra=()
+    if [[ $mode == on ]]; then extra+=(--defer-iteration-completion); fi
+    stem="forward2-$mode-node$NODE_RANK"
+    nsys profile --trace=cuda,nvtx --sample=none -o "$stem" \
+        "${run[@]}" "${extra[@]}" --num_iterations=5 --num_tokens=8192 \
+        --token_dimension=7168 --grouped-gemm-output-dimension=2048 \
+        --report-timings --trace-return-tail 2>&1 | tee "$stem.log" || exit 1
+done
+```
+
+`--report-timings` starts each rank's wall clock after parameter creation and a shared start barrier. Each `return_ms` interval covers a complete Python call, including any wait for its predecessor. `end_to_end_ms` includes token and router generation, all 15 calls, final drain and context exit. It excludes initialization. In the traces, compare `meon/forward/layer*` with the reset fills and the next call's `meon/control/call_agreement`.
+
+Put both nodes' logs together and run the following comparison. It excludes the first three-layer step and the automatic shutdown call from steady return latency. It keeps every call in the slowest-rank elapsed time.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+from statistics import median
+
+pattern = r"meon_forward_timing rank=(\d+) end_to_end_ms=([\d.]+) return_ms=([\d.,]+)"
+for mode in ("off", "on"):
+    ranks = {}
+    for node in (0, 1):
+        log = Path(f"forward2-{mode}-node{node}.log").read_text()
+        for rank, elapsed, calls in re.findall(pattern, log):
+            times = list(map(float, calls.split(",")))
+            assert len(times) == 15 and int(rank) not in ranks
+            ranks[int(rank)] = float(elapsed), times
+    assert set(ranks) == set(range(16))
+    latency = median(t for _, times in ranks.values() for t in times[3:-1])
+    total = max(elapsed for elapsed, _ in ranks.values())
+    print(f"{mode} median_return_ms={latency:.4f} slowest_end_to_end_ms={total:.4f}")
+PY
+```
+
+#### Local checks for deferred completion
+
+The host tests ran on an Apple M1 Max with 32 GB, arm64 macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The Debug build had CUDA and verbs disabled. The native suite passed 49 tests with eight skips, and the Python suite passed 265 with 18 skips. Both two-rank Gloo checks passed. The selected tests passed all 140 runs across 20 repetitions.
+
+The held-barrier regression used real API admission and CPU tensors with simulated transport and GPU events. It checked omitted, false and true settings, an empty route between two nonempty routes, staging and vote order, idle progress, cancellation, shutdown and error attribution. The two-node numerical and latency comparisons above still require Hopper and GPUDirect RDMA.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+"$py" -B -m unittest discover -s tests/python -q
+PYTHONPATH=tests/python "$py" -B - <<'PY'
+import unittest
+from test_benchmark_routing_worker import BenchmarkRoutingWorkerTests
+tests = [test for test in unittest.defaultTestLoader.getTestCaseNames(BenchmarkRoutingWorkerTests)
+         if test.startswith(("test_deferred_", "test_forward_return_", "test_late_failure_", "test_worker_checks_"))]
+suite = unittest.TestSuite(BenchmarkRoutingWorkerTests(test) for _ in range(20) for test in tests)
+raise SystemExit(not unittest.TextTestRunner(verbosity=0).run(suite).wasSuccessful())
+PY
+
+export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29970 \
+    --rdzv_conf=timeout=15 --module unittest -q \
+    test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29969 \
+    --rdzv_conf=timeout=15 --module unittest -q \
     test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
 ```
 

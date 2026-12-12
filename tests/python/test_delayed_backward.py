@@ -135,6 +135,41 @@ class DelayedBackwardTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "layer 2 output"):
                 run_forward2.forward_step(ep, parameters, step=1, check=True)
 
+    def test_forward2_deferral_flags_and_elapsed_time_through_close(self):
+        import run_forward2
+
+        ep = MagicMock(local_experts=8, token_dimension=5, intermediate_size=3, num_tokens=9,
+                       device=torch.device("cpu"), dtype=torch.float32)
+        ep.__enter__.return_value = ep
+        ep.forward_pass.side_effect = lambda x, *args: (x, None)
+        flags = ["--inter-node-combine-per-group", "--down-output-reset=end-of-iteration",
+                 "--defer-iteration-completion"]
+        for check in (False, True):
+            args = ["run_forward2.py", "--mode=forward-only", "--num_iterations=1", *flags]
+            args.append("--check" if check else "--report-timings")
+            ticks = iter((0, 1, 3, 4, 7, 8, 12, 18))
+
+            def clock():
+                now = next(ticks)
+                if now == 18:
+                    ep.__exit__.assert_called_once()
+                return now * 1000000
+
+            with self.subTest(check=check), patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), \
+                    patch.object(torch.cuda, "set_device"), patch.object(torch.cuda, "current_stream"), \
+                    patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), \
+                    patch.object(sys, "argv", args), patch.object(run_forward2, "dist"), \
+                    patch.object(run_forward2, "time", SimpleNamespace(perf_counter_ns=clock)), \
+                    patch.object(run_forward2, "check_forward", side_effect=lambda *a, **kw: a[-1]) as validate, \
+                    patch.object(run_forward2, "initialize_proxy", return_value=ep) as initialize, \
+                    patch("builtins.print") as report:
+                run_forward2.main()
+                initialize.assert_called_once_with(flags, enable_backward=False, num_forward_calls=3)
+                self.assertEqual(validate.call_count, 3 if check else 0)
+                if not check:
+                    report.assert_called_once_with("meon_forward_timing rank=1 end_to_end_ms=18.0000 "
+                                                   "return_ms=2.0000,3.0000,4.0000", flush=True)
+
     def test_example_reservations_reach_proxy_setup_independently(self):
         from meon import session
         import run_meon2

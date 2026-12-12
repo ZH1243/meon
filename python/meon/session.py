@@ -79,6 +79,7 @@ class Proxy:
         self._saved_for_backward_slot_capacity_factor = saved_for_backward_slot_capacity_factor
         self._lock = threading.Lock()
         self._engine = self._metadata = self._send = None
+        self._pending_completion = None
         self._contexts = {}
         self.first_gradients = None
         self._iteration = 0
@@ -188,6 +189,15 @@ class Proxy:
         if self._engine is None:
             raise RuntimeError("proxy is closed" if self.enable_backward else
                                "forward-only proxy is closed (enable_backward=False)")
+        # prepare() can overwrite registered inputs. The vote itself can use the
+        # same TCP channel as the previous forward's iteration_done.
+        if self._pending_completion is not None:
+            try:
+                self._pending_completion.result()
+            except BaseException:
+                self._abort()
+                raise
+            self._pending_completion = None
         result = error = None
         try:
             result = prepare()
@@ -198,10 +208,7 @@ class Proxy:
         except BaseException:
             # The control group can no longer agree on a clean IPC disconnect.
             # Unwind through the worker's failed-shutdown path while it owns every buffer.
-            try:
-                self._engine.close()
-            finally:
-                self._release()
+            self._abort()
             raise
         if close:
             # Every rank is still at a joined boundary. An application exception
@@ -216,6 +223,12 @@ class Proxy:
         if errors:
             raise ValueError(" | ".join(errors))
         return result
+
+    def _abort(self):
+        try:
+            self._engine.close()
+        finally:
+            self._release()
 
     def _resume(self, value):
         try:
@@ -232,6 +245,7 @@ class Proxy:
             ctx._retire()
         self._contexts.clear()
         self._engine = self._metadata = self._control = self._send = self.first_gradients = None
+        self._pending_completion = None
         self._warmup_weights = None
 
     def forward_pass(self, x, expert_ids, scores, w1, w2, save_for_backward=_DEFAULT_SAVE):
@@ -309,6 +323,10 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     num_forward_calls limits successful forwards per rank. Omit it to inherit the
     configured budget. num_iterations is a compatibility alias.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
+    With inter_node_combine_per_group=True and down_output_reset="end-of-iteration",
+    defer_iteration_completion=True lets unchecked forward-only calls return after
+    the local clear. By default each call waits for transport and route retirement.
+    The next operation, close(), or final automatic shutdown joins deferred work.
     Worker arguments and mappings override the launch profiles. Worker options
     passed as keywords override those settings.
     """

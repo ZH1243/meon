@@ -154,6 +154,29 @@ class ConfigurationTests(unittest.TestCase):
                     self.assertEqual("--rdma_return_tail_nvtx_enabled=true" in native, args.trace_return_tail)
                     self.assertFalse(any("prebind" in arg for arg in native))
 
+    def test_defer_iteration_completion_is_opt_in_and_worker_only(self):
+        flag = "--defer-iteration-completion"
+        common = ["--inter-node-combine-per-group", "--down-output-reset=end-of-iteration"]
+        for rank in (0, 15):
+            env = dict(RANK=str(rank), GROUP_RANK=str(rank // 8), LOCAL_RANK=str(rank % 8),
+                       WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+            with patch.dict(os.environ, env):
+                for flags, overrides, expected in (
+                    ([], {}, False), ([flag], {}, True), ([flag, "--no-defer-iteration-completion"], {}, False),
+                    ([], {"defer_iteration_completion": True}, True),
+                    ([flag], {"defer_iteration_completion": False}, False),
+                ):
+                    args, native, _ = resolve_config(common + flags, overrides, enable_backward=False)
+                    self.assertIs(args.defer_iteration_completion, expected)
+                    self.assertFalse(any("defer_iteration_completion" in arg.replace("-", "_") for arg in native))
+                with self.assertRaisesRegex(TypeError, "requires a boolean"):
+                    meon.initialize_proxy(common, enable_backward=False, defer_iteration_completion="false")
+                with self.assertRaisesRegex(ValueError, "enable_backward=False"):
+                    meon.initialize_proxy(common, defer_iteration_completion=True)
+                for flags in ([], [common[0], "--down-output-reset=before-down"]):
+                    with self.assertRaisesRegex(ValueError, "per-group.*end-of-iteration"):
+                        meon.initialize_proxy(flags, enable_backward=False, defer_iteration_completion=True)
+
 
 class TrainingControlTests(unittest.TestCase):
     def setUp(self):

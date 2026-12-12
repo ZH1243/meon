@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import time
 
 import torch
 import torch.distributed as dist
@@ -12,14 +13,18 @@ from run_meon2 import NUM_LAYERS, layer_route, make_parameters
 
 
 @torch.no_grad()
-def forward_step(ep, parameters, step, check):
+def forward_step(ep, parameters, step, check, return_times=None):
     value = torch.randn(ep.num_tokens, ep.token_dimension, dtype=ep.dtype, device=ep.device)
     if check:
         reference = value
     for layer, (w1, w2) in enumerate(parameters):
         ids, scores = layer_route(ep, step, layer, check)
         with torch.cuda.nvtx.range(f"meon/forward/layer{layer + 1}"):
+            if return_times is not None:
+                started = time.perf_counter_ns()
             value, ctx = ep.forward_pass(value, ids, scores, w1, w2)
+            if return_times is not None:
+                return_times.append((time.perf_counter_ns() - started) / 1e6)
         if ctx is not None:
             raise AssertionError("forward-only proxy returned a saved context")
         if check:
@@ -31,8 +36,11 @@ def forward_step(ep, parameters, step, check):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      epilog="Additional arguments are passed to the meon worker.")
+    parser.add_argument("--mode", choices=("forward-only",), default="forward-only")
     parser.add_argument("--num_iterations", type=int, default=5, help="number of complete three-layer steps")
     parser.add_argument("--check", action="store_true", help="check every layer against a composed dense reference")
+    parser.add_argument("--report-timings", action="store_true",
+                        help="report each forward's host latency and elapsed time through final shutdown per rank")
     parser.add_argument("--report-peak-memory", action="store_true",
                         help="report per-rank peak allocated and reserved PyTorch CUDA bytes, including setup")
     options, worker_options = parser.parse_known_args()
@@ -51,11 +59,20 @@ def main():
                               num_forward_calls=NUM_LAYERS * options.num_iterations) as ep:
             torch.manual_seed(1234 + rank)
             parameters = make_parameters(ep, options.check)
+            return_times = [] if options.report_timings else None
+            if options.report_timings:
+                torch.cuda.current_stream(ep.device).synchronize()
+                dist.barrier()
+                started = time.perf_counter_ns()
             for step in range(options.num_iterations):
                 with torch.cuda.nvtx.range("meon/forward/step"):
-                    forward_step(ep, parameters, step, options.check)
+                    forward_step(ep, parameters, step, options.check, return_times)
                 if rank == 0:
                     print(f"Completed three-layer forward step {step + 1}/{options.num_iterations}", flush=True)
+        if options.report_timings:
+            elapsed_ms = (time.perf_counter_ns() - started) / 1e6
+            times = ",".join(f"{ms:.4f}" for ms in return_times)
+            print(f"meon_forward_timing rank={rank} end_to_end_ms={elapsed_ms:.4f} return_ms={times}", flush=True)
         if options.report_peak_memory:
             print(f"rank={rank} peak_allocated_bytes={torch.cuda.max_memory_allocated()} "
                   f"peak_reserved_bytes={torch.cuda.max_memory_reserved()}", flush=True)

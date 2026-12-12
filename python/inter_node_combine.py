@@ -197,6 +197,7 @@ class TokenOrderCombine:
         self.end.record(self.stream)
 
     def join(self):
+        # A failed submission may have launched without recording this call's end.
         self.stream.synchronize()
         self._pending = None
 
@@ -204,7 +205,10 @@ class TokenOrderCombine:
         if self._pending is None:
             raise RuntimeError("no inter-node combine is pending")
         output = self._pending[0]
-        self.join()
+        # enqueue recorded the current launch. Do not wait on any later work
+        # when a deferred forward finishes after control returned to the caller.
+        self.end.synchronize()
+        self._pending = None
         self.elapsed_ms = self.start.elapsed_time(self.end)
         if self.check_enabled:
             self.check(output=output)

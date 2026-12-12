@@ -1,5 +1,6 @@
 """Worker handoff from the benchmark's per-epoch metadata to the production proxy."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as C
 import io
 import itertools
@@ -141,7 +142,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    first_reserved=False, ready_replay=False, fail_scatter_reservation=False, training_driver=None,
                    native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False,
                    prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None,
-                   worker_check=None):
+                   worker_check=None, defer_completion=None, iteration_done=None, proxy=None, abort_event=None):
         events, output = [], io.StringIO()
 
         def status(name):
@@ -149,6 +150,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 if native_publication and name == "prepare":
                     test.assertIs(current_stream(0), setup_stream)
                 events.append((name, *args[1:]))
+                if name == "iteration-done" and iteration_done:
+                    iteration_done(args[1])
                 if name == "iteration-done" and args[1] == fail_done_epoch:
                     return -1
                 if name == "reserve_scatter" and fail_scatter_reservation:
@@ -403,7 +406,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             @property
             def last_stats(self):
                 if metadata_before_staging and epoch_installed:
-                    test.assertIs(threading.current_thread(), main_thread)
+                    if not defer_completion:
+                        test.assertIs(threading.current_thread(), main_thread)
                     events.append(("read-stats", epoch_installed))
                     if fail_stats:
                         raise RuntimeError("injected stats conversion failure")
@@ -498,7 +502,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
         @contextlib.contextmanager
         def nvtx_range(name):
-            if name == "meon/up/bind_routing" and metadata_before_staging and up_gemm_bind_thread == "coordinator":
+            if name == "meon/up/format_metadata_stats" and defer_completion and not rows_per_epoch[epoch_installed]:
+                test.assertIsNot(threading.current_thread(), main_thread)
+            elif name == "meon/up/bind_routing" and metadata_before_staging and up_gemm_bind_thread == "coordinator":
                 test.assertIsNot(threading.current_thread(), main_thread)
             else:
                 test.assertIs(threading.current_thread(), main_thread)
@@ -561,6 +567,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   benchmark_ready_up_gemm=ready_replay, check_projections=False, trace_down_ready=False)
         if worker_check:
             setattr(options, worker_check, True)
+        if defer_completion is not None:
+            options.defer_iteration_completion = defer_completion
         with contextlib.ExitStack() as stack:
             if options.check_projections:
                 stack.enter_context(patch("projection_validation.check_projections",
@@ -651,11 +659,19 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                             self.assertIs(local_finished, intra.finished)
                             if prebind_combine_output:
                                 self.assertEqual(output[0], "prepared-output")
+                                output = output[1]
+                            if proxy is not None:
+                                # A rank with no local experts can still receive a dense result.
+                                output.copy_(proxy._send)
                             events.append(("inter-enqueue", epoch_installed))
                             enqueued[epoch_installed].set()
                         inter.enqueue.side_effect = enqueue
                         inter.finish.side_effect = lambda: events.append(("inter-finish", epoch_installed))
-                        intra.abort.side_effect = lambda: events.append(("abort-combines",))
+                        def abort():
+                            events.append(("abort-combines",))
+                            if abort_event is not None:
+                                abort_event.set()
+                        intra.abort.side_effect = abort
                     stack.enter_context(patch("inter_node_combine.InterNodeCombine", return_value=inter))
                 maps.start.side_effect = lambda epoch: events.append(("start-maps", epoch))
                 exchange.arm_and_bind_maps.side_effect = lambda epoch: events.append(("arm-maps", epoch))
@@ -724,7 +740,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     up_gemm_bind_thread=up_gemm_bind_thread,
                     up_gemm_workspace_capacity_factor=up_gemm_workspace_capacity_factor)
                 if training_driver:
-                    training = Mock(close_request=object(), enable_backward=backward, first_gradients=(1, 2, 3, 4))
+                    training = proxy or Mock(close_request=object(), enable_backward=backward, first_gradients=(1, 2, 3, 4))
                     training.bind_runtime.return_value = ("warm-w1", "warm-w2")
                     with contextlib.closing(worker.proxy_iterations(
                             library, ["worker"], 0, training=training, **compute_options)) as engine:
@@ -732,7 +748,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertTrue(install_buffers.call_args.kwargs["caller_inputs"])
                     if backward:
                         self.assertIsNone(controller.saved_forward_pool)
-                    else:
+                    elif proxy is None:
                         training.reserve_saved_forwards.assert_not_called()
                 else:
                     worker.run_proxy_with_concurrent_kernel(library, ["worker"], 0, **compute_options)
@@ -939,6 +955,278 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 else:
                     self.assertIn("meon training_control=gloo", report)
                     self.assertEqual(ballots, [])
+
+    def run_forward_session(self, scenario, *, defer=True, wait_clear=None, **kwargs):
+        """Use real admission, staging and owned CPU tensors with the worker's mock transports."""
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires PyTorch")
+        from meon import Proxy
+
+        ep = Proxy(torch, 0, None, enable_backward=False)
+        ep.device = torch.device("cpu")
+        bind = ep.bind_runtime
+
+        def setup(metadata, *args):
+            metadata.rank = 0
+            metadata.staging = SimpleNamespace(source=torch.empty(2, 4))
+            metadata.r = torch.empty(2, 8, dtype=torch.int32)
+            metadata.session = SimpleNamespace(weights=[torch.empty(2, 8)])
+            bind(metadata, *args)
+            return "warm-w1", "warm-w2"
+
+        ep.bind_runtime = Mock(side_effect=setup)
+        w1, w2 = torch.randn(8, 8, 4).mT, torch.randn(8, 4, 4)
+
+        def down_factory(events):
+            create = self.down_factory(events)
+
+            def make_down(*args, **kwargs):
+                down = create(*args, **kwargs)
+                if wait_clear and kwargs.get("previous") is not None:
+                    down.reset_end.synchronize.side_effect = wait_clear
+                return down
+            return make_down
+
+        def drive(engine, training, events):
+            ep._engine = engine
+            ep._resume(None)
+            stage = ep._stage_forward
+
+            def record_stage(*args):
+                events.append(("stage", ep._iteration))
+                return stage(*args)
+
+            ep._stage_forward = record_stage
+
+            def forward(epoch):
+                x = torch.full((2, 4), float(epoch + 1))
+                ids = torch.arange(8).expand(2, 8) + epoch
+                scores = torch.full((2, 8), float(epoch + 2))
+                output, ctx = ep.forward_pass(x, ids, scores, w1, w2)
+                events.append(("returned", epoch))
+                self.assertIsNone(ctx)
+                torch.testing.assert_close(output, x)
+                return output
+
+            scenario(ep, forward, events)
+
+        waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)
+        with patch.object(torch.cuda, "device", contextlib.nullcontext), \
+                patch.object(torch.cuda, "current_stream", return_value=Mock()), \
+                patch.dict(os.environ, MEON_TRAINING_CONTROL="auto"), \
+                patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported", return_value=waves):
+            return self.run_worker(
+                compute=True, rows_per_epoch=(2, 0, 1), first_reserved=True, early=True,
+                native_publication=True, metadata_before_staging=True, up_gemm_bind_thread="submission",
+                scatter_publication="threaded", native_returns=True, inter_combine=True,
+                weighted_routes=True, down_output_reset="end-of-iteration", down_factory=down_factory,
+                training_driver=drive, proxy=ep, native_training_control=True, combine_per_group=True,
+                prebind_combine_output=True, defer_completion=defer, **kwargs)
+
+    def test_forward_return_and_next_staging_with_iteration_done_held(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires PyTorch")
+        for defer in (None, False, True):
+            entered, release = threading.Event(), threading.Event()
+            returned, joining = threading.Event(), threading.Event()
+            foreground = []
+
+            def hold(epoch):
+                self.assertEqual(threading.current_thread() is foreground[0], not defer)
+                if epoch == 0:
+                    entered.set()
+                    self.assertTrue(release.wait(5), "iteration_done never released")
+
+            def scenario(ep, forward, events):
+                foreground.append(threading.current_thread())
+                output = forward(0)
+                returned.set()
+                if defer:
+                    self.assertTrue(entered.wait(5))
+                    self.assertNotIn(("retire", 0), events)
+                    self.assertIn(("join-reset", 2), events)
+                    pending = ep._pending_completion
+                    wait = pending.result
+
+                    def observe_join():
+                        # No input or vote for forward 1 may precede this wait.
+                        self.assertEqual(events.count(("stage", 1)), 0)
+                        self.assertEqual(sum(e[0] == "call-vote" for e in events), 1)
+                        self.assertTrue((ep._send == 1).all())
+                        self.assertTrue((ep._metadata.r == torch.arange(8)).all())
+                        self.assertTrue((ep._metadata.session.weights[0] == 2).all())
+                        joining.set()
+                        return wait()
+
+                    with patch.object(pending, "result", observe_join):
+                        forward(1)
+                else:
+                    self.assertIn(("retire", 0), events)
+                    forward(1)
+                forward(2)
+                self.assertTrue((output == 1).all())
+                self.assertIsNone(ep._engine)
+                ep.close()
+
+            with self.subTest(defer=defer), ThreadPoolExecutor(max_workers=1) as caller:
+                job = caller.submit(self.run_forward_session, scenario, defer=defer, iteration_done=hold,
+                                    trace_up_launch=True)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    if defer:
+                        self.assertTrue(joining.wait(5))
+                    self.assertEqual(returned.is_set(), bool(defer))
+                finally:
+                    release.set()
+                events, report = job.result(timeout=5)
+                for epoch, rows in enumerate((2, 0, 1)):
+                    order = [("inter-enqueue", epoch), ("payload-ready", epoch), ("inter-finish", epoch),
+                             ("iteration-done", epoch), ("retire", epoch),
+                             ("stage", epoch + 1) if epoch < 2 else ("finish",)]
+                    self.assertEqual(sorted(order, key=events.index), order)
+                    self.assertEqual(events.count(("iteration-done", epoch)), 1)
+                    self.assertEqual(events.count(("retire", epoch)), 1)
+                    self.assertLess(events.index(("join-reset", rows)), events.index(("returned", epoch)))
+                    if defer:
+                        tail = events[events.index(("enqueue-reset", rows)):events.index(("retire", epoch))]
+                        self.assertNotIn(("device-sync",), tail)
+                self.assertLess(events.index(("destroy",)), events.index(("returned", 2)))
+                self.assertEqual(report.count("tail_retire_us="), 3)
+
+    def test_deferred_transport_failure_releases_the_foreground_clear(self):
+        aborted = threading.Event()
+
+        def wait_clear():
+            self.assertTrue(aborted.wait(5), "completion must cancel polling before the clear can finish")
+
+        def scenario(ep, forward, events):
+            try:
+                forward(0)
+            except RuntimeError as error:
+                self.assertRegex(str(error), "forward 0.*injected RDMA receive failure")
+                self.assertIsNone(ep._engine)
+                raise
+            self.fail("cancelled combine returned an invalid result")
+
+        events, _ = self.run_forward_session(scenario, fail_receive_epoch=0, abort_event=aborted,
+                                             wait_clear=wait_clear)
+        order = [("enqueue-reset", 2), ("abort-combines",), ("drain-reset",), ("shutdown",), ("close", False)]
+        self.assertEqual(sorted(order, key=events.index), order)
+        self.assertNotIn(("iteration-done", 0), events)
+        self.assertNotIn(("retire", 0), events)
+
+    def test_deferred_completion_progresses_while_idle_and_drains_at_close(self):
+        closing = threading.Event()
+
+        def hold(epoch):
+            if epoch == 1:
+                self.assertTrue(closing.wait(5))
+
+        def scenario(ep, forward, events):
+            forward(0)
+            retired = threading.Event()
+            ep._pending_completion.add_done_callback(lambda _: retired.set())
+            self.assertTrue(retired.wait(5))
+            self.assertIn(("retire", 0), events)
+            forward(1)
+            pending = ep._pending_completion
+            wait = pending.result
+
+            def join_at_close():
+                self.assertFalse(pending.done())
+                closing.set()
+                return wait()
+
+            with patch.object(pending, "result", join_at_close):
+                ep.close()
+            ep.close()
+            close_vote = next(e for e in events if e[0] == "call-vote" and e[2] == 2)
+            order = [("iteration-done", 1), ("retire", 1), close_vote, ("shutdown",), ("close", True)]
+            self.assertEqual(sorted(order, key=events.index), order)
+            self.assertNotIn(("install", 2), events)
+            self.assertEqual(events.count(("destroy",)), 1)
+
+        self.run_forward_session(scenario, iteration_done=hold)
+
+    def test_deferred_clear_interruption_joins_readers_before_teardown(self):
+        entered, release = threading.Event(), threading.Event()
+        caller = threading.current_thread()
+
+        def hold(epoch):
+            entered.set()
+            self.assertTrue(release.wait(5))
+
+        def wait_clear():
+            if threading.current_thread() is caller:
+                self.assertTrue(entered.wait(5), "the completion job was not queued before reset_end")
+                release.set()
+                raise KeyboardInterrupt
+
+        def scenario(ep, forward, events):
+            with self.assertRaises(KeyboardInterrupt):
+                forward(0)
+            self.assertIsNone(ep._engine)
+            self.assertNotIn(("returned", 0), events)
+            order = [("iteration-done", 0), ("retire", 0), ("abort-combines",), ("drain-reset",),
+                     ("shutdown",), ("close", False)]
+            self.assertEqual(sorted(order, key=events.index), order)
+
+        self.run_forward_session(scenario, wait_clear=wait_clear, iteration_done=hold)
+
+    def test_late_failure_stops_the_next_operation_before_staging_or_agreement(self):
+        for operation in ("forward", "backward", "close", "final"):
+            release = threading.Event()
+            failed = 2 if operation == "final" else 0
+
+            def fail(epoch):
+                if epoch == failed:
+                    self.assertTrue(release.wait(5))
+                    raise RuntimeError("late barrier failure")
+
+            def scenario(ep, forward, events):
+                forward(0)
+                release.set()
+                if operation == "final":
+                    forward(1)
+                with self.assertRaisesRegex(RuntimeError, f"forward {failed}.*late barrier failure"):
+                    if operation == "close":
+                        ep.close()
+                    elif operation == "backward":
+                        ep.backward_pass(None, None)
+                    else:
+                        forward(2 if operation == "final" else 1)
+                ep.close()
+                self.assertIsNone(ep._engine)
+                self.assertNotIn(("stage", failed + 1), events)
+                self.assertEqual(sum(e[0] == "call-vote" for e in events), failed + 1)
+                self.assertNotIn(("retire", failed), events)
+                self.assertEqual(events.count(("shutdown",)), 1)
+                self.assertIn(("close", False), events)
+
+            with self.subTest(operation=operation):
+                self.run_forward_session(scenario, iteration_done=fail)
+
+    def test_worker_checks_keep_synchronous_reader_barriers_with_deferral_requested(self):
+        def scenario(ep, forward, events):
+            forward(0)
+            self.assertIsNone(ep._pending_completion)
+            ep.close()
+
+        for check in ("check_return_token_results", "check_intra_node_combine", "check_projections",
+                      "check_inter_node_combine", "check_rdma_return_token_results"):
+            with self.subTest(check=check):
+                events, _ = self.run_forward_session(scenario, worker_check=check)
+                order = [("iteration-done", 0), ("local-finish",), ("intra-node-done", 0)]
+                if check == "check_projections":
+                    order.append(("projections-checked-0",))
+                if check in ("check_return_token_results", "check_intra_node_combine", "check_projections"):
+                    order.append(("tail-reset", 2))
+                order.extend([("retire", 0), ("returned", 0)])
+                self.assertEqual(sorted(order, key=events.index), order)
 
     def test_reserved_first_route_uses_normal_exchange_and_return_maps(self):
         waves = SimpleNamespace(start=lambda epoch, counts: ("table", counts[0]), wait=lambda *args: None)

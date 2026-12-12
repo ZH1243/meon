@@ -794,6 +794,10 @@ def add_down_arguments(parser):
                         help="combine node sums into original token order after local combine and any RDMA returns")
     parser.add_argument("--inter-node-combine-per-group", action=argparse.BooleanOptionalAction, default=False,
                         help="after local combine, reduce each column group as incoming RDMA returns become visible")
+    parser.add_argument("--defer-iteration-completion", action=argparse.BooleanOptionalAction, default=False,
+                        help="let forward-only sessions return after the local clear and join transport and "
+                             "route retirement at the next call or close (requires per-group inter-node "
+                             "combine and end-of-iteration reset)")
     parser.add_argument("--inter-node-combine-ctas", type=int, default=None,
                         help="positive CTA count for inter-node combine; defaults to GPU SM count")
     parser.add_argument("--prebind-combine-output", action="store_true",
@@ -876,6 +880,14 @@ def add_down_arguments(parser):
     )
 
 
+def validate_deferred_completion(args):
+    if getattr(args, "benchmark_backward", False):
+        raise ValueError("--defer-iteration-completion requires a forward-only session (enable_backward=False)")
+    if not args.inter_node_combine_per_group or args.down_output_reset != "end-of-iteration":
+        raise ValueError("--defer-iteration-completion requires --inter-node-combine-per-group "
+                         "and --down-output-reset=end-of-iteration")
+
+
 def validate_down_arguments(args):
     if args.down_output_reset != "before-down" and not args.down_projection2:
         raise ValueError("--down-output-reset requires --down-projection2")
@@ -897,6 +909,8 @@ def validate_down_arguments(args):
         raise ValueError("--prebind-combine-output requires --inter-node-combine")
     if args.inter_node_combine_per_group and not (args.inter_node_combine and args.rdma_return_token_results):
         raise ValueError("--inter-node-combine-per-group requires --inter-node-combine and --rdma-return-token-results")
+    if args.defer_iteration_completion:
+        validate_deferred_completion(args)
     if args.inter_node_combine and not (args.intra_node_combine
                                         and args.intra_node_combine_n_tile_major_output):
         raise ValueError("--inter-node-combine requires --intra-node-combine "
@@ -2505,7 +2519,7 @@ def proxy_iterations(
     up_gemm_workspace_capacity_factor: float = DEFAULT_UP_GEMM_WORKSPACE_CAPACITY_FACTOR,
     training=None,
 ):
-    """Suspend only at joined phase boundaries, outside all private CUDA stream contexts."""
+    """Suspend outside private CUDA streams. At most one forward can be retiring."""
 
     # Validate before native initialization can allocate buffers or contact peers.
     # Like down GEMM, oversized budgets are accepted and capped by QuACK's
@@ -2515,6 +2529,16 @@ def proxy_iterations(
     trace_return_tail = getattr(down_options, "trace_return_tail", False)
     prebind_combine_output = getattr(down_options, "prebind_combine_output", False)
     combine_per_group = getattr(down_options, "inter_node_combine_per_group", False)
+    defer_completion = getattr(down_options, "defer_iteration_completion", False)
+    if defer_completion:
+        validate_deferred_completion(down_options)
+        if training is None or training.enable_backward:
+            raise ValueError("--defer-iteration-completion requires a forward-only session (enable_backward=False)")
+        # Keep all validation and peer reader barriers on the synchronous
+        # path. In particular, the caller can mutate O as soon as we return.
+        defer_completion = not (down_options.check_return_token_results or down_options.check_intra_node_combine
+                                or down_options.check_rdma_return_token_results or down_options.check_inter_node_combine
+                                or down_options.check_projections)
     if combine_per_group and not hasattr(library, "rdma_proxy_enable_rdma_return_receive_publication"):
         raise RuntimeError("--inter-node-combine-per-group requires a rebuilt native proxy with RDMA receive publication")
     delayed_backward = training is not None and backward_enabled
@@ -2562,6 +2586,7 @@ def proxy_iterations(
 
     initialized = False
     coordinator = None
+    pending_completion = None
     device_buffers: TorchDeviceBuffers | None = None
     trace = None
     return_exchange = None
@@ -3044,6 +3069,182 @@ def proxy_iterations(
             uniform_iterations = benchmark_metadata.begin_prepared_iterations(
                 lambda: coordinator.submit(initialize_coordinator).result())
 
+        def wait_payload(iteration, payload, kernel_error):
+            log_startup("waiting for proxy result")
+            try:
+                if trace_return_tail:
+                    torch.cuda.nvtx.mark("meon/return_tail/python_wait")
+                payload.result()
+                if trace_return_tail:
+                    torch.cuda.nvtx.mark("meon/return_tail/python_resumed")
+            finally:
+                if kernel_error is not None:
+                    raise RuntimeError(
+                        f"concurrent CUDA kernel failed at iteration {iteration}: {kernel_error}"
+                    ) from kernel_error
+
+        def join_forward(iteration, payload, combine_output):
+            nonlocal early_up_iteration
+            wait_payload(iteration, payload, kernel_error)
+            log_startup("proxy result received")
+            try:
+                if complete_iteration is not None:
+                    if combine_per_group:
+                        combine.inter_node_combine.finish()
+                    else:
+                        combine.inter_node_combine.run(local_finished=combine.finished, output=combine_output)
+            finally:
+                kernel_finished.synchronize()
+                early_up_iteration = None
+            log_startup("GPU iteration complete")
+
+        def finish_iteration(iteration, routing_stats):
+            # All send and receive markers and the last GPU reader precede
+            # the completion vote, whether this runs inline or on the coordinator.
+            saved = None
+            if delayed_backward:
+                save_context = partial(backward.save_forward, kernel_stream, down,
+                                       validate=down_options.check_projections) if save else None
+                saved = control.complete_forward(iteration, save_context, partial(backward_call, "complete_forward"))
+            elif complete_iteration is not None:
+                # Both final-combine schedules have joined their GPU reads.
+                if backward is not None:
+                    backward_call("complete_forward", iteration)
+                else:
+                    require_proxy_success(library, complete_iteration(handle, iteration),
+                                          f"post-combine iteration_done for iteration {iteration}")
+            if trace is not None and report_timings:
+                down_traces.append((iteration, trace.read(iteration)))
+            if return_exchange is not None and return_exchange.needs_return_counts:
+                return_exchange.finish_iteration(iteration)
+            if combine is not None:
+                combine.finish()
+                if return_exchange.needs_combine_done:
+                    return_exchange.gather_completion("intra-node-done", iteration)
+            if (down is not None and down.combine and down.output_reset_policy == "before-down"
+                    and (training is not None or iteration + 1 < num_iterations.value)):
+                # Snapshot the completed writer before the next route can publish
+                # new counts into the same host tensor. Its clear stays before down.
+                down.finish_iteration()
+            # Exclude projection validation from pipeline timing. Add the
+            # remaining reset and join time below, even on the final call.
+            if benchmark_metadata is not None and routing_stats is None:
+                # Empty and inactive split routes finish their ordinary payload before reporting.
+                routing_stats = format_split_stats() if early_metadata and refresh_route else benchmark_metadata.last_stats
+            pipeline_ms = (time.perf_counter_ns() - pipeline_started_ns - reference_setup_ns) / 1e6
+            if dynamic and iteration == 0 and not first_reserved:
+                pipeline_ms += routing_times_ns[0] / 1e6
+            if down_options.check_projections:
+                from projection_validation import check_projections
+                check_projections(torch, grouped_gemm, down, int(computation_tokens.value))
+                if return_exchange is not None:
+                    return_exchange.control.gather(f"projections-checked-{iteration}")
+                print(f"Projection numerical checks passed: iteration={iteration}", flush=True)
+            if down is not None and down.output_reset_policy == "end-of-iteration":
+                reset_started_ns = time.perf_counter_ns()
+                if reset_stream is not None:
+                    # Transport and the completion barrier could overlap this clear.
+                    down.reset_end.synchronize()
+                else:
+                    # Local and peer validation may have read the compact outputs.
+                    kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
+                    with torch.cuda.stream(kernel_stream):
+                        down.finish_iteration()
+                pipeline_ms += (time.perf_counter_ns() - reset_started_ns) / 1e6
+            if up_trace is not None:
+                live_extents = extents if dynamic else (
+                    grouped_gemm.a_idx[0].numel(), grouped_gemm.work_table.shape[0])
+                up_trace.finish_iteration(live_extents)
+            if report_timings and benchmark_metadata is not None:
+                stats = dict(routing_stats, early_up_launch=start_barrier is None,
+                             concurrent_local_publication=prepared is not None,
+                             native_local_publication=native_requested, native_local_publication_growth=grew_slab,
+                             local_publication_marks=publication_marks)
+                if stats.get("metadata_before_staging"):
+                    stats["up_gemm_bind_thread"] = "coordinator" if binding_job is not None else "submission"
+                if return_exchange is not None:
+                    stats["completion_wait_ns"] = return_exchange.completion_wait_ns.copy()
+            if report_timings:
+                elapsed_ms = ctypes.c_float()
+                require_proxy_success(
+                    library, library.rdma_proxy_get_computation_elapsed_ms(handle, iteration, ctypes.byref(elapsed_ms)),
+                    f"querying GroupedGEMM timing for iteration {iteration}",
+                )
+                if elapsed_ms.value <= 0.0 and computation_tokens.value:
+                    raise RuntimeError(f"GroupedGEMM iteration {iteration} reported invalid elapsed time {elapsed_ms.value} ms")
+                useful_flops = 2 * computation_tokens.value * hidden_dimension * grouped_gemm.gemm_dimension
+                effective_tflops = useful_flops / (max(elapsed_ms.value, 1e-9) * 1.0e9)
+                iteration_throughputs.append((iteration, computation_tokens.value, float(elapsed_ms.value), effective_tflops))
+            if report_timings and down is not None:
+                reset_ms = down.reset_start.elapsed_time(down.reset_end)
+                mapping_ms = down.mapping_start.elapsed_time(down.gemm_start)
+                down_ms = down.gemm_start.elapsed_time(down.end)
+                # Sum measured stages; excludes host launch gaps between stages.
+                tail_ms = reset_ms + mapping_ms + down_ms
+                down_timings.append((iteration, down.flops, reset_ms, mapping_ms, down_ms,
+                                     elapsed_ms.value + tail_ms))
+
+            if delayed_backward:
+                backward_call("release_forward", iteration)
+            elif backward is not None:
+                backward_ms, dw2_ms, dw1_ms, dx_gemm_ms, dx_combine_ms = backward.run(
+                    iteration, kernel_stream, down, coordinator, backward_call,
+                    validate=down_options.check_projections, reset_stream=reset_stream)
+                if report_timings:
+                    print(f"Backward dispatch + Down-proj act grad: node={node_rank} gpu={local_gpu_index} "
+                          f"iteration={iteration} routes={down.routes} elapsed_ms={backward_ms:.3f}", flush=True)
+                    print(f"Backward weight gradients: node={node_rank} gpu={local_gpu_index} "
+                          f"iteration={iteration} routes={down.routes} "
+                          f"down_weight_ms={dw2_ms:.3f} up_weight_ms={dw1_ms:.3f}", flush=True)
+                    print(f"Backward up-proj act grad + combine: node={node_rank} gpu={local_gpu_index} "
+                          f"iteration={iteration} routes={down.routes} gemm_ms={dx_gemm_ms:.3f} "
+                          f"gemm_through_combine_ms={dx_combine_ms:.3f}", flush=True)
+
+            if (down_options.benchmark_ready_up_gemm and iteration + 1 == num_iterations.value
+                    and computation_tokens.value):
+                # This optional replay is the final reader of the last route's device indices.
+                from benchmark_ready_up_gemm import benchmark_ready_up_gemm
+                kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
+                with torch.cuda.stream(kernel_stream):
+                    benchmark_ready_up_gemm(grouped_gemm, int(computation_tokens.value))
+            if uniform_iterations or training is not None:
+                retire_started_ns = time.perf_counter_ns()
+                # In the deferred path the recorded compute, combine and reset
+                # events cover all readers. The caller may already be submitting
+                # unrelated CUDA work, including on its original stream.
+                if not defer_completion:
+                    torch.cuda.synchronize(cuda_device_id)
+                benchmark_metadata.retire_completed(iteration)
+                if report_timings:
+                    stats["tail_retire_ns"] = time.perf_counter_ns() - retire_started_ns
+                    pipeline_ms += stats["tail_retire_ns"] / 1e6
+            if report_timings:
+                pipeline_timings.append((iteration, pipeline_ms))
+                if benchmark_metadata is not None:
+                    benchmark_timings.append((stats, up_submitted_ns))
+            return saved
+
+        def finish_deferred(iteration, payload, combine_output, routing_stats, cancelled):
+            # The generator holds the runners, maps and event records stable
+            # until this job is joined. The loop counter can advance meanwhile.
+            joined = False
+            try:
+                with torch.cuda.device(cuda_device_id):
+                    join_forward(iteration, payload, combine_output)
+                    joined = True
+                    finish_iteration(iteration, routing_stats)
+            except BaseException as error:
+                if not joined:
+                    # A failed receive can leave the final kernel polling forever.
+                    # Mark its output invalid *before* abort unblocks reset_end.
+                    cancelled.set()
+                    try:
+                        combine.abort()
+                    except BaseException as abort_error:
+                        raise RuntimeError(f"deferred completion of forward {iteration} failed: {error} "
+                                           f"(combine cancellation failed: {abort_error})") from error
+                raise RuntimeError(f"deferred completion of forward {iteration} failed: {error}") from error
+
         initial_weights = None
         result = None
         score_codes_supported = down_options.pack_score_codes
@@ -3055,6 +3256,13 @@ def proxy_iterations(
             if training is not None:
                 call = yield result
                 result = None
+                if pending_completion is not None:
+                    # Proxy has already consumed the future before staging.
+                    # A direct generator driver must observe its result here.
+                    if training._pending_completion is pending_completion:
+                        pending_completion.result()
+                        training._pending_completion = None
+                    pending_completion = None
                 if call is training.close_request:
                     success = True
                     return
@@ -3177,7 +3385,7 @@ def proxy_iterations(
                 if early_up_iteration is None:
                     torch.cuda.synchronize(cuda_device_id)
 
-            def log_startup(message):
+            def log_startup(message, iteration=iteration):
                 if iteration == 0 and not first_reserved and down is not None and down.combine:
                     print(f"[gpu={cuda_device_id}] iteration=0: {message}", flush=True)
 
@@ -3249,153 +3457,34 @@ def proxy_iterations(
                     inter.enqueue(local_finished=combine.finished, output=combine_output)
                     if reset_stream is not None:
                         down.enqueue_reset_after_combine(reset_stream, down.end, inter.end)
-            finally:
-                # The coordinator owns transport even if output binding or early submission fails.
-                log_startup("waiting for proxy result")
-                try:
-                    if trace_return_tail:
-                        torch.cuda.nvtx.mark("meon/return_tail/python_wait")
-                    payload.result()
-                    if trace_return_tail:
-                        torch.cuda.nvtx.mark("meon/return_tail/python_resumed")
-                finally:
-                    if kernel_error is not None:
-                        raise RuntimeError(
-                            f"concurrent CUDA kernel failed at iteration {iteration}: {kernel_error}"
-                        ) from kernel_error
-            log_startup("proxy result received")
-            try:
-                if complete_iteration is not None:
-                    if combine_per_group:
-                        combine.inter_node_combine.finish()
-                    else:
-                        combine.inter_node_combine.run(local_finished=combine.finished, output=combine_output)
-            finally:
-                kernel_finished.synchronize()
-                early_up_iteration = None
-                del combine_output
-            log_startup("GPU iteration complete")
-            saved = None
-            if delayed_backward:
-                save_context = partial(backward.save_forward, kernel_stream, down,
-                                       validate=down_options.check_projections) if save else None
-                saved = control.complete_forward(iteration, save_context, partial(backward_call, "complete_forward"))
-            elif complete_iteration is not None:
-                # Both final-combine schedules have joined their GPU reads.
-                if backward is not None:
-                    backward_call("complete_forward", iteration)
+            except BaseException:
+                # Output binding or submission failed while transport was running.
+                wait_payload(iteration, payload, kernel_error)
+                raise
+            if defer_completion and kernel_error is None:
+                # The single coordinator runs this job immediately after payload.
+                # Queue it before blocking on the clear so it can also cancel a
+                # stalled consumer without waiting for another application call.
+                cancelled = threading.Event()
+                pending_completion = coordinator.submit(
+                    finish_deferred, iteration, payload, combine_output, routing_stats, cancelled)
+                down.reset_end.synchronize()
+                if cancelled.is_set() or iteration + 1 == num_iterations.value:
+                    # The last call owns automatic finish and collective shutdown.
+                    pending_completion.result()
+                    pending_completion = None
                 else:
-                    require_proxy_success(library, complete_iteration(handle, iteration),
-                                          f"post-combine iteration_done for iteration {iteration}")
+                    training._pending_completion = pending_completion
+                saved = None
+            else:
+                join_forward(iteration, payload, combine_output)
+                saved = finish_iteration(iteration, routing_stats)
+            del combine_output
             if training is not None:
                 result = output, saved
                 del output, saved
-            if trace is not None and report_timings:
-                down_traces.append((iteration, trace.read(iteration)))
-            if return_exchange is not None and return_exchange.needs_return_counts:
-                return_exchange.finish_iteration(iteration)
-            if combine is not None:
-                combine.finish()
-                if return_exchange.needs_combine_done:
-                    return_exchange.gather_completion("intra-node-done", iteration)
-            if (down is not None and down.combine and down.output_reset_policy == "before-down"
-                    and (training is not None or iteration + 1 < num_iterations.value)):
-                # Snapshot the completed writer before the next route can publish
-                # new counts into the same host tensor. Its clear stays before down.
-                down.finish_iteration()
-            # Exclude projection validation from pipeline timing. Add the
-            # remaining reset and join time below, even on the final call.
-            if benchmark_metadata is not None and routing_stats is None:
-                # Empty and inactive split routes finish their ordinary payload before reporting.
-                routing_stats = format_split_stats() if early_metadata and refresh_route else benchmark_metadata.last_stats
-            pipeline_ms = (time.perf_counter_ns() - pipeline_started_ns - reference_setup_ns) / 1e6
-            if dynamic and iteration == 0 and not first_reserved:
-                pipeline_ms += routing_times_ns[0] / 1e6
-            if down_options.check_projections:
-                from projection_validation import check_projections
-                check_projections(torch, grouped_gemm, down, int(computation_tokens.value))
-                if return_exchange is not None:
-                    return_exchange.control.gather(f"projections-checked-{iteration}")
-                print(f"Projection numerical checks passed: iteration={iteration}", flush=True)
-            if down is not None and down.output_reset_policy == "end-of-iteration":
-                reset_started_ns = time.perf_counter_ns()
-                if reset_stream is not None:
-                    # Transport and the completion barrier could overlap this clear.
-                    down.reset_end.synchronize()
-                else:
-                    # Local and peer validation may have read the compact outputs.
-                    kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
-                    with torch.cuda.stream(kernel_stream):
-                        down.finish_iteration()
-                pipeline_ms += (time.perf_counter_ns() - reset_started_ns) / 1e6
-            if up_trace is not None:
-                live_extents = extents if dynamic else (
-                    grouped_gemm.a_idx[0].numel(), grouped_gemm.work_table.shape[0])
-                up_trace.finish_iteration(live_extents)
-            if report_timings and benchmark_metadata is not None:
-                stats = dict(routing_stats, early_up_launch=start_barrier is None,
-                             concurrent_local_publication=prepared is not None,
-                             native_local_publication=native_requested, native_local_publication_growth=grew_slab,
-                             local_publication_marks=publication_marks)
-                if stats.get("metadata_before_staging"):
-                    stats["up_gemm_bind_thread"] = "coordinator" if binding_job is not None else "submission"
-                if return_exchange is not None:
-                    stats["completion_wait_ns"] = return_exchange.completion_wait_ns.copy()
-            if report_timings:
-                elapsed_ms = ctypes.c_float()
-                require_proxy_success(
-                    library, library.rdma_proxy_get_computation_elapsed_ms(handle, iteration, ctypes.byref(elapsed_ms)),
-                    f"querying GroupedGEMM timing for iteration {iteration}",
-                )
-                if elapsed_ms.value <= 0.0 and computation_tokens.value:
-                    raise RuntimeError(f"GroupedGEMM iteration {iteration} reported invalid elapsed time {elapsed_ms.value} ms")
-                useful_flops = 2 * computation_tokens.value * hidden_dimension * grouped_gemm.gemm_dimension
-                effective_tflops = useful_flops / (max(elapsed_ms.value, 1e-9) * 1.0e9)
-                iteration_throughputs.append((iteration, computation_tokens.value, float(elapsed_ms.value), effective_tflops))
-            if report_timings and down is not None:
-                reset_ms = down.reset_start.elapsed_time(down.reset_end)
-                mapping_ms = down.mapping_start.elapsed_time(down.gemm_start)
-                down_ms = down.gemm_start.elapsed_time(down.end)
-                # Sum measured stages; excludes host launch gaps between stages.
-                tail_ms = reset_ms + mapping_ms + down_ms
-                down_timings.append((iteration, down.flops, reset_ms, mapping_ms, down_ms,
-                                     elapsed_ms.value + tail_ms))
-
-            if delayed_backward:
-                backward_call("release_forward", iteration)
-                outstanding += int(save)
-            elif backward is not None:
-                backward_ms, dw2_ms, dw1_ms, dx_gemm_ms, dx_combine_ms = backward.run(
-                    iteration, kernel_stream, down, coordinator, backward_call,
-                    validate=down_options.check_projections, reset_stream=reset_stream)
-                if report_timings:
-                    print(f"Backward dispatch + Down-proj act grad: node={node_rank} gpu={local_gpu_index} "
-                          f"iteration={iteration} routes={down.routes} elapsed_ms={backward_ms:.3f}", flush=True)
-                    print(f"Backward weight gradients: node={node_rank} gpu={local_gpu_index} "
-                          f"iteration={iteration} routes={down.routes} "
-                          f"down_weight_ms={dw2_ms:.3f} up_weight_ms={dw1_ms:.3f}", flush=True)
-                    print(f"Backward up-proj act grad + combine: node={node_rank} gpu={local_gpu_index} "
-                          f"iteration={iteration} routes={down.routes} gemm_ms={dx_gemm_ms:.3f} "
-                          f"gemm_through_combine_ms={dx_combine_ms:.3f}", flush=True)
-
-            if (down_options.benchmark_ready_up_gemm and iteration + 1 == num_iterations.value
-                    and computation_tokens.value):
-                # This optional replay is the final reader of the last route's device indices.
-                from benchmark_ready_up_gemm import benchmark_ready_up_gemm
-                kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
-                with torch.cuda.stream(kernel_stream):
-                    benchmark_ready_up_gemm(grouped_gemm, int(computation_tokens.value))
-            if uniform_iterations or training is not None:
-                retire_started_ns = time.perf_counter_ns()
-                torch.cuda.synchronize(cuda_device_id)
-                benchmark_metadata.retire_completed(iteration)
-                if report_timings:
-                    stats["tail_retire_ns"] = time.perf_counter_ns() - retire_started_ns
-                    pipeline_ms += stats["tail_retire_ns"] / 1e6
-            if report_timings:
-                pipeline_timings.append((iteration, pipeline_ms))
-                if benchmark_metadata is not None:
-                    benchmark_timings.append((stats, up_submitted_ns))
+                if delayed_backward:
+                    outstanding += int(save)
             iteration += 1
 
         coordinator.shutdown(wait=True)
@@ -3466,6 +3555,10 @@ def proxy_iterations(
         success = True
         return result if training is not None else 0
     finally:
+        if pending_completion is not None and not pending_completion.done():
+            # Also drain on GeneratorExit or an interrupted foreground clear.
+            # Do not race abort, stream cleanup or native teardown with this job.
+            pending_completion.exception()
         if bind_request is not None:
             bind_request.cancel()
         if coordinator_start is not None:

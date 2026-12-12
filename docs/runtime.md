@@ -1691,7 +1691,10 @@ Saved-route backward uses the per-source counts captured by that forward.
 peer reads. Whole-return combine also keeps its existing tail clear.
 
 Both placements are Python worker settings for `--down-projection2`. The tail
-policy joins the reset event before the pass returns. `reset_ms` measures the
+policy joins the reset event before the pass returns. In a forward-only
+session with per-group combine, [`--defer-iteration-completion`](python-library.md#deferring-forward-completion)
+can leave the transport barrier and route retirement running after this wait.
+The next proxy operation or automatic shutdown drains that work. `reset_ms` measures the
 clear on its CUDA stream and `up_plus_down_ms` includes that duration in its
 sum of stages. Complete pipeline time counts overlapped work once and excludes
 projection validation.

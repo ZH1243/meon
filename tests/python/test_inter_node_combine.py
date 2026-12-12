@@ -43,7 +43,7 @@ class LaunchTests(unittest.TestCase):
             combine.run(local_finished=event)
             self.assertEqual([call[0] for call in calls.mock_calls],
                              ["stream.wait_event", "start.record", "launch", "end.record",
-                              "stream.synchronize", "start.elapsed_time"])
+                              "end.synchronize", "start.elapsed_time"])
             combine.stream.wait_event.assert_called_once_with(event)
 
     def test_backward_combine_writes_and_checks_separate_output(self):
@@ -100,7 +100,7 @@ class LaunchTests(unittest.TestCase):
             combine.run(local_finished=ready, output=prepared[idx])
             self.assertEqual([c[0] for c in calls.mock_calls],
                              ["stream.wait_event", "start.record", "launch", "end.record",
-                              "stream.synchronize", "start.elapsed_time", "check"])
+                              "end.synchronize", "start.elapsed_time", "check"])
             calls.stream.wait_event.assert_called_once_with(ready)
             calls.launch.assert_called_once_with(buffers, rows, descriptors[idx], addresses, combine.launch_stream)
             calls.check.assert_called_once_with(output=outputs[idx])
@@ -114,8 +114,23 @@ class LaunchTests(unittest.TestCase):
         self.assertIs(combine.prepare_output(output), output)
         combine.run(local_finished=ready, output=output)
         combine.stream.wait_event.assert_called_once_with(ready)
-        combine.stream.synchronize.assert_called_once_with()
+        combine.end.synchronize.assert_called_once_with()
+        combine.stream.synchronize.assert_not_called()
         combine.check.assert_called_once_with(output=output)
+
+    def test_failed_end_record_drains_launch_before_releasing_descriptor(self):
+        combine = TokenOrderCombine.__new__(TokenOrderCombine)
+        combine.stream, combine.start, combine.end = Mock(), Mock(), Mock()
+        combine.end.record.side_effect = RuntimeError("injected event record failure")
+        combine.compiled, combine.arguments, combine.launch_stream = Mock(), (), object()
+        combine.stream.cuda_stream = 17
+        combine.cuda = SimpleNamespace(CUstream=int)
+        combine.stream.synchronize.side_effect = lambda: self.assertIs(combine._pending[1], combine.arguments)
+        with self.assertRaisesRegex(RuntimeError, "event record failure"):
+            combine.run()
+        combine.end.synchronize.assert_not_called()
+        combine.stream.synchronize.assert_called_once_with()
+        self.assertIsNone(combine._pending)
 
 
 class MappingTests(unittest.TestCase):

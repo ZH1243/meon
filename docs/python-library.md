@@ -123,6 +123,10 @@ Here `T` is the configured local token count, `D` the model width and `I` the in
 | `w2`, `dw2` | `[8, I, D]` | Down projection. Contiguous storage supplies the native weight layout directly. Both parameter gradients use the model dtype and include routes from all source ranks. |
 | `ctx.saved_h` | `[local assignments, 2*I]` | Optional owned copy before backward. Rows follow the local packed expert order. Columns interleave gate and up values. |
 
+Meon checks router values on every forward by default. If your router guarantees **eight distinct IDs from 0 through 127 per token and finite, nonnegative scores**, you can pass `initialize_proxy(check_router_inputs=False)` or add `--no-check-router-inputs` to the example command or `config/h800_training.args`. Use `--check-router-inputs` to restore checks. This applies to training, forward-only sessions and autograd. Invalid values can reach GPU routing unchecked and produce incorrect results or execution failures.
+
+Disabling these checks skips the validation sort, comparisons, reductions and two `.item()` calls. Meon still checks tensor shape, layout, dtype and device, stages tokens, expert IDs and scores in original slot order, and synchronizes the caller stream before call agreement. Native `--benchmark-metadata-validation` and the examples' `--check` remain independent. [H800 comparison](#compare-router-input-checks-on-h800)
+
 `ep.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward=True)` returns `(output, ctx)` after combine and activation capture. The module-level `forward_pass(ep, ...)` accepts the same flag. Each saved forward owns its live packed input rows, preactivations and route, and retains the weight buffers used by its projections. Keep each layer's parameters unchanged until its backward finishes. `ep.backward_pass(grad_output, ctx)` consumes that context once and returns `(dx, dw1, dw2, dscores)`. The session can hold multiple contexts at once. On every rank, select the context from the same forward call. Explicit and autograd calls use the same transport and compute paths.
 
 With `--inter-node-combine-per-group --down-output-reset=end-of-iteration` and worker result checks off, saving starts as soon as the local clear finishes. It can overlap outstanding reverse RDMA sends. Training waits for capture, transport, `forward_done` and route release by default. [Deferring completion](#deferring-forward-and-backward-completion) allows the call to return after capture.
@@ -550,6 +554,22 @@ For each steady forward on the same rank, locate the last compact clear, then `m
 
 Compare `meon/forward_pass` and `meon/backward_pass` return times with the end of capture and the last backward clear, respectively. With deferral on, `meon/control/forward_done` and backward's `meon/control/iteration_done` run on the coordinator and may extend beyond those calls. The next call's `meon/control/join_pending` range measures any remaining wait before staging or agreement. Compare the slowest rank's `meon/training/step` durations and total time from the first step's start through the last step's end across all 16 ranks. The final B1 includes the drain and automatic teardown.
 
+### Compare router input checks on H800
+
+On both nodes, reuse the `launch` and `training` arrays above. Run the dense reference separately from the full-size profile.
+
+```bash
+for flag in --check-router-inputs --no-check-router-inputs; do
+    args=("${training[@]}" --defer-iteration-completion "$flag")
+    "${launch[@]}" "${args[@]}" --check --num_iterations=3 --num_tokens=1024 \
+        --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
+    nsys profile --trace=cuda,nvtx --sample=none -o "meon${flag}-node${NODE_RANK}" \
+        "${launch[@]}" "${args[@]}" --num_iterations=5 --trace-up-launch || exit 1
+done
+```
+
+In steady `meon/forward_pass` ranges, compare the interval from the end of `meon/control/join_pending` to the start of `meon/control/call_agreement`. With checks off, the expert-ID validation sort and the two scalar reads should disappear. Expect the token copy, int64-to-int32 ID conversion, score copy and final stream wait in both traces.
+
 ### Compare saved-forward allocations and peak memory
 
 At 8,192 tokens per GPU and top-8 routing, the 1.5× reservation holds 98,304 rows per slot. Three BF16 H/X pairs occupy `3 * 98304 * (4096 + 7168) * 2` bytes, or **6.1875 GiB per GPU**, plus routing storage. Reports 3 and 4 used forward W1 for dX and the launch profile's eight in-flight chunks per QP. [Measured H800 results](#saved-forward-reservation-on-h800)
@@ -592,6 +612,28 @@ done
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Router input checks on the Mac
+
+On an Apple M1 Max with macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1, 278 Python tests passed and 18 were skipped. The Debug native suite passed 49 and skipped eight. The tests verified default rejection of invalid values, staging and stream synchronization with checks off, and the original score slots on backward. Three two-rank Gloo tests passed separately. The [two-node numerical check and CUDA trace comparison](#compare-router-input-checks-on-h800) remain outstanding.
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+PYTHONPATH=tests/python "$py" -B -m unittest -q test_training_session test_delayed_backward
+"$py" -B -m unittest discover -s tests/python -q
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug && cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python
+gloo=(torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1)
+"${gloo[@]}" --master_port=29970 --rdzv_conf=timeout=15 --module unittest -q \
+    test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+"${gloo[@]}" --master_port=29969 --rdzv_conf=timeout=15 --module unittest -q \
+    test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
+"${gloo[@]}" --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q \
+    test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
+```
 
 ### Early combine output preparation on the Mac
 

@@ -3740,6 +3740,9 @@ def worker_parser(parser_class=argparse.ArgumentParser):
                              "of top_k times local tokens (default %(default)s)")
     parser.add_argument("--benchmark-metadata-validation", action=argparse.BooleanOptionalAction, default=None,
                         help="scan benchmark route values during native installation (default: enabled)")
+    parser.add_argument("--check-router-inputs", action=argparse.BooleanOptionalAction, default=True,
+                        help="check caller-supplied expert IDs and scores before each embedded forward. "
+                             "Disable only for trusted router outputs")
     parser.add_argument("--gemm-arch", choices=("auto", "hopper", "blackwell"), default="auto",
                         help="resolve GEMM/table geometry before native initialization; explicit values are checked against the GPU")
     parser.add_argument("--check-projections", action=argparse.BooleanOptionalAction, default=False,

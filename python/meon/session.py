@@ -69,12 +69,13 @@ class Proxy:
     close_request = object()
 
     @_accept_saved_forward_aliases
-    def __init__(self, torch, device, warmup_weights, *, enable_backward=True, reserve_saved_forward_slots=0,
-                 saved_for_backward_slot_capacity_factor=1.5):
+    def __init__(self, torch, device, warmup_weights, *, enable_backward=True, check_router_inputs=True,
+                 reserve_saved_forward_slots=0, saved_for_backward_slot_capacity_factor=1.5):
         self._torch = torch
         self.device = torch.device("cuda", device)
         self._warmup_weights = warmup_weights
         self._enable_backward = enable_backward
+        self._check_router_inputs = check_router_inputs
         self._reserve_saved_forward_slots = reserve_saved_forward_slots
         self._saved_for_backward_slot_capacity_factor = saved_for_backward_slot_capacity_factor
         self._lock = threading.Lock()
@@ -158,13 +159,14 @@ class Proxy:
         self._check_tensor("expert_ids", expert_ids, metadata.r.shape, (torch.int32, torch.int64))
         self._check_tensor("scores", scores, metadata.r.shape, (torch.float32,))
         weights = self._weight_views(w1, w2)
-        ordered = expert_ids.sort(dim=1).values
-        invalid = ((ordered[:, 0] < 0).any() | (ordered[:, -1] >= 128).any()
-                   | (ordered[:, 1:] == ordered[:, :-1]).any())
-        if invalid.item():
-            raise ValueError("every token must select eight distinct global expert IDs in [0, 128)")
-        if not (torch.isfinite(scores) & (scores >= 0)).all().item():
-            raise ValueError("scores must be finite and nonnegative")
+        if self._check_router_inputs:
+            ordered = expert_ids.sort(dim=1).values
+            invalid = ((ordered[:, 0] < 0).any() | (ordered[:, -1] >= 128).any()
+                       | (ordered[:, 1:] == ordered[:, :-1]).any())
+            if invalid.item():
+                raise ValueError("every token must select eight distinct global expert IDs in [0, 128)")
+            if not (torch.isfinite(scores) & (scores >= 0)).all().item():
+                raise ValueError("scores must be finite and nonnegative")
         output = torch.empty_like(self._send)
         self._send.copy_(x)
         metadata.r.copy_(expert_ids)
@@ -336,6 +338,9 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     num_forward_calls limits successful forwards per rank. Omit it to inherit the
     configured budget. num_iterations is a compatibility alias.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
+    Set check_router_inputs=False to skip value checks only if every token has
+    eight distinct expert IDs in [0, 128) and finite, nonnegative scores.
+    Tensor shape, dtype and device checks remain enabled.
     With inter_node_combine_per_group=True and down_output_reset="end-of-iteration",
     defer_iteration_completion=True lets unchecked passes return after the local
     clear and any forward capture. By default calls wait for transport and retirement.
@@ -350,6 +355,7 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     torch = worker.import_torch_for_proxy(device)
     library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)
     proxy = Proxy(torch, device, warmup_weights, enable_backward=enable_backward,
+                  check_router_inputs=args.check_router_inputs,
                   reserve_saved_forward_slots=args.reserve_saved_forward_slots,
                   saved_for_backward_slot_capacity_factor=args.saved_for_backward_slot_capacity_factor)
     proxy._engine = worker.proxy_iterations(library, native_args, device, training=proxy,

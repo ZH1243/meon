@@ -605,6 +605,44 @@ class SavedBufferTests(unittest.TestCase):
         return tuple(getattr(slot, key).data_ptr() for key in (
             "h", "packed_x", "weights", "codes", "addresses", "table", "prefix", "local_x3", "counts"))
 
+    def test_trusted_router_skips_value_checks_and_still_stages_before_agreement(self):
+        x = torch.randn(8, 3)
+        ids = torch.arange(8).roll(3).repeat(8, 1)
+        scores = torch.rand(8, 8)
+        for backward in (False, True):
+            with self.subTest(backward=backward):
+                self.start_proxy(enable_backward=backward, check_router_inputs=False)
+                w1, w2 = self.warmup
+                with self.assertRaisesRegex(ValueError, "expert_ids requires"):
+                    self.ep.forward_pass(x, ids.float(), scores, w1, w2)
+                with self.assertRaisesRegex(ValueError, "scores requires"):
+                    self.ep.forward_pass(x, ids, scores[:, :7], w1, w2)
+                self.assertEqual(self.ep._iteration, 0)
+
+                def vote(value):
+                    self.stream.synchronize.assert_called_once_with()
+                    self.assertTrue(torch.equal(self.meta.staging.source, x))
+                    self.assertTrue(torch.equal(self.meta.r, ids.int()))
+                    self.assertTrue(torch.equal(self.meta.session.weights[0], scores))
+                    return [value]
+
+                self.stream.reset_mock()
+                with patch.object(self.meta, "_all", side_effect=vote) as votes, \
+                        patch.object(torch.Tensor, "sort", side_effect=AssertionError("sorted expert IDs")), \
+                        patch.object(torch, "isfinite", side_effect=AssertionError("scanned scores")), \
+                        patch.object(torch.Tensor, "item", side_effect=AssertionError("read a device scalar")):
+                    _, ctx = self.ep.forward_pass(x, ids, scores, w1, w2, save_for_backward=False)
+                self.assertIsNone(ctx)
+                votes.assert_called_once()
+                self.ep.close()
+
+    def test_trusted_router_preserves_outputs_and_score_slots(self):
+        self.start_proxy(check_router_inputs=False)
+        _, first = self.checked_forward(7)
+        _, second = self.checked_forward(3, module=True)
+        grad = self.checked_backward(second, torch.randn(8, 3))
+        self.checked_backward(first, grad)
+
     def test_legacy_reservation_keywords_and_profile_default(self):
         self.assertEqual([len(slot.h) for slot in self.start_proxy().slots], [96, 96, 96])
         pool = self.start_proxy(num_moe_layers=2, saved_row_capacity_factor=0.125)

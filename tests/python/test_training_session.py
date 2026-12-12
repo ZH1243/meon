@@ -154,6 +154,29 @@ class ConfigurationTests(unittest.TestCase):
                     self.assertEqual("--rdma_return_tail_nvtx_enabled=true" in native, args.trace_return_tail)
                     self.assertFalse(any("prebind" in arg for arg in native))
 
+    def test_router_input_checks_default_on_and_follow_profile_and_worker_overrides(self):
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, env), \
+                patch("meon.config.data_root", return_value=Path(tmp)):
+            profiles = Path(tmp) / "config"
+            profiles.mkdir()
+            for name in ("two_node_torchrun.args", "h800_training.args"):
+                (profiles / name).write_text((ROOT / "config" / name).read_text())
+            for backward in (False, True):
+                args, native, _ = resolve_config([], {}, enable_backward=backward)
+                self.assertTrue(args.check_router_inputs)
+                for options, overrides in ((["--no-check-router-inputs"], {}), ([], {"check_router_inputs": False})):
+                    args, other, _ = resolve_config(options, overrides, enable_backward=backward)
+                    self.assertFalse(args.check_router_inputs)
+                    self.assertEqual(other, native)
+            with (profiles / "h800_training.args").open("a") as profile:
+                profile.write("--no-check-router-inputs\n")
+            self.assertFalse(resolve_config([], {})[0].check_router_inputs)
+            self.assertTrue(resolve_config(["--check-router-inputs"], {})[0].check_router_inputs)
+            self.assertTrue(resolve_config([], {"check_router_inputs": True})[0].check_router_inputs)
+            with self.assertRaisesRegex(TypeError, "check_router_inputs requires a boolean"):
+                meon.initialize_proxy(check_router_inputs="false")
+
     def test_defer_iteration_completion_is_opt_in_and_worker_only(self):
         flag = "--defer-iteration-completion"
         common = ["--inter-node-combine-per-group", "--down-output-reset=end-of-iteration"]
@@ -304,12 +327,16 @@ class SessionTests(unittest.TestCase):
         self.addCleanup(self.ep.close)
 
     def test_lifetime_retry_and_early_close(self):
-        bad = self.ids.clone()
-        bad[0, -1] = 0
-        with self.assertRaisesRegex(ValueError, "distinct"):
-            self.ep.forward_pass(self.x, bad, self.s, self.w1, self.w2)
-        with self.assertRaisesRegex(ValueError, "finite"):
-            self.ep.forward_pass(self.x, self.ids, self.s * float("nan"), self.w1, self.w2)
+        for invalid_id in (0, -1, 128):
+            bad = self.ids.clone()
+            bad[0, -1] = invalid_id
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                self.ep.forward_pass(self.x, bad, self.s, self.w1, self.w2)
+        for invalid_score in (float("nan"), float("inf"), -1.0):
+            bad = self.s.clone()
+            bad[0, -1] = invalid_score
+            with self.assertRaisesRegex(ValueError, "finite"):
+                self.ep.forward_pass(self.x, self.ids, bad, self.w1, self.w2)
         out, ctx = meon.forward_pass(self.ep, self.x, self.ids, self.s, self.w1, self.w2)
         torch.testing.assert_close(self.meta.r, self.ids.int())
         torch.testing.assert_close(self.meta.session.weights[0], self.s)

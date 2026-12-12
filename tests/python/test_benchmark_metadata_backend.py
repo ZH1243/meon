@@ -20,6 +20,7 @@ class ProviderTests(unittest.TestCase):
         p.aborted = False
         p.native_forwarding_submit = None
         p.next_iteration = 0
+        p.agreed_forward = None
         p._pending_retirement = None
         p.weighted = False
         p.direct_weights = False
@@ -57,11 +58,16 @@ class ProviderTests(unittest.TestCase):
                 self.check_capture(weighted=True, caller_inputs=True, score_slots=True,
                                    score_payload=payload, score_exchange=exchange)
         self.check_capture(weighted=True, caller_inputs=True, score_slots=False, score_payload=True, score_exchange=True)
+        for backward in (False, True):
+            self.check_capture(weighted=True, caller_inputs=True, score_slots=backward,
+                               score_payload=True, score_exchange=True, reuse_after_agreement=True)
 
-    def check_capture(self, weighted, caller_inputs=False, score_slots=False, score_payload=False, score_exchange=False):
+    def check_capture(self, weighted, caller_inputs=False, score_slots=False, score_payload=False, score_exchange=False,
+                      reuse_after_agreement=False):
         p = self.provider()
         p.weighted = weighted
         p.caller_inputs = caller_inputs
+        p.reuse_after_agreement = reuse_after_agreement
         p.score_slots = score_slots
         p.node, p.local, p.rank = 1, 3, 11
         p.torch, p.session, p.device_buffers = MagicMock(), MagicMock(), MagicMock()
@@ -95,7 +101,7 @@ class ProviderTests(unittest.TestCase):
                       else p.session.lib.rme2_benchmark_route_views)
         cute_metadata.LocalStagingPlan.assert_called_once_with(
             p.plan, source, destination, node_rank=1)
-        p.session.capture_metadata.assert_called_once_with(p.plan, p.stream, launch_barrier=True)
+        p.session.capture_metadata.assert_called_once_with(p.plan, p.stream, launch_barrier=not reuse_after_agreement)
         p.session.lib.rme2_enable_source_snapshot.assert_called_once_with(p.session.handle, p.r.data_ptr())
         p.session.capture_staging.assert_called_once_with(p.staging, p.stream)
         if caller_inputs:
@@ -162,6 +168,66 @@ class ProviderTests(unittest.TestCase):
                     p._capture_and_negotiate_reuse(True)
                 p._all.assert_called_once_with("rank 2: RuntimeError: capture failed" if local_failure else None)
                 self.assertIsNone(p.exchange_metadata_reuse)
+
+    def test_reuse_by_call_agreement_is_unanimous_before_graph_capture(self):
+        for caller, enabled, symbol, peer_level in itertools.product((False, True), (False, True),
+                                                                     (False, True), (4, 5)):
+            with self.subTest(caller=caller, enabled=enabled, symbol=symbol, peer=peer_level):
+                p = self.provider()
+                p.caller_inputs = caller
+                p.session, p.library = MagicMock(), MagicMock()
+                p.install_device_indices = p.install_before_staging = MagicMock()
+                if not symbol:
+                    del p.library.rdma_proxy_check_benchmark_metadata_ready
+                local_level = 5 if caller and enabled and symbol else 4
+                expected = min(local_level, peer_level) == 5
+                p._all = MagicMock(side_effect=lambda value: [value] * 15 + [peer_level if value else value])
+                self.assertTrue(p._enable_device_indices(enabled))
+                p._all.assert_any_call(local_level)
+                self.assertEqual(p.reuse_after_agreement, expected)
+                self.assertTrue(p.uniform_iterations_supported)
+                p._capture = MagicMock()
+                def query(handle, available):
+                    available._obj.value = 1
+                    return 0
+                p.library.rdma_proxy_benchmark_metadata_reuse_available.side_effect = query
+                p._capture_and_negotiate_reuse(enabled)
+                self.assertEqual(p.exchange_metadata_reuse is not None, enabled and not expected)
+                self.assertEqual(p._all.call_count, 3)  # Level, slot setup and capture.
+
+    def test_agreement_admits_exactly_one_matching_graph_and_requires_retirement(self):
+        p = self.provider()
+        p.caller_inputs = p.first_compute_reserved = p.uniform_iterations = p.reuse_after_agreement = True
+        p.plan, p.stream, p.session = object(), MagicMock(), MagicMock()
+        p.library = SimpleNamespace(rdma_proxy_get_routing_extents=MagicMock(return_value=0))
+        p.device_indices = backend.BenchmarkDeviceIndices()
+        p.wait_metadata = p.install_before_staging = p.complete_staging = MagicMock(return_value=0)
+        p._collect_route_views = lambda i: (backend.BenchmarkRouting(), backend.BenchmarkHostRoute())
+        p._install = MagicMock()
+        p._check_metadata_ready = MagicMock(return_value=0)
+        p.retire_routing = MagicMock(return_value=0)
+        p._barrier = p.exchange_metadata_reuse = MagicMock(side_effect=AssertionError("extra reuse barrier"))
+        for i in range(3):
+            p.check_forward_ready(i)
+            p._check_metadata_ready.assert_called_with(p.handle, i)
+            for wrong in (None, i - 1):
+                p.agreed_forward = wrong
+                with self.assertRaisesRegex(RuntimeError, "requires call agreement"):
+                    p.prepare(i)
+            self.assertEqual(p.session.submit.call_count, i)
+            p.agreed_forward = i
+            p.prepare(i, split_staging_wait=i != 1)
+            self.assertIsNone(p.agreed_forward)
+            p.session.submit.assert_called_with(i + 1, p.plan, p.stream)
+            self.assertEqual(p.last_stats["reuse_barrier"], "call_agreement")
+            self.assertEqual(p.last_stats["reuse_barrier_ns"], 0)
+            self.assertEqual(p.last_stats["metadata_before_staging"], i != 1)
+            with self.assertRaisesRegex(RuntimeError, "retire the completed"):
+                p.check_forward_ready(i + 1)
+            p.retire_completed(i)
+        self.assertEqual(p.session.submit.call_count, 3)
+        self.assertEqual(p.retire_routing.call_count, 3)
+        self.assertEqual(p.session.wait_stats.call_count, 2)
 
     def test_compute_reservation_accepts_publication_votes_and_propagates_oom(self):
         p = self.provider()

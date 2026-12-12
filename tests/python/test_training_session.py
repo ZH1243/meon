@@ -415,6 +415,17 @@ class SessionTests(unittest.TestCase):
         self.meta._all.assert_not_called()
         self.assertEqual(self.closed, [True])
 
+    def test_unexplained_native_rejection_cannot_authorize_metadata(self):
+        self.ep._control.native = Mock()
+        self.ep._control._vote = Mock(return_value=DIAGNOSE)
+        self.meta.reuse_after_agreement = True
+        self.meta.check_forward_ready = Mock()
+        self.meta.agreed_forward = None
+        with self.assertRaisesRegex(RuntimeError, "native call agreement rejected"):
+            self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
+        self.assertIsNone(self.meta.agreed_forward)
+        self.assertIsNone(self.ep._engine)
+
     def test_forward_only_between_saved_forward_and_backward(self):
         _, ctx = self.ep.forward_pass(self.x, self.ids, self.s, self.w1, self.w2)
         output, empty = meon.forward_pass(self.ep, self.x + 1, self.ids + 1, self.s, self.w1, self.w2,

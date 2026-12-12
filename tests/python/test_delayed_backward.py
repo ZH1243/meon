@@ -736,7 +736,15 @@ class SavedBufferTests(unittest.TestCase):
             return result
 
         self.meta._all = votes
+        self.meta.reuse_after_agreement = True
+        self.meta.agreed_forward = None
+        self.meta.check_forward_ready = Mock()
         self.start_proxy(enable_backward=False)
+        if rank == 1:
+            self.meta.check_forward_ready.side_effect = RuntimeError("previous route still borrowed")
+        with self.assertRaisesRegex(ValueError, "previous route still borrowed"):
+            self.checked_forward(4)
+        self.meta.check_forward_ready.side_effect = None
         with self.assertRaisesRegex(RuntimeError, "different meon calls"):
             if rank == 0:
                 self.ep.backward_pass(None, None)
@@ -744,14 +752,18 @@ class SavedBufferTests(unittest.TestCase):
                 self.checked_forward(4)
         with self.assertRaisesRegex(RuntimeError, "save_for_backward=True"):
             self.checked_forward(4, save=(rank == 0))
-        for rows in (5, 0, 7):
+        self.assertIsNone(self.meta.agreed_forward)
+        for iteration, rows in enumerate((5, 0, 7)):
             self.checked_forward(rows)
+            self.assertEqual(self.meta.agreed_forward, iteration)
+            self.meta.agreed_forward = None
         if rank == 0:
             self.ep.close()
         else:
             with self.assertRaisesRegex(RuntimeError, "peer closed"):
                 self.checked_forward(3)
         self.assertIsNone(self.ep._engine)
+        self.assertIsNone(self.meta.agreed_forward)
 
     def test_three_outstanding_reuse_all_buffers_across_steps(self):
         pool = self.start_proxy(3, 0.08, num_forward_calls=6)  # ceil(0.08 * 8 * 8) = 6

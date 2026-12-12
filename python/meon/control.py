@@ -73,6 +73,9 @@ class TrainingControl:
                 if decision != DIAGNOSE:
                     return decision == CLOSE_ALL, ()
             votes = self.metadata._all((phase, operation, error))
+            if self.native is not None and all(vote == (phase, operation, None) for vote in votes):
+                # DIAGNOSE cannot authorize a graph even if Python sees no mismatch.
+                raise RuntimeError("native call agreement rejected a call without a reported error")
             return any(submitted == "close" for submitted, _, _ in votes), votes
 
     def complete_forward(self, iteration, save, complete, *, join_after_save=None):

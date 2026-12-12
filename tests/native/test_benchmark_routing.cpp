@@ -1270,6 +1270,10 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
     std::function<void()> check_previous_peer_tables;
     const int forwards = delayed ? 6 : 3;
     for (int epoch = 0; epoch < forwards; ++epoch) {
+        if (first_reserved) {
+            // Caller admission also runs after intervening saved backwards.
+            for (auto& rank : ranks) rank.proxy->check_benchmark_metadata_ready(epoch);
+        }
         std::atomic<int> finished_consumers{0};
         const bool hold_first_gather = first_reserved && epoch == 0;
         if (hold_first_gather) ranks.back().staging_event.ready.store(false);
@@ -1472,6 +1476,8 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                     continue;
                 }
                 expect_error([&] { rank.proxy->retire_borrowed_benchmark_routing(epoch - 1); });
+                if (epoch + 1 < forwards)
+                    expect_error([&] { rank.proxy->check_benchmark_metadata_ready(epoch + 1); });
                 rank.proxy->retire_borrowed_benchmark_routing(epoch);
                 expect_error([&] { rank.proxy->cancel_early_up(epoch); });
                 expect_error([&] { rank.proxy->retire_borrowed_benchmark_routing(epoch); });

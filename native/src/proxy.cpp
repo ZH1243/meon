@@ -875,9 +875,9 @@ void Proxy::exchange_benchmark_metadata_reuse(uint64_t iteration) {
     exchange_benchmark_metadata_ready(iteration);
 }
 
-void Proxy::exchange_benchmark_metadata_ready(uint64_t iteration) {
-    if (!benchmark_metadata_reuse_available())
-        throw std::runtime_error("benchmark metadata reuse requires a persistent peer channel");
+void Proxy::check_benchmark_metadata_ready(uint64_t iteration) const {
+    if (!config_.router_benchmark_metadata_enabled)
+        throw std::runtime_error("metadata readiness requires benchmark routing");
     const bool ready_to_install = routing_install_required(iteration) && !benchmark_expert_lists_borrowed_;
     if (iteration == 0) {
         if (!benchmark_compute_reserved_ || routing_iteration_ || !ready_to_install)
@@ -889,6 +889,12 @@ void Proxy::exchange_benchmark_metadata_ready(uint64_t iteration) {
         throw std::runtime_error("metadata readiness must precede local staging release");
     if (metadata_reuse_iteration_ == iteration)
         throw std::runtime_error("metadata reuse already exchanged for iteration " + std::to_string(iteration));
+}
+
+void Proxy::exchange_benchmark_metadata_ready(uint64_t iteration) {
+    if (!benchmark_metadata_reuse_available())
+        throw std::runtime_error("benchmark metadata reuse requires a persistent peer channel");
+    check_benchmark_metadata_ready(iteration);
     try {
         // The exchange worker supplies the eight-rank local gate before the
         // first graph write. Only the same-index TCP exchange belongs here.

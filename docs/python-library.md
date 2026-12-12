@@ -157,6 +157,14 @@ Backward releases the slot after its readers finish. An oversized route grows on
 
 The explicit API accepts a worker argument list, a mapping, a node JSON path and keyword overrides. For example, `initialize_proxy(num_tokens=1024, token_dimension=512, grouped_gemm_output_dimension=256)` runs a smaller layer. Command-line flags, paths and environment variables follow the worker's parsing rules. Arguments apply over the shared launch profile and the H800 overrides. Native options follow the worker's JSON and command-line precedence. Both modes require the weighted, pooled Hopper forward pipeline with inter-node combine. [Worker flags](features.md) · [Native options](native-configuration.md)
 
+### Metadata reuse at call agreement
+
+Rebuild `rdma_cpu_proxy_shared` and update the Python package on both hosts. With the default H800 profile, rank 0 prints `meon metadata_reuse=call_agreement` when all 16 ranks support this optimization. It applies from forward 0 in training and forward-only sessions, with or without deferred completion.
+
+Before voting, each rank joins pending completion and checks that its previous route has retired. Successful native or Gloo call agreement lets each rank submit that forward without a second TCP handshake or an eight-rank graph launch barrier. The local metadata stream synchronization and the wait for completed IPC writes before RDMA remain. A rejected forward launches no graph and can be retried. [Ordering and buffer lifetimes](architecture.md#processes-storage-and-setup)
+
+If a worker or library lacks support, the session keeps the separate reuse check and local launch barrier. To force a separate Gloo reuse barrier and the local launch barrier, pass `--no-benchmark-peer-reuse` or `initialize_proxy(benchmark_peer_reuse=False)`. Selecting `MEON_TRAINING_CONTROL=gloo` only changes how ranks agree on the call.
+
 ## Run the example on both nodes
 
 Set `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. Set `MASTER_ADDR` to node 0's rendezvous address on both hosts and `PEER_HOST` to the other host's reachable proxy address on each. In both shells, run
@@ -554,6 +562,22 @@ For each steady forward on the same rank, locate the last compact clear, then `m
 
 Compare `meon/forward_pass` and `meon/backward_pass` return times with the end of capture and the last backward clear, respectively. With deferral on, `meon/control/forward_done` and backward's `meon/control/iteration_done` run on the coordinator and may extend beyond those calls. The next call's `meon/control/join_pending` range measures any remaining wait before staging or agreement. Compare the slowest rank's `meon/training/step` durations and total time from the first step's start through the last step's end across all 16 ranks. The final B1 includes the drain and automatic teardown.
 
+### Check metadata reuse on H800
+
+On both nodes, use the `launch` and `training` arrays from the [saved-forward check](#check-saved-forward-overlap-on-h800). Compare the explicit Gloo fallback and the default using separate numerical and unchecked timing runs.
+
+```bash
+for flag in --no-benchmark-peer-reuse --benchmark-peer-reuse; do
+    args=("${training[@]}" --defer-iteration-completion --no-check-router-inputs "$flag")
+    "${launch[@]}" "${args[@]}" --check --num_iterations=3 --num_tokens=1024 \
+        --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
+    nsys profile --trace=cuda,nvtx --sample=none -o "meon${flag}-node${NODE_RANK}" \
+        "${launch[@]}" "${args[@]}" --num_iterations=5 --trace-up-launch || exit 1
+done
+```
+
+With `reuse_barrier=call_agreement`, both `reuse_barrier_us` and `metadata_launch_barrier_us` should be zero. Measure the gap from the end of `meon/control/call_agreement` to the first metadata graph kernel and the slowest rank's total time through the final drain. For a comparison with the previous TCP marker protocol, repeat the default run with the previous native library on both hosts and verify `reuse_barrier=peer_tcp`.
+
 ### Compare router input checks on H800
 
 On both nodes, reuse the `launch` and `training` arrays above. Run the dense reference separately from the full-size profile.
@@ -612,6 +636,33 @@ done
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
 ## Verification
+
+### Metadata reuse at call agreement on the Mac
+
+The Debug mock and CPU tests ran on an Apple M1 Max with 10 CPU cores and 32 GB RAM, arm64 macOS 15.6.1, Python 3.9.12 and PyTorch 1.13.1. Native CTest passed 49 cases and skipped eight CUDA cases. The 16-rank control test passed ten repeated runs with a late rank on alternating nodes. Python discovery passed 282 cases and skipped 18. The two-process Gloo test passed separately, including a readiness failure on one rank, retry and peer close. The GPU metadata exchange host suite passed 11 CTests and 27 Python tests. [Two-node H800 correctness and latency measurements](#check-metadata-reuse-on-h800) remain outstanding.
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/mock -R '^test_iteration_control$' --repeat until-fail:10 --output-on-failure
+PYTHONPATH=tests/python "$py" -B -m unittest -q test_benchmark_metadata_backend \
+    test_training_session test_benchmark_routing_worker test_delayed_backward
+"$py" -B -m unittest discover -s tests/python -q
+cmake -S benchmarks/router_metadata_exchange2 -B build/exchange-host \
+    -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+RME2_REFERENCE_BIN="$PWD/build/exchange-host/test_metadata_view" \
+    RME2_ABI_BIN="$PWD/build/exchange-host/test_native_abi" \
+    "$py" -B -m unittest discover -s benchmarks/router_metadata_exchange2 -q
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python torchrun --master_addr=127.0.0.1 \
+    --master_port=29970 --nnodes=1 --nproc_per_node=2 --rdzv_conf=timeout=15 --module unittest -q \
+    test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+```
 
 ### Router input checks on the Mac
 

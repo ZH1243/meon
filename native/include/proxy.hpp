@@ -55,6 +55,7 @@ public:
     void complete_benchmark_staging(uint64_t iteration);
     void retire_borrowed_benchmark_routing(uint64_t iteration);
     bool benchmark_metadata_reuse_available() const;
+    void check_benchmark_metadata_ready(uint64_t iteration) const;
     void exchange_benchmark_metadata_reuse(uint64_t iteration);
     void exchange_benchmark_metadata_ready(uint64_t iteration);
     void run();

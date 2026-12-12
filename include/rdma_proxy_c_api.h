@@ -472,6 +472,12 @@ RDMA_PROXY_C_API int rdma_proxy_exchange_benchmark_metadata_reuse(RdmaProxyHandl
  * staging or graph work. Retire the route after its last forward, backward
  * and external readers complete, before any rank can reuse its storage. */
 RDMA_PROXY_C_API int rdma_proxy_exchange_benchmark_metadata_ready(RdmaProxyHandle* handle, uint64_t iteration);
+/* Local, read-only readiness check for callers using collective call agreement.
+ * After retiring this rank's previous readers, include any failure in the
+ * all-rank vote for this forward. Only unanimous success for the same iteration
+ * permits submission without the peer marker and local graph launch barrier.
+ * A rejected vote consumes no iteration. Agree on this protocol before capture. */
+RDMA_PROXY_C_API int rdma_proxy_check_benchmark_metadata_ready(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_get_routing_extents(
     RdmaProxyHandle* handle, uint64_t* indices_per_source, uint64_t* table_rows);
 

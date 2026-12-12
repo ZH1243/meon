@@ -154,6 +154,7 @@ class BenchmarkMetadataBackend:
     uniform_iterations_supported = False
     uniform_iterations = False
     caller_inputs = False
+    reuse_after_agreement = False
     score_slots = False
     has_score_slot_views = False
 
@@ -174,6 +175,7 @@ class BenchmarkMetadataBackend:
         self.failed = False
         self.aborted = False
         self.next_iteration = 0
+        self.agreed_forward = None
         self._pending_retirement = None
         self.source_snapshot_view = None
         self.batched_route_view = None
@@ -352,7 +354,7 @@ class BenchmarkMetadataBackend:
 
         self._setup_step("creating node metadata control", lambda: create() if self.local == 0 else None)
         self._setup_step("joining node metadata control", lambda: create() if self.local != 0 else None)
-        direct_indices = self._enable_device_indices()
+        direct_indices = self._enable_device_indices(peer_reuse)
         descriptor = self._setup_step("registering metadata arenas", lambda: self.session.rdma_init(
             os.fsdecode(c.rdma_device_name), c.rdma_port, c.gid_index))
         peers = self._all(descriptor)
@@ -374,8 +376,8 @@ class BenchmarkMetadataBackend:
         query = getattr(self.library, "rdma_proxy_benchmark_metadata_reuse_available", None)
 
         def capture():
-            self._capture()  # Includes the eight-rank graph launch barrier.
-            if peer_reuse and query is not None and exchange is not None:
+            self._capture()
+            if peer_reuse and not self.reuse_after_agreement and query is not None and exchange is not None:
                 query.argtypes, query.restype = [C.c_void_p, C.POINTER(C.c_int32)], C.c_int
                 available = C.c_int32()
                 self._check(query(self.handle, C.byref(available)), "querying metadata reuse channel")
@@ -392,7 +394,7 @@ class BenchmarkMetadataBackend:
             exchange.argtypes, exchange.restype = [C.c_void_p, C.c_uint64], C.c_int
             self.exchange_metadata_reuse = exchange
 
-    def _enable_device_indices(self):
+    def _enable_device_indices(self, peer_reuse=True):
         # Peers must agree on their RDMA destinations before registering the arenas.
         capable = (self.install_device_indices is not None and self.session.supports_device_indices()
                    and hasattr(self.session.lib, "rme2_enable_source_snapshot")
@@ -407,7 +409,7 @@ class BenchmarkMetadataBackend:
                 if size() == C.sizeof(BenchmarkDeviceWeights):
                     level = 2
         # Level 3 reserves the first route but still uses Gloo for its metadata.
-        # Only level 4 peers can enter the extra setup vote and use a marker at zero.
+        # Level 4 and above support the extra setup vote and a marker at zero.
         first = getattr(self.session.lib, "rme2_supports_initial_local_forwarding", None)
         if (level == (2 if self.weighted else 1) and self.install_before_staging is not None
                 and getattr(self.library, "rdma_proxy_reserve_benchmark_compute", None) is not None
@@ -417,11 +419,21 @@ class BenchmarkMetadataBackend:
                 level = 3
                 if getattr(self.library, "rdma_proxy_exchange_benchmark_metadata_ready", None) is not None:
                     level = 4
+        # Graph capture fixes the launch barrier. Negotiate its removal in the
+        # existing pre-capture vote so a legacy rank keeps both gates everywhere.
+        if (level == 4 and self.caller_inputs and peer_reuse
+                and getattr(self.library, "rdma_proxy_check_benchmark_metadata_ready", None) is not None):
+            level = 5
         shared_level = min(self._all(level))
         if not shared_level:
             return False
         self.first_compute_supported = shared_level >= 3
         self.uniform_iterations_supported = shared_level >= 4
+        self.reuse_after_agreement = shared_level >= 5
+        if self.reuse_after_agreement:
+            check_ready = self.library.rdma_proxy_check_benchmark_metadata_ready
+            check_ready.argtypes, check_ready.restype = [C.c_void_p, C.c_uint64], C.c_int
+            self._check_metadata_ready = check_ready
         self.direct_weights = self.weighted and shared_level >= 2
         enable = self.session.enable_device_indices_and_weights if self.direct_weights else self.session.enable_device_indices
         self._setup_step("enabling exchange device indices", enable)
@@ -585,7 +597,7 @@ class BenchmarkMetadataBackend:
             self.plan.launch(self.stream)
             self.staging.launch(self.stream)
             self.stream.synchronize()
-            self.session.capture_metadata(self.plan, self.stream, launch_barrier=True)
+            self.session.capture_metadata(self.plan, self.stream, launch_barrier=not self.reuse_after_agreement)
             self.session.capture_staging(self.staging, self.stream)
 
     def _generate(self, iteration):
@@ -644,13 +656,25 @@ class BenchmarkMetadataBackend:
         snapshot = self._last_stats
         return snapshot.report if isinstance(snapshot, _PreparationStats) else snapshot
 
-    def prepare(self, iteration, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
-                split_staging_wait=False, on_metadata_installed=None):
-        """Optionally install metadata before staging completes and expose extents to an early binder."""
+    def _check_next_iteration(self, iteration):
         if self.closed or self.failed or iteration != self.next_iteration:
             raise RuntimeError("benchmark metadata requires an active session and consecutive iterations")
         if (self.uniform_iterations or self.caller_inputs) and self._pending_retirement is not None:
             raise RuntimeError("retire the completed benchmark route before generating its successor")
+
+    def check_forward_ready(self, iteration):
+        """Check local readers before voting. A rejected vote can retry the same iteration."""
+        self._check_next_iteration(iteration)
+        self._check(self._check_metadata_ready(self.handle, iteration), "checking metadata reuse before call agreement")
+
+    def prepare(self, iteration, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
+                split_staging_wait=False, on_metadata_installed=None):
+        """Optionally install metadata before staging completes and expose extents to an early binder."""
+        self._check_next_iteration(iteration)
+        if self.reuse_after_agreement:
+            if self.agreed_forward != iteration:
+                raise RuntimeError("metadata submission requires call agreement for this forward")
+            self.agreed_forward = None
         split = split_staging_wait or on_metadata_installed is not None
         if split and not ((iteration or self.first_compute_reserved) and compute_extents and self.supports_metadata_before_staging):
             raise RuntimeError("early metadata requires a refreshed or pre-reserved direct route and compute extents")
@@ -669,12 +693,18 @@ class BenchmarkMetadataBackend:
                 self._check(self.retire_routing(self.handle, iteration - 1),
                             "retiring the previous benchmark routing")
                 reuse_start = time.perf_counter_ns()
-            use_peer_reuse = (self.uniform_iterations or iteration > 0) and self.exchange_metadata_reuse is not None
-            if use_peer_reuse:
-                self._check(self.exchange_metadata_reuse(self.handle, iteration), "exchanging metadata reuse marker")
+            if self.reuse_after_agreement:
+                # Every rank validated retirement before admitting this forward.
+                reuse_barrier = "call_agreement"
+                exchange_start = reuse_start
             else:
-                self._barrier()
-            exchange_start = time.perf_counter_ns()
+                if (self.uniform_iterations or iteration > 0) and self.exchange_metadata_reuse is not None:
+                    reuse_barrier = "peer_tcp"
+                    self._check(self.exchange_metadata_reuse(self.handle, iteration), "exchanging metadata reuse marker")
+                else:
+                    reuse_barrier = "gloo"
+                    self._barrier()
+                exchange_start = time.perf_counter_ns()
             (native_submit or self.session.submit)(iteration + 1, self.plan, self.stream)
             if on_exchange_submitted is not None:
                 on_exchange_submitted()
@@ -740,7 +770,7 @@ class BenchmarkMetadataBackend:
                 split, counters, batched_views=self.batched_route_view is not None,
                 source_snapshot=has_source_snapshot, borrowed_source=has_source_snapshot and self.borrow_source_route,
                 device_indices=self.device_indices is not None, weight_storage=weight_storage,
-                forwarding_handoff=forwarding_handoff, reuse_barrier="peer_tcp" if use_peer_reuse else "gloo")
+                forwarding_handoff=forwarding_handoff, reuse_barrier=reuse_barrier)
             self._last_stats = snapshot if split else snapshot.report
             if self.uniform_iterations or self.caller_inputs:
                 self._pending_retirement = iteration

@@ -313,6 +313,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         class Provider:
             has_score_slot_views = bool(training_driver and weighted_routes and has_reservation_api)
             supports_metadata_before_staging = metadata_before_staging
+            reuse_after_agreement = proxy is not None and benchmark_peer_reuse
+            agreed_forward = None
             uniform_iterations = False
             config = SimpleNamespace(num_tokens=8192)
             _all = staticmethod(lambda value: [value] * 16)
@@ -336,6 +338,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
             def retire_completed(self, epoch):
                 events.append(("retire", epoch))
+
+            def check_forward_ready(self, epoch):
+                test.assertIsNone(self.agreed_forward)
+                if epoch:
+                    test.assertIn(("retire", epoch - 1), events)
+                events.append(("check-reuse", epoch))
 
             def __init__(self, lib, handle, torch, device_buffers, *, concurrent_compute, weighted):
                 self.handle = handle
@@ -364,6 +372,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
                         split_staging_wait=False, on_metadata_installed=None):
                 nonlocal epoch_installed, native_state
+                if self.reuse_after_agreement:
+                    test.assertEqual(self.agreed_forward, epoch)
+                    self.agreed_forward = None
                 test.assertIs(current_stream(0), setup_stream)
                 epoch_installed = epoch
                 test.assertEqual(compute_extents, compute)
@@ -1142,6 +1153,34 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 down_factory=lambda events: self.down_factory(events, wait_clear=wait_clear),
                 training_driver=drive, proxy=ep, native_training_control=native, combine_per_group=True, backward=backward,
                 prebind_combine_output=True, defer_completion=defer, **kwargs)
+
+    def test_only_accepted_forward_can_reuse_metadata(self):
+        def scenario(ep, forward, events):
+            meta = ep._metadata
+            with patch.object(meta, "check_forward_ready", side_effect=RuntimeError("live route")):
+                with self.assertRaisesRegex(ValueError, "live route"):
+                    forward(0)
+            self.assertIsNone(meta.agreed_forward)
+            self.assertNotIn(("exchange-submitted", 0), events)
+            if ep._control.native is not None:
+                self.assertTrue(next(e for e in events if e[0] == "call-vote")[-1])
+            else:
+                with patch.object(meta, "_all", side_effect=lambda v: [v, (*v[:2], "late peer")]):
+                    with self.assertRaisesRegex(ValueError, "late peer"):
+                        forward(0)
+                self.assertIsNone(meta.agreed_forward)
+                self.assertNotIn(("exchange-submitted", 0), events)
+            forward(0)
+            forward(1)  # Empty expert rank.
+            ep.close()
+            for i in (0, 1):
+                self.assertEqual(events.count(("exchange-submitted", i)), 1)
+                self.assertLess(events.index(("check-reuse", i)), events.index(("exchange-submitted", i)))
+            self.assertIsNone(meta.agreed_forward)
+
+        for native in (False, True):
+            with self.subTest(native=native):
+                self.run_forward_session(scenario, native=native)
 
     def test_deferred_training_returns_ready_tensors_and_joins_before_next_call(self):
         # Hold both transport and the actual native barriers across API returns.

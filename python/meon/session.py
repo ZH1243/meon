@@ -152,8 +152,6 @@ class Proxy:
         return _aligned_contiguous(w1.mT).mT, _aligned_contiguous(w2)
 
     def _stage_forward(self, x, expert_ids, scores, w1, w2):
-        if self._iteration >= self.num_forward_calls:
-            raise RuntimeError("all configured forwards have completed")
         torch, metadata = self._torch, self._metadata
         self._check_tensor("x", x, self._send.shape, (self.dtype,))
         self._check_tensor("expert_ids", expert_ids, metadata.r.shape, (torch.int32, torch.int64))
@@ -188,7 +186,7 @@ class Proxy:
         return grad_output, outputs
 
     def _agree(self, phase, prepare):
-        # Fail before any rank enters a peer marker or the graph's eight-rank barrier.
+        # No rank may submit metadata before all ranks have joined the previous call.
         if self._engine is None:
             raise RuntimeError("proxy is closed" if self.enable_backward else
                                "forward-only proxy is closed (enable_backward=False)")
@@ -273,12 +271,20 @@ class Proxy:
                                  "Use forward_pass on a forward-only proxy.")
             if not can_backward:
                 raise ValueError("moe requires autograd enabled and a differentiable input on every rank")
+            if self._iteration >= self.num_forward_calls:
+                raise RuntimeError("all configured forwards have completed")
+            if reuse_after_agreement:
+                self._metadata.check_forward_ready(self._iteration)
             return self._stage_forward(x, expert_ids, scores, w1, w2)
 
         torch = self._torch
         with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
+            reuse_after_agreement = getattr(self._metadata, "reuse_after_agreement", False)
             vote_save = save_for_backward if isinstance(save_for_backward, bool) else None
             inputs = self._agree(("forward", self._iteration, vote_save), prepare)
+            if reuse_after_agreement:
+                # Only an accepted forward authorizes one graph submission.
+                self._metadata.agreed_forward = self._iteration
             with torch.autocast("cuda", enabled=False):
                 output, saved = self._resume(worker.ForwardCall(*inputs, save_for_backward))
             ctx = None

@@ -158,7 +158,7 @@ void check_legacy_peer(int updated_rank, uint16_t port) {
     legacy_peer.get();
 }
 
-void check_metadata_launch_with_late_peer(uint16_t port) {
+void check_metadata_launch_with_late_peer(uint16_t port, bool call_agreement) {
     constexpr int gpus = 8, world = 2 * gpus;
     std::array<std::unique_ptr<Proxy>, world> ranks;
     std::array<std::atomic<uint64_t>, world> launch_arrivals;
@@ -167,8 +167,11 @@ void check_metadata_launch_with_late_peer(uint16_t port) {
         config.num_gpus_per_node = gpus;
         config.local_gpu_index = rank % gpus;
         config.router_dynamic_routing_enabled = config.router_benchmark_metadata_enabled = true;
+        config.router_call_agreement_enabled = call_agreement;
+        config.local_iteration_sync_run_id = "metadata-votes-" + std::to_string(port);
         config.num_iterations = 3;
         ranks[rank] = std::make_unique<Proxy>(config);
+        if (call_agreement) Access::map_local(*ranks[rank]);
         launch_arrivals[rank].store(0);
     }
     for (int gpu = 0; gpu < gpus; ++gpu) negotiate(*ranks[gpu], *ranks[gpus + gpu]);
@@ -186,12 +189,23 @@ void check_metadata_launch_with_late_peer(uint16_t port) {
             Access::before_metadata(proxy, iteration);
             if (iteration == 0) {
                 bool rejected = false;
-                try { proxy.exchange_benchmark_metadata_ready(0); }
-                catch (const std::runtime_error& e) {
+                try {
+                    if (call_agreement) proxy.check_benchmark_metadata_ready(0);
+                    else proxy.exchange_benchmark_metadata_ready(0);
+                } catch (const std::runtime_error& e) {
                     rejected = std::string(e.what()).find("reserved compute") != std::string::npos;
                 }
                 require(rejected, "accepted first metadata marker without compute reservation");
                 Access::reserve_first(proxy);
+            }
+            if (call_agreement) {
+                // No metadata marker or launch barrier. A single late reader
+                // on either node must still hold every graph until it votes.
+                proxy.check_benchmark_metadata_ready(iteration);
+                launch_arrivals[rank].store(sequence);
+                require(proxy.training_vote(RDMA_PROXY_TRAINING_FORWARD, iteration, iteration, false) ==
+                            RDMA_PROXY_TRAINING_PROCEED, "metadata call agreement failed");
+                return;
             }
             proxy.exchange_benchmark_metadata_ready(iteration);
             // The metadata worker publishes this sequence before its graph can write.
@@ -202,9 +216,9 @@ void check_metadata_launch_with_late_peer(uint16_t port) {
         std::array<std::future<void>, world> launches;
         for (int rank = 0; rank < world; ++rank)
             if (rank != late) launches[rank] = std::async(std::launch::async, submit, rank);
-        // Allow the seven independent pairs to reach their local graph gates.
+        // With separate peer markers the late rank's peer cannot reach the local gate.
         for (int rank = 0; rank < world; ++rank)
-            if (rank % gpus != late % gpus)
+            if (call_agreement ? rank != late : rank % gpus != late % gpus)
                 while (launch_arrivals[rank].load() < sequence) pause();
         for (auto& launch : launches)
             if (launch.valid())
@@ -212,6 +226,7 @@ void check_metadata_launch_with_late_peer(uint16_t port) {
                         "a node launched metadata while the opposite node still held a route");
         submit(late);
         for (auto& launch : launches) if (launch.valid()) launch.get();
+        if (call_agreement) continue;
         bool duplicate = false;
         try { ranks.front()->exchange_benchmark_metadata_ready(iteration); }
         catch (const std::runtime_error& e) { duplicate = std::string(e.what()).find("already exchanged") != std::string::npos; }
@@ -359,7 +374,8 @@ void check_invalid_marker(uint16_t port, const std::string& wrong) {
 void test_proxy_iteration_barrier(uint16_t port) {
     check_repeated_barriers(port);
     check_backward_barrier(port);
-    check_metadata_launch_with_late_peer(port);
+    check_metadata_launch_with_late_peer(port, false);
+    check_metadata_launch_with_late_peer(port, true);
     check_vote_layout_compatibility(port, &ProxyConfig::router_delayed_backward_enabled);
     check_vote_layout_compatibility(port, &ProxyConfig::router_call_agreement_enabled);
     for (auto scenario : {VoteScenario::Save, VoteScenario::Disconnect, VoteScenario::Epoch,

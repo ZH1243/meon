@@ -2688,6 +2688,8 @@ def proxy_iterations(
             if node_rank == 0 and local_gpu_index == 0:
                 print("meon training_control=" + ("native_tcp_shm" if control.native is not None else "gloo"),
                       flush=True)
+                if getattr(benchmark_metadata, "reuse_after_agreement", False):
+                    print("meon metadata_reuse=call_agreement", flush=True)
         if dynamic:
             if (down_options.down_projection2 and down_options.cpu_scatter_preparation
                     and down_options.cpu_scatter_publication == "threaded"):
@@ -3721,8 +3723,8 @@ def worker_parser(parser_class=argparse.ArgumentParser):
     parser.add_argument("--benchmark-metadata-exchange", action=argparse.BooleanOptionalAction, default=None,
                         help="use the CuTe benchmark metadata exchange and staging backend for dynamic routing")
     parser.add_argument("--benchmark-peer-reuse", action=argparse.BooleanOptionalAction, default=True,
-                        help="use the persistent same-index TCP marker before metadata graph launches "
-                             "when available on every rank (disable to use Gloo)")
+                        help="use call agreement in supported Python sessions or the same-index TCP marker "
+                             "when available on every rank (disable for a separate Gloo reuse barrier)")
     parser.add_argument("--benchmark-native-forwarding", action=argparse.BooleanOptionalAction, default=True,
                         help="request local NVLink forwarding from the benchmark metadata exchange worker when supported")
     parser.add_argument("--benchmark-prepare-first-iteration", action=argparse.BooleanOptionalAction, default=True,

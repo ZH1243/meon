@@ -25,6 +25,33 @@ Call initialization, forward, backward and close in the same order on all 16 ran
 
 With the default `enable_backward=True` and internally allocated outputs, warmup borrows the first backward's gradient workspaces. A forward-only proxy creates a temporary pair of forward weights for warmup. In either mode, `initialize_proxy(warmup_weights=(w1, w2))` uses the supplied parameters for warmup. Every real forward binds the parameters passed to that call.
 
+### Selecting launch profiles
+
+`initialize_proxy()` loads two argument files in order. Use either keyword to replace one file, or supply both. Omitting a keyword or passing `None` keeps its bundled default.
+
+| Keyword | Bundled default |
+| --- | --- |
+| `base_args_file` | [two_node_torchrun.args](../config/two_node_torchrun.args) |
+| `training_args_file` | [h800_training.args](../config/h800_training.args) |
+
+For example, copy the bundled files to a local `profiles/` directory, customize them for your cluster, and select them on each rank.
+
+```python
+from pathlib import Path
+from meon import initialize_proxy
+
+with initialize_proxy(
+    base_args_file="profiles/two_node_torchrun.args",
+    training_args_file=Path("profiles/h800_training.args"),
+    num_forward_calls=3,
+) as ep:
+    ...
+```
+
+Each rank reads its own files before CUDA initialization. String and path-like arguments accept absolute paths or paths relative to the process working directory. For a bare filename missing there, Meon also checks its installed `config/` directory. A missing file raises `FileNotFoundError`. Use one argument per line, including a separate line for a value when the flag uses the two-argument form.
+
+The training file takes precedence over the base file. Worker arguments or a mapping in `config` apply next, followed by explicit worker keyword overrides. A path passed to `config` still selects the node JSON. Both modes read both profiles, and `enable_backward=False` still disables the backward pipeline after parsing the requested settings.
+
 ### Forward-only execution
 
 ```python

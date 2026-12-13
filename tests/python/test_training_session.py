@@ -24,6 +24,50 @@ except ImportError:
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_launch_profiles_can_be_replaced_independently(self):
+        env = dict(RANK="15", GROUP_RANK="1", LOCAL_RANK="7", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, env):
+            base, training = Path(tmp) / "fabric.args", Path(tmp) / "workload.args"
+            base.write_text((ROOT / "config/two_node_torchrun.args").read_text()
+                            + "\n--no-check-router-inputs\n--down-sm-count=119\n")
+            training.write_text((ROOT / "config/h800_training.args").read_text()
+                                + "\n--num_tokens=4096\n--down-sm-count=120\n")
+            for backward in (True, False):
+                for first, second, checks, sms, tokens in (
+                        (base, None, False, 124, 8192),
+                        (None, str(training), True, 120, 4096),
+                        (base, str(training), False, 120, 4096)):
+                    with self.subTest(base=first, training=second, backward=backward):
+                        args, native, _ = resolve_config(None, {}, enable_backward=backward,
+                                                         base_args_file=first, training_args_file=second)
+                        self.assertEqual((args.check_router_inputs, args.down_sm_count), (checks, sms))
+                        self.assertIs(args.benchmark_backward, backward)
+                        self.assertIn("node1_config.json", native[native.index("--config") + 1])
+                        flags = dict(arg[2:].split("=", 1) for arg in native if arg.startswith("--") and "=" in arg)
+                        self.assertEqual(flags["num_tokens"], str(tokens))
+                        self.assertFalse(any("args_file" in arg for arg in native))
+            args, _, _ = resolve_config(["--down-sm-count=121", "--check-router-inputs"], {"down_sm_count": 122},
+                                        base_args_file=base, training_args_file=training)
+            self.assertEqual((args.down_sm_count, args.check_router_inputs), (122, True))
+
+    def test_custom_profile_names_without_bundled_args(self):
+        from meon import _resources
+
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, env):
+            root = Path(tmp).resolve()
+            (root / "metadata").mkdir()
+            (root / "metadata/metadata_cute.py").touch()
+            (root / "config").mkdir()
+            for original, name in (("two_node_torchrun.args", "fabric.args"), ("h800_training.args", "workload.args")):
+                (root / "config" / name).write_text((ROOT / "config" / original).read_text())
+            with patch.object(_resources, "__file__", str(root / "python/meon/_resources.py")), \
+                    patch("meon.config.data_root", _resources.data_root.__wrapped__):
+                args, _, _ = resolve_config(None, {}, base_args_file="fabric.args", training_args_file="workload.args")
+                self.assertTrue(args.benchmark_backward)
+                with self.assertRaisesRegex(FileNotFoundError, "missing.args"):
+                    meon.initialize_proxy(base_args_file="fabric.args", training_args_file=root / "missing.args")
+
     def test_forward_call_budget_profiles_and_alias_precedence(self):
         env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
         with patch.dict(os.environ, env):

@@ -464,7 +464,7 @@ class Proxy:
 
 @_accept_saved_forward_aliases
 def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=True, warmup_weights=None,
-                     caller_allocated_outputs=False, **options):
+                     caller_allocated_outputs=False, base_args_file=None, training_args_file=None, **options):
     """Collectively initialize the H800 profile for training or forward-only execution.
 
     num_forward_calls limits successful forwards per rank. Omit it to inherit the
@@ -479,12 +479,16 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     defer_iteration_completion=True lets unchecked passes return after the local
     clear and any forward capture. By default calls wait for transport and retirement.
     The next operation, close(), or final automatic shutdown joins deferred work.
-    Worker arguments and mappings override the launch profiles. Worker options
-    passed as keywords override those settings.
+    base_args_file and training_args_file replace two_node_torchrun.args and
+    h800_training.args independently. Both modes load the base file first.
+    Relative paths use the working directory. Bare names also search Meon's
+    config directory. Worker arguments and mappings override the profiles,
+    followed by worker options passed as keywords.
     """
     if num_forward_calls is not None:
         options["num_forward_calls"] = num_forward_calls
-    args, native_args, rank = resolve_config(config, options, enable_backward=enable_backward)
+    args, native_args, rank = resolve_config(config, options, enable_backward=enable_backward,
+                                             base_args_file=base_args_file, training_args_file=training_args_file)
     device = int(rank["cuda_device_id"])
     torch = worker.import_torch_for_proxy(device)
     library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)

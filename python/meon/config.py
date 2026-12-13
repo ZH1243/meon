@@ -42,7 +42,16 @@ def _apply_options(argv, options, parser):
             argv.append(f"{name}={value}")
 
 
-def resolve_config(config, overrides, *, enable_backward=True):
+def _profile_args(directory, default, selected):
+    # Defaults always come from Meon. An explicit filename can also name a
+    # sibling of the bundled profiles when absent from the working directory.
+    path = directory / default if selected is None else Path(selected)
+    if len(path.parts) == 1 and not path.exists() and (directory / path).is_file():
+        path = directory / path
+    return path.read_text().splitlines()
+
+
+def resolve_config(config, overrides, *, enable_backward=True, base_args_file=None, training_args_file=None):
     root = Path(__file__).resolve().parents[2]
     data = data_root() / "config"
     local_size = worker.environment_integer("LOCAL_WORLD_SIZE")
@@ -62,8 +71,8 @@ def resolve_config(config, overrides, *, enable_backward=True):
         "--cuda-device-map=" + os.environ.get("CUDA_DEVICE_MAP", "0,1,2,3,4,5,6,7"),
         "--rdma-device-map=" + os.environ.get("RDMA_DEVICE_MAP", ",".join(
             f"mlx5_bond_{i}" for i in (1, 4, 3, 2, 7, 6, 8, 5))),
-        *(data / "two_node_torchrun.args").read_text().splitlines(),
-        *(data / "h800_training.args").read_text().splitlines(),
+        *_profile_args(data, "two_node_torchrun.args", base_args_file),
+        *_profile_args(data, "h800_training.args", training_args_file),
         "--gemm-arch=" + os.environ.get("RDMA_PROXY_GEMM_ARCH", "hopper"),
     ]
     for env, name in (("PEER_HOST", "peer_host"), ("RDMA_GID_INDEX", "gid_index"), ("RDMA_PORT", "rdma_port")):

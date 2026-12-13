@@ -721,6 +721,15 @@ This counts the reusable destinations only. Inputs such as router scores, parame
 
 **Late failures can leave partial updates.** If a pending send or completion fails, the next call or close reports the original pass and forward ID. Immediate SGD may already have changed parameters. Discard the failed step and restore consistent parameters on all ranks before restarting. Meon does not roll back optimizer writes. The final operation drains pending work before automatic shutdown.
 
+### Simulate work between forwards
+
+Add `--forward-sleep-ms=0.25` to either version-3 example to pause the calling CPU thread for a requested 0.25 ms between consecutive forwards. The default is zero. Fractional milliseconds are supported, and actual wake-up time depends on host scheduling. The pause leaves the coordinator free to finish the previous call and adds no GPU work or synchronization.
+
+- `run_forward3.py` pauses before every forward except the first of the run, including between steps.
+- `run_meon3.py` pauses before F2 and F3 in each step. Backward calls and SGD keep their original schedule.
+
+With `--trace-up-launch` and `--defer-iteration-completion`, compare the duration of `meon/control/join_pending` with zero and positive sleep times. The range can still appear when the pending task has already finished. The separate `meon/forward/sleep` NVTX range contributes to step and end-to-end time, outside the forward call ranges and `return_ms` measurements.
+
 ### Paired correctness and profiling commands
 
 Use the [installation and fabric settings](#install-on-both-hosts) on both eight-GPU nodes. Set `NODE_RANK` to 0 and 1 respectively, `MASTER_ADDR` to node 0 and `PEER_HOST` to the other node. Run these Bash blocks in order on both hosts. The first block checks all layers at a smaller size with the same scheduling and reservation flags. The version-2 scripts are the baselines.

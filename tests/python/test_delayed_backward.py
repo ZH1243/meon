@@ -443,6 +443,56 @@ class DelayedBackwardTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class CallerExampleTests(unittest.TestCase):
+    def test_forward_sleep_only_between_consecutive_forwards(self):
+        import run_forward3
+        import run_meon3
+
+        worker_args = ["--inter-node-combine-per-group", "--down-output-reset=end-of-iteration",
+                       "--defer-iteration-completion", "--trace-up-launch"]
+        pause = 0.00025  # time.sleep takes seconds
+        forwards = ["F", pause, "F", pause, "F"]
+        for example, schedule in ((run_forward3, forwards + [pause] + forwards),
+                                  (run_meon3, (forwards + ["B"] * 3) * 2)):
+            for ms in (None, 0, 0.25):
+                args = [] if ms is None else [f"--forward-sleep-ms={ms}"]
+                with self.subTest(example=example.__name__, args=args):
+                    events = []
+                    ep = MagicMock(local_experts=8, num_tokens=9, token_dimension=5, intermediate_size=3,
+                                   top_k=8, dtype=torch.float32, device="cpu")
+                    ep.__enter__.return_value = ep
+
+                    def forward(*inputs, out):
+                        events.append("F")
+                        return out.zero_(), None
+
+                    def backward(*inputs, out):
+                        events.append("B")
+                        return tuple(t.zero_() for t in out)
+
+                    ep.forward_pass, ep.backward_pass = forward, backward
+                    argv = [example.__file__, "--num_iterations=2", *args, *worker_args]
+                    with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
+                            patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), \
+                            patch.object(sys, "argv", argv), patch.object(example.time, "sleep", events.append), \
+                            patch.object(example, "initialize_proxy", return_value=ep) as initialize:
+                        example.main()
+                    self.assertEqual(initialize.call_args.args[0], worker_args)
+                    self.assertEqual(events, schedule if ms else [event for event in schedule if event != pause])
+
+    def test_forward_sleep_rejects_invalid_durations_before_setup(self):
+        import run_forward3
+        import run_meon3
+
+        for example in (run_forward3, run_meon3):
+            for value in ("-1", "nan", "inf"):
+                argv = [example.__file__, f"--forward-sleep-ms={value}"]
+                with self.subTest(example=example.__name__, value=value), patch.object(sys, "argv", argv), \
+                        patch.object(sys, "stderr"), patch.object(torch.cuda, "set_device") as setup, \
+                        self.assertRaises(SystemExit) as error:
+                    example.main()
+                self.assertEqual(error.exception.code, 2)
+                setup.assert_not_called()
+
     def test_configured_buffer_footprints(self):
         import run_forward3
         import run_meon3

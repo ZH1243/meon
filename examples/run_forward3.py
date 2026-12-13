@@ -1,6 +1,7 @@
 """Chain three MoE forwards through two reusable buffers on two eight-GPU Hopper nodes."""
 
 import argparse
+import math
 import os
 import time
 
@@ -18,7 +19,7 @@ def allocate_buffers(ep):
 
 
 @torch.no_grad()
-def forward_step(ep, parameters, buffers, step, check, return_times=None):
+def forward_step(ep, parameters, buffers, step, check, return_times=None, *, forward_sleep_ms=0.0):
     value = buffers[0].normal_()
     if check:
         # The first check consumes A before layer 2 overwrites it. Subsequent
@@ -26,6 +27,10 @@ def forward_step(ep, parameters, buffers, step, check, return_times=None):
         reference = value
     for layer, (w1, w2) in enumerate(parameters):
         ids, scores = layer_route(ep, step, layer, check)
+        # F3 of the previous step also immediately precedes a forward.
+        if forward_sleep_ms and (step or layer):
+            with torch.cuda.nvtx.range("meon/forward/sleep"):
+                time.sleep(forward_sleep_ms / 1000)
         with torch.cuda.nvtx.range(f"meon/forward/layer{layer + 1}"):
             if return_times is not None:
                 started = time.perf_counter_ns()
@@ -45,6 +50,8 @@ def main():
                                      epilog="Additional arguments are passed to the meon worker.")
     parser.add_argument("--mode", choices=("forward-only",), default="forward-only")
     parser.add_argument("--num_iterations", type=int, default=5, help="number of complete three-layer steps")
+    parser.add_argument("--forward-sleep-ms", type=float, default=0.0, metavar="MS",
+                        help="sleep on the host between consecutive forwards, including across steps (default 0 ms)")
     parser.add_argument("--check", action="store_true", help="check every layer against a composed dense reference")
     parser.add_argument("--report-timings", action="store_true",
                         help="report each forward's host latency and elapsed time through final shutdown per rank")
@@ -53,6 +60,8 @@ def main():
     options, worker_options = parser.parse_known_args()
     if options.num_iterations <= 0:
         parser.error("--num_iterations must be positive")
+    if not math.isfinite(options.forward_sleep_ms) or options.forward_sleep_ms < 0:
+        parser.error("--forward-sleep-ms must be finite and nonnegative")
 
     rank = int(os.environ["RANK"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
@@ -74,7 +83,8 @@ def main():
                 started = time.perf_counter_ns()
             for step in range(options.num_iterations):
                 with torch.cuda.nvtx.range("meon/forward/step"):
-                    forward_step(ep, parameters, buffers, step, options.check, return_times)
+                    forward_step(ep, parameters, buffers, step, options.check, return_times,
+                                 forward_sleep_ms=options.forward_sleep_ms)
                 if rank == 0:
                     print(f"Completed three-layer forward step {step + 1}/{options.num_iterations}", flush=True)
         if options.report_timings:

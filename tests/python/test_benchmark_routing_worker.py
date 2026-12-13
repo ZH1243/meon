@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -534,7 +535,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         @contextlib.contextmanager
         def nvtx_range(name):
             if (defer_completion and not worker_check
-                    and name in ("meon/control/save_status", "meon/control/forward_done", "meon/control/iteration_done")):
+                    and name in ("meon/control/save_status", "meon/control/forward_done", "meon/control/iteration_done",
+                                 "meon/control/deferred_forward", "meon/control/deferred_backward")):
                 test.assertIsNot(threading.current_thread(), main_thread)
             elif name == "meon/up/format_metadata_stats" and defer_completion and not rows_per_epoch[epoch_installed]:
                 test.assertIsNot(threading.current_thread(), main_thread)
@@ -635,7 +637,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     # completion code. Substitute CPU writes for the GPU kernels.
                     from backward_activation import BackwardActivation
                     from backward_input import InputGradient
-                    controller.run.side_effect = lambda *a, **kw: BackwardActivation.run(controller, *a, **kw)
+                    # Plain callables keep test doubles from owning caller tensors
+                    # in their mock argument histories.
+                    controller.run = lambda *a, **kw: BackwardActivation.run(controller, *a, **kw)
                     controller.torch = torch
                     torch.index_select = proxy._torch.index_select
                     controller.score_partials = proxy._torch.empty(2, 1)
@@ -716,11 +720,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 if inter_combine:
                     inter = Mock()
                     def prepare_output(output):
-                        events.append(("prepare-output", epoch_installed, output))
+                        events.append(("prepare-output", epoch_installed, output if proxy is None else None))
                         if epoch_installed == fail_prebind_epoch:
                             raise ValueError("injected output preparation failure")
                         return ("prepared-output", output)
-                    inter.prepare_output.side_effect = prepare_output
+                    inter.prepare_output = prepare_output
                     def run_inter(*, local_finished, output=None):
                         self.assertIs(local_finished, intra.finished)
                         if prebind_combine_output:
@@ -749,7 +753,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                 output.copy_(proxy._send)
                             events.append(("inter-enqueue", epoch_installed))
                             enqueued[epoch_installed].set()
-                        inter.enqueue.side_effect = enqueue
+                        inter.enqueue = enqueue
+                        inter.release_after_reset.side_effect = lambda: events.append(("release-output",))
                         inter.finish.side_effect = lambda: events.append(("inter-finish", epoch_installed))
                         def abort():
                             events.append(("abort-combines",))
@@ -824,7 +829,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     up_gemm_bind_thread=up_gemm_bind_thread,
                     up_gemm_workspace_capacity_factor=up_gemm_workspace_capacity_factor)
                 if training_driver:
-                    training = proxy or Mock(close_request=object(), enable_backward=backward, first_gradients=(1, 2, 3, 4))
+                    training = proxy or Mock(close_request=object(), enable_backward=backward,
+                                             caller_allocated_outputs=False)
                     training.bind_runtime.return_value = ("warm-w1", "warm-w2")
                     with contextlib.closing(worker.proxy_iterations(
                             library, ["worker"], 0, training=training, **compute_options)) as engine:
@@ -1106,7 +1112,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertIn("meon training_control=gloo", report)
                     self.assertEqual(ballots, [])
 
-    def run_forward_session(self, scenario, *, defer=True, wait_clear=None, backward=False, native=True, **kwargs):
+    def run_forward_session(self, scenario, *, defer=True, wait_clear=None, backward=False, native=True,
+                            caller_allocated_outputs=False, **kwargs):
         """Use real admission, staging and owned CPU tensors with the worker's mock transports."""
         try:
             import torch
@@ -1114,7 +1121,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             self.skipTest("requires PyTorch")
         from meon import Proxy
 
-        ep = Proxy(torch, 0, None, enable_backward=backward)
+        ep = Proxy(torch, 0, None, enable_backward=backward, caller_allocated_outputs=caller_allocated_outputs)
         ep.device = torch.device("cpu")
         bind = ep.bind_runtime
 
@@ -1393,6 +1400,143 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
         self.run_forward_session(scenario, backward=True, defer=False, native=False)
 
+    def test_caller_forward_only_reuse_and_automatic_shutdown(self):
+        def scenario(ep, forward, events):
+            out = ep._torch.empty(2, 4)
+            self.assertIn(("release-warmup",), events)
+            with self.assertRaisesRegex(ValueError, "out="):
+                forward(0)
+            for i in range(3):
+                out.fill_(float("nan"))
+                self.assertIs(forward(i, out=out), out)
+            self.assertIsNone(ep._engine)
+            self.assertEqual(events.count(("release-output",)), 3 if defer else 0)
+            self.assertLess(events.index(("retire", 2)), events.index(("shutdown",)))
+            self.assertIn(("close", True), events)
+
+        for defer in (False, True):
+            with self.subTest(defer=defer):
+                self.run_forward_session(scenario, caller_allocated_outputs=True, defer=defer)
+
+    def test_deferred_caller_outputs_released_while_sends_are_pending(self):
+        gates = {name: (threading.Event(), threading.Event())
+                 for name in ("payload-ready", "gradient-returns-done")}
+
+        def hold(phase, epoch):
+            if not epoch and phase in gates:
+                entered, release = gates[phase]
+                entered.set()
+                self.assertTrue(release.wait(5))
+
+        def scenario(ep, forward, events):
+            torch = ep._torch
+            self.assertIsNone(ep.first_gradients)
+            self.assertIsNone(ep._warmup_dw)
+            self.assertIn(("release-warmup",), events)
+            buf = torch.empty(2, 4)
+            output, ctx = forward(0, out=buf)
+            self.assertIs(output, buf)
+            slot = ctx._saved.slot
+            self.assertTrue(gates["payload-ready"][0].wait(5))
+            self.assertFalse(ep._pending_completion.done())
+            ref = weakref.ref(output)
+            del buf, output
+            self.assertIsNone(ref())
+            gates["payload-ready"][1].set()
+
+            grad = torch.full((2, 4), 7.)
+            supplied = ep._allocate_gradients()
+            with self.assertRaisesRegex(ValueError, "overlaps grad_output"):
+                ep.backward_pass(grad, ctx, out=(grad, *supplied[1:]))
+            self.assertNotIn(("prepare-receivers", 0, 1), events)
+            result = ep.backward_pass(grad, ctx, out=supplied)
+            self.assertTrue(gates["gradient-returns-done"][0].wait(5))
+            self.assertFalse(ep._pending_completion.done())
+            self.assertTrue(slot.in_use)
+            self.assertEqual(events.count(("release-output",)), 2)
+            self.assertIs(result, supplied)
+            for value, expected in zip(result, (7, 11, 22, 33)):
+                self.assertTrue((value == expected).all())
+                value.zero_()
+            refs = [weakref.ref(t) for t in result]
+            del supplied, result, value
+            self.assertEqual([ref() for ref in refs], [None] * 4)
+            gates["gradient-returns-done"][1].set()
+            ep.close()
+            self.assertFalse(slot.in_use)
+            self.assertIn(("close", True), events)
+
+        try:
+            self.run_forward_session(scenario, backward=True, caller_allocated_outputs=True, on_phase=hold)
+        finally:
+            for _, release in gates.values():
+                release.set()
+
+    def test_caller_output_final_drain_and_late_failure(self):
+        for failure in (None, "early", "final"):
+            def fail(phase, epoch):
+                if failure and phase == "iteration-done" and epoch == 0:
+                    raise RuntimeError("late transport error")
+
+            def scenario(ep, forward, events):
+                buf = ep._torch.empty(2, 4)
+                _, ctx = forward(0, out=buf)
+                slot = ctx._saved.slot
+                if failure != "early":
+                    for i in (1, 2):
+                        forward(i, out=buf, save_for_backward=False)
+                outputs = ep._allocate_gradients()
+                if failure:
+                    with self.assertRaisesRegex(RuntimeError, "backward 0.*late transport error"):
+                        ep.backward_pass(buf, ctx, out=outputs)
+                        if failure == "early":
+                            forward(1, out=buf)
+                    if failure == "early":
+                        self.assertNotIn(("stage", 1), events)
+                else:
+                    self.assertIs(ep.backward_pass(buf, ctx, out=outputs), outputs)
+                    self.assertTrue((outputs[0] == 3).all())
+                self.assertIsNone(ep._engine)
+                self.assertFalse(slot.in_use)
+                self.assertIn(("close", failure is None), events)
+
+            with self.subTest(failure=failure):
+                self.run_forward_session(scenario, backward=True, caller_allocated_outputs=True, on_phase=fail)
+
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") in ("2", "16"), "requires two or sixteen torchrun ranks")
+    def test_caller_output_gloo_rejection_and_retry(self):
+        import torch.distributed as dist
+
+        dist.init_process_group("gloo")
+        self.addCleanup(dist.destroy_process_group)
+        rank = dist.get_rank()
+
+        def votes(value):
+            result = [None] * dist.get_world_size()
+            dist.all_gather_object(result, value)
+            return result
+
+        def scenario(ep, forward, events):
+            ep._metadata._all = votes
+            ep._metadata.rank = rank
+            buf = ep._torch.empty(2, 4)
+            with self.assertRaisesRegex(ValueError, "rank 1.*out"):
+                forward(0, out=buf[:1] if rank == 1 else buf)
+            self.assertNotIn(("install", 0), events)
+            output, ctx = forward(0, out=buf)
+            grads = ep._allocate_gradients()
+            with self.assertRaisesRegex(ValueError, "rank 0.*dw1.*strides"):
+                ep.backward_pass(output, ctx, out=grads if rank else
+                                 (grads[0], grads[1].contiguous(), *grads[2:]))
+            if rank:
+                self.assertIn(("resolve-receivers", 0, 0), events)
+            self.assertNotIn(("gradient-dispatch", 0), events)
+            self.assertIs(ep.backward_pass(output, ctx, out=grads), grads)
+            self.assertEqual(events.count(("gradient-dispatch", 0)), 1)
+            ep.close()
+
+        self.run_forward_session(scenario, backward=True, caller_allocated_outputs=True, native=False)
+
     def test_deferred_training_returns_ready_tensors_and_joins_before_next_call(self):
         # Hold both transport and the actual native barriers across API returns.
         # The final saved forward exhausts the forward budget but still has B2/B1/B0.
@@ -1544,7 +1688,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.run_forward_session(scenario, backward=True, on_phase=fail)
 
     def test_deferred_training_failed_receive_unblocks_clear_and_skips_completion(self):
-        for direction in ("forward", "backward"):
+        for direction, caller in itertools.product(("forward", "backward"), (False, True)):
             aborted = threading.Event()
             waiting_backward = False
 
@@ -1558,14 +1702,15 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
             def scenario(ep, forward, events):
                 nonlocal waiting_backward
+                buf = ep._torch.empty(2, 4) if caller else None
                 if direction == "backward":
-                    output, ctx = forward(0)
+                    output, ctx = forward(0, out=buf)
                     waiting_backward = True
                 with self.assertRaisesRegex(RuntimeError, f"{direction} 0.*broken receive"):
                     if direction == "forward":
-                        forward(0)
+                        forward(0, out=buf)
                     else:
-                        ep.backward_pass(output, ctx)
+                        ep.backward_pass(output, ctx, out=ep._allocate_gradients() if caller else None)
                 if direction == "forward":
                     self.assertNotIn(("save", 0), events)
                     self.assertNotIn(("saved-forward-done", 0), events)
@@ -1573,9 +1718,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertLess(events.index(("abort-combines",)), events.index(("drain-reset",)))
                 self.assertIsNone(ep._engine)
 
-            with self.subTest(direction=direction):
+            with self.subTest(direction=direction, caller=caller):
                 self.run_forward_session(scenario, backward=True, on_phase=fail, wait_clear=wait_clear,
-                                         abort_event=aborted)
+                                         abort_event=aborted, caller_allocated_outputs=caller)
 
     def test_deferred_training_interrupted_capture_releases_the_coordinator(self):
         def interrupt(name, epoch):
@@ -1988,7 +2133,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 route_weights=None, kernel_options=prepared_options,
                 output_reset_policy=options.down_output_reset, intra_node_combine=None, flops=2 * rows,
                 reset_start=clock, reset_end=reset_end, mapping_start=clock, gemm_start=clock, end=clock,
-                warmup=lambda: None, finish_iteration=lambda: events.append((reset_event, rows)),
+                warmup=lambda: None, release_warmup_weights=lambda: events.append(("release-warmup",)),
+                finish_iteration=lambda: events.append((reset_event, rows)),
                 configure_cpu_scatter=configure_scatter,
                 wait_cpu_scatter_ready=lambda epoch: events.append(("wait-scatter", epoch)),
             )

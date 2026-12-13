@@ -647,10 +647,10 @@ class GroupedGemmRunner:
 
     def bind_weights(self, weights):
         """A prepared QuACK plan captures the weight storage and its transposed view."""
-        if self.weights.data_ptr() != weights.data_ptr():
+        if weights is None or self.weights is None or self.weights.data_ptr() != weights.data_ptr():
             self._prepared_plan = self._prepared_launch = self._prepared_binding = None
         self.weights = weights
-        self.transposed_weights = weights.transpose(1, 2)
+        self.transposed_weights = weights.transpose(1, 2) if weights is not None else None
 
     def set_save_preact(self, enabled):
         # Both the prepared plan and its bound launch capture the preact pointer.
@@ -1587,6 +1587,13 @@ class DownProjectionRunner:
                 self.reset_outputs(self._written_output_rows)
         torch.cuda.synchronize(self.up.cuda_device_id)
         print(f"[gpu={self.up.cuda_device_id}] DownGEMM warmup complete", flush=True)
+
+    def release_warmup_weights(self):
+        """Drop fixed QuACK operands after warmup and saved-slot reservation."""
+        self.up.bind_weights(None)
+        # Route zero rebuilds the down launch. The previous inputs still
+        # supply the registered output buffers and wave-ready address.
+        self.weights = self.inputs.W_up = self.launch_gemm = None
 
     def _log_combine_startup(self, message):
         if self._trace_first_combine_launch:
@@ -2547,6 +2554,7 @@ def proxy_iterations(
     if combine_per_group and not hasattr(library, "rdma_proxy_enable_rdma_return_receive_publication"):
         raise RuntimeError("--inter-node-combine-per-group requires a rebuilt native proxy with RDMA receive publication")
     delayed_backward = training is not None and backward_enabled
+    caller_allocated_outputs = training is not None and training.caller_allocated_outputs
     if down_options is not None:
         down_options.score_returns = delayed_backward
     report_timings = training is None or trace_up_launch or down_options.trace_down_ready
@@ -2738,7 +2746,7 @@ def proxy_iterations(
             from backward_activation import BackwardActivation
             backward = BackwardActivation(
                 torch, benchmark_metadata, grouped_gemm,
-                outputs=training.first_gradients if training is not None else None,
+                outputs=training.take_backward_warmup_outputs() if training is not None else None,
                 dx_use_forward_w1=getattr(down_options, "backward_dx_use_forward_w1", False))
 
         def backward_call(name, iteration, *args):
@@ -2819,6 +2827,8 @@ def proxy_iterations(
                               flush=True)
                     down.intra_node_combine.inter_node_combine = InterNodeCombine(
                         down.intra_node_combine, down_options, defer_routes=first_reserved)
+                    if caller_allocated_outputs:
+                        down.intra_node_combine.inter_node_combine.release_default_output()
                     # Return-copy validation imports peers' compact outputs.
                     # Its enable flag is part of the local exchange signature.
                     if (combine_per_group and down.output_reset_policy == "end-of-iteration"
@@ -3285,7 +3295,7 @@ def proxy_iterations(
             # until this job is joined. The loop counter can advance meanwhile.
             joined = False
             try:
-                with torch.cuda.device(cuda_device_id):
+                with torch.cuda.device(cuda_device_id), control.scope(f"meon/control/deferred_{operation}"):
                     join()
                     joined = True
                     complete()
@@ -3312,6 +3322,8 @@ def proxy_iterations(
                 runner.reset_end.synchronize()
                 if cancelled.is_set():
                     pending_completion.result()
+                if caller_allocated_outputs:
+                    runner.intra_node_combine.inter_node_combine.release_after_reset()
                 if captured is not None:
                     context = backward.save_forward(kernel_stream, runner, validate=False)
                     captured.set_result(context)
@@ -3333,7 +3345,11 @@ def proxy_iterations(
         overlap_save = (delayed_backward and reset_stream is not None
                         and not (down_options.check_rdma_return_token_results or down_options.check_inter_node_combine))
         initial_weights = None
-        result = None
+        if caller_allocated_outputs:
+            down.release_warmup_weights()
+        # A suspended generator retains its locals. Pop the value *before*
+        # yielding so it never keeps the caller's last result alive at idle.
+        results = [None]
         score_codes_supported = down_options.pack_score_codes
         outstanding = 0
         iteration = 0
@@ -3343,8 +3359,7 @@ def proxy_iterations(
             if training is not None:
                 if pending_completion is not None:
                     training._pending_completion = pending_completion
-                call = yield result
-                result = None
+                call = yield results.pop()
                 if pending_completion is not None:
                     # Proxy has already consumed the future before staging.
                     # A direct generator driver must observe its result here.
@@ -3363,7 +3378,7 @@ def proxy_iterations(
                                  outputs=call.outputs, saved=call.saved, reset_stream=reset_stream,
                                  defer_completion=defer_backward if defer_completion else None,
                                  prepared_rows=call.prepared_rows)
-                    result = call.outputs
+                    results.append(call.outputs)
                     outstanding -= 1
                     del call
                     continue
@@ -3556,7 +3571,9 @@ def proxy_iterations(
             if defer_completion and kernel_error is None:
                 captured = Future() if delayed_backward and save else None
                 saved = defer_until_reset("forward", iteration, down,
-                                          partial(join_forward, iteration, payload, combine_output),
+                                          # Per-group combine is already enqueued. Do not
+                                          # capture its destination in the transport job.
+                                          partial(join_forward, iteration, payload, None),
                                           partial(finish_iteration, iteration, routing_stats, captured=captured),
                                           captured=captured)
                 del captured
@@ -3571,7 +3588,7 @@ def proxy_iterations(
                 saved = finish_iteration(iteration, routing_stats)
             del combine_output
             if training is not None:
-                result = output, saved
+                results.append((output, saved))
                 del output, saved
                 if delayed_backward:
                     outstanding += int(save)
@@ -3587,7 +3604,7 @@ def proxy_iterations(
         require_proxy_success(library, library.rdma_proxy_finish(handle), "proxy finish")
         if not report_timings:
             success = True
-            return result
+            return results.pop()
         route_count_label = "" if dynamic else f"useful_routes={computation_tokens.value}, "
         print(
             "GroupedGEMM effective throughput by iteration "
@@ -3648,7 +3665,7 @@ def proxy_iterations(
                           f"detected_us={elapsed_us:.3f}", flush=True)
                     previous = ready
         success = True
-        return result if training is not None else 0
+        return results.pop() if training is not None else 0
     finally:
         if pending_completion is not None and not pending_completion.done():
             # Also drain on GeneratorExit or an interrupted foreground clear.

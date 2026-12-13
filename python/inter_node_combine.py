@@ -31,6 +31,7 @@ class TokenOrderCombine:
     """
 
     _pending = None
+    _active = False
 
     def __init__(self, inputs, token_lists, num_tokens, check=False, ctas=None, capacity_buffers=None,
                  *, prepared_rows=None, score_buffers=None, receive_prefix=None, cancel=None, group_tiles=1):
@@ -148,12 +149,23 @@ class TokenOrderCombine:
                     cancel.zero_()
                     self.stream.synchronize()
 
+    def release_default_output(self):
+        """After warmup, embedded callers can supply every dense destination."""
+        self.output = None
+        if self.compiled is not None:
+            # The DLPack argument also owns the prototype's storage.
+            buffers, rows, _, addresses = self.arguments
+            self.arguments = buffers, rows, None, addresses
+
     def _output_arguments(self, output):
         if output is None:
+            if self.output is None:
+                raise ValueError("token-order combine requires an output")
             return self.arguments
         from cutlass.cute.runtime import from_dlpack
-        if (output.shape != self.output.shape or output.dtype != self.output.dtype
-                or output.device != self.output.device or not output.is_contiguous()
+        first = self.inputs[0]
+        if (output.shape != (self.num_tokens, self.width) or output.dtype != first.dtype
+                or output.device != first.device or not output.is_contiguous()
                 or output.data_ptr() % 16):
             raise ValueError("token-order combine output must match its compiled row-major layout")
         buffers, rows, _, addresses = self.arguments
@@ -170,7 +182,7 @@ class TokenOrderCombine:
 
     def enqueue(self, *, local_finished=None, output=None, scores=None):
         """Submit after the current local producer event. The caller joins transport and GPU work."""
-        if self._pending is not None:
+        if self._active:
             raise RuntimeError("previous inter-node combine is still active")
         if local_finished is not None:
             self.stream.wait_event(local_finished)
@@ -184,6 +196,7 @@ class TokenOrderCombine:
                 arguments = self._output_arguments(output)
                 stream = self.cuda.CUstream(self.stream.cuda_stream)
         # Keep caller-owned tensors and their descriptors alive even if the end record fails.
+        self._active = True
         self._pending = (output, arguments, scores)
         if self.compiled is not None:
             if scores is None:
@@ -191,7 +204,7 @@ class TokenOrderCombine:
             else:
                 from cutlass.cute.runtime import from_dlpack
                 if (scores.shape != (self.num_tokens, 8) or scores.dtype != self.torch.float32
-                        or scores.device != self.output.device or not scores.is_contiguous()):
+                        or scores.device != self.inputs[0].device or not scores.is_contiguous()):
                     raise ValueError("dScores requires a contiguous FP32 [tokens, 8] output on the combine device")
                 score_args = (from_dlpack(scores),)
                 self._pending = (output, arguments, scores, score_args)
@@ -202,15 +215,26 @@ class TokenOrderCombine:
         # A failed submission may have launched without recording this call's end.
         self.stream.synchronize()
         self._pending = None
+        self._active = False
+
+    def release_after_reset(self):
+        # The foreground has joined reset_end, which depends on this launch's
+        # end event. The coordinator may still be waiting for outgoing sends.
+        # Both paths only clear the references. Only finish/join retire the
+        # launch, and the next enqueue is serialized behind the coordinator.
+        if not self.check_enabled:
+            self._pending = None
 
     def finish(self):
-        if self._pending is None:
+        if not self._active:
             raise RuntimeError("no inter-node combine is pending")
-        output = self._pending[0]
+        if self.check_enabled:
+            output = self._pending[0]
         # enqueue recorded the current launch. Do not wait on any later work
         # when a deferred pass finishes after control returned to the caller.
         self.end.synchronize()
         self._pending = None
+        self._active = False
         self.elapsed_ms = self.start.elapsed_time(self.end)
         if self.check_enabled:
             self.check(output=output)
@@ -238,7 +262,7 @@ class TokenOrderCombine:
         for start in range(0, self.num_tokens, 4096):
             end = min(start + 4096, self.num_tokens)
             expected = torch.zeros((end - start, self.width), dtype=torch.float32,
-                                   device=self.output.device)
+                                   device=output.device)
             for tensor, tokens in zip(self.inputs, self.token_lists):
                 selected = [(row, token - start) for row, token in enumerate(tokens)
                             if start <= token < end]

@@ -1,0 +1,131 @@
+"""Train three independent MoE layers with caller-owned outputs on two Hopper nodes."""
+
+import argparse
+from contextlib import nullcontext
+import os
+import time
+from typing import NamedTuple
+
+import torch
+import torch.distributed as dist
+
+from meon import initialize_proxy
+from run_meon2 import NUM_LAYERS, check_stack, layer_route, make_parameters
+
+
+class StackBuffers(NamedTuple):
+    x: torch.Tensor
+    outputs: tuple
+    grad_output: torch.Tensor
+    gradients: tuple
+
+
+def allocate_buffers(ep, check):
+    """Index destinations by layer, including gradients consumed in reverse."""
+    t, d, h, e = ep.num_tokens, ep.token_dimension, ep.intermediate_size, ep.local_experts
+    kw = dict(device=ep.device, dtype=ep.dtype)
+
+    def dense():
+        return torch.empty(t, d, **kw)
+
+    def weight_and_score_grads():
+        return (torch.empty(e, 2 * h, d, **kw).mT, torch.empty(e, h, d, **kw),
+                torch.empty(t, ep.top_k, device=ep.device, dtype=torch.float32))
+
+    if check:
+        # Keep the original inputs and all 15 results for the composed reference.
+        return StackBuffers(dense(), tuple(dense() for _ in range(NUM_LAYERS)), dense(),
+                            tuple((dense(), *weight_and_score_grads()) for _ in range(NUM_LAYERS)))
+
+    a, b = dense(), dense()
+    shared = weight_and_score_grads()
+    # F1..F3 write B, A, B. Replace F3 with the supplied dO in B.
+    # B3..B1 write A, B, A. Each dX is the next layer's dO.
+    return StackBuffers(a, (b, a, b), b, ((a, *shared), (b, *shared), (a, *shared)))
+
+
+def training_step(ep, parameters, buffers, step, check):
+    scope = torch.cuda.nvtx.range if buffers.x.is_cuda else nullcontext
+
+    def update(layer):
+        w1, w2 = parameters[layer]
+        _, dw1, dw2, _ = buffers.gradients[layer]
+        with scope(f"meon/training/update_layer{layer + 1}"):
+            w1.add_(dw1, alpha=-0.001)
+            w2.add_(dw2, alpha=-0.001)
+
+    value = buffers.x.normal_()
+    contexts, routes = [], []
+    for layer, (w1, w2) in enumerate(parameters):
+        ids, scores = layer_route(ep, step, layer, check)
+        with scope("meon/forward_pass"):
+            value, ctx = ep.forward_pass(value, ids, scores, w1, w2, out=buffers.outputs[layer])
+        contexts.append(ctx)
+        if check:
+            routes.append((ids, scores))
+
+    grad = buffers.grad_output.normal_()
+    for layer in reversed(range(NUM_LAYERS)):
+        with scope("meon/backward_pass"):
+            grad, _, _, _ = ep.backward_pass(grad, contexts[layer], out=buffers.gradients[layer])
+        if not check:
+            # The next backward stages dO on this same stream. That dependency
+            # orders both SGD reads before either shared gradient is overwritten.
+            update(layer)
+
+    if check:
+        check_stack(buffers.x, routes, parameters, buffers.grad_output, buffers.outputs, buffers.gradients)
+        for layer in reversed(range(NUM_LAYERS)):
+            update(layer)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     epilog="Additional arguments are passed to the meon worker.")
+    parser.add_argument("--num_iterations", type=int, default=5, help="number of complete six-call training steps")
+    parser.add_argument("--check", action="store_true",
+                        help="keep separate results for dense validation and delay all updates until it passes")
+    parser.add_argument("--report-peak-memory", action="store_true",
+                        help="report per-rank peak allocated and reserved PyTorch CUDA bytes, including setup")
+    parser.add_argument("--report-timings", action="store_true",
+                        help="report per-rank elapsed time through final shutdown and the last SGD update")
+    options, worker_options = parser.parse_known_args()
+    if options.num_iterations <= 0:
+        parser.error("--num_iterations must be positive")
+    rank = int(os.environ["RANK"])
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    torch.manual_seed(1234 + rank)
+    if options.check:
+        dist.init_process_group("nccl")
+        torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        if options.report_peak_memory:
+            torch.cuda.reset_peak_memory_stats()
+        with initialize_proxy(worker_options, caller_allocated_outputs=True,
+                              num_forward_calls=NUM_LAYERS * options.num_iterations) as ep:
+            parameters = make_parameters(ep, options.check)
+            buffers = allocate_buffers(ep, options.check)
+            if options.report_timings:
+                stream = torch.cuda.current_stream(ep.device)
+                stream.synchronize()
+                dist.barrier()
+                started = time.perf_counter_ns()
+            for step in range(options.num_iterations):
+                with torch.cuda.nvtx.range("meon/training/step"):
+                    training_step(ep, parameters, buffers, step, options.check)
+                if rank == 0:
+                    print(f"Completed three-layer step {step + 1}/{options.num_iterations}", flush=True)
+        if options.report_timings:
+            stream.synchronize()
+            elapsed_ms = (time.perf_counter_ns() - started) / 1e6
+            print(f"meon_training_timing rank={rank} end_to_end_ms={elapsed_ms:.4f}", flush=True)
+        if options.report_peak_memory:
+            print(f"rank={rank} peak_allocated_bytes={torch.cuda.max_memory_allocated()} "
+                  f"peak_reserved_bytes={torch.cuda.max_memory_reserved()}", flush=True)
+    finally:
+        if options.check:
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

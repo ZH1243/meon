@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import weakref
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -14,6 +15,51 @@ from inter_node_combine import InterNodeCombine, TokenOrderCombine, inverse_toke
 
 
 class LaunchTests(unittest.TestCase):
+    def test_external_only_combine_releases_prototype_and_launch_descriptors(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires PyTorch")
+
+        class Descriptor:
+            def __init__(self, tensor, **kwargs):
+                self.tensor = tensor
+
+            def __c_pointers__(self):
+                return self.tensor.data_ptr()
+
+        combine = TokenOrderCombine.__new__(TokenOrderCombine)
+        combine.inputs = (torch.empty(1, 2, 8),)
+        combine.torch, combine.num_tokens, combine.width = torch, 2, 8
+        combine.output = torch.empty(2, 8)
+        prototype = weakref.ref(combine.output)
+        combine.arguments = ((), object(), Descriptor(combine.output), None)
+        combine.stream, combine.start, combine.end = Mock(), Mock(), Mock()
+        combine.launch_stream, combine.score_buffers = object(), ()
+        combine.check_enabled = False
+        combine.compiled = combine.score_compiled = lambda *args: None
+        combine.release_default_output()
+        self.assertIsNone(prototype())
+        with self.assertRaisesRegex(ValueError, "requires an output"):
+            combine.prepare_output(None)
+        with patch.dict(sys.modules, {"cutlass.cute.runtime": SimpleNamespace(from_dlpack=Descriptor)}):
+            for foreground_first in (True, False):
+                dx, ds = torch.empty(2, 8), torch.empty(2, 8)
+                refs = weakref.ref(dx), weakref.ref(ds)
+                combine.enqueue(output=combine.prepare_output(dx), scores=ds)
+                del dx, ds
+                self.assertTrue(all(ref() is not None for ref in refs))
+                if foreground_first:
+                    combine.release_after_reset()
+                    self.assertTrue(all(ref() is None for ref in refs))
+                    with self.assertRaisesRegex(RuntimeError, "still active"):
+                        combine.enqueue()
+                combine.finish()
+                combine.release_after_reset()
+                self.assertTrue(all(ref() is None for ref in refs))
+                with self.assertRaisesRegex(RuntimeError, "no inter-node combine"):
+                    combine.finish()
+
     def test_abort_joins_partial_map_restore_before_combine_launch(self):
         from intra_node_combine import IntraNodeCombine
 
@@ -55,6 +101,7 @@ class LaunchTests(unittest.TestCase):
         combine.stream.cuda_stream = 17
         combine.cuda = SimpleNamespace(CUstream=int)
         combine.arguments = ()
+        combine.output = object()
         combine.compiled = calls.launch
         combine.check_enabled = False
         for event in (object(), object()):
@@ -76,6 +123,8 @@ class LaunchTests(unittest.TestCase):
         combine.cuda = SimpleNamespace(CUstream=int)
         combine.check_enabled, combine.check = True, Mock()
         combine.output = torch.full((3, 8), 5.)
+        combine.num_tokens, combine.width = combine.output.shape
+        combine.inputs = (combine.output,)
         combine.arguments = ((), object(), combine.output, None)
         combine.compiled = lambda buffers, rows, dest, addresses, stream: dest.fill_(7.)
         dx = torch.empty_like(combine.output)
@@ -99,6 +148,8 @@ class LaunchTests(unittest.TestCase):
                                    data_ptr=lambda: address)
 
         combine.output = tensor(16)
+        combine.num_tokens, combine.width = combine.output.shape
+        combine.inputs = (combine.output,)
         buffers, rows, addresses = object(), object(), None
         combine.arguments = buffers, rows, object(), addresses
         outputs = [tensor(32), tensor(48)]
@@ -130,7 +181,7 @@ class LaunchTests(unittest.TestCase):
         combine.compiled, combine.score_compiled, combine.score_buffers = Mock(), Mock(), object()
         combine.check_enabled, combine.launch_stream = False, object()
         combine.num_tokens, combine.torch = 2, SimpleNamespace(float32="fp32")
-        combine.output = SimpleNamespace(device=0)
+        combine.inputs = (SimpleNamespace(device=0),)
         dx, dx_args, score_arg = object(), (object(),), object()
         scores = SimpleNamespace(shape=(2, 8), device=0, dtype="fp32", is_contiguous=lambda: True)
         combine._output_arguments = Mock(return_value=dx_args)
@@ -162,6 +213,7 @@ class LaunchTests(unittest.TestCase):
         combine = TokenOrderCombine.__new__(TokenOrderCombine)
         combine.stream, combine.start, combine.end = Mock(), Mock(), Mock()
         combine.end.record.side_effect = RuntimeError("injected event record failure")
+        combine.output = object()
         combine.compiled, combine.arguments, combine.launch_stream = Mock(), (), object()
         combine.stream.cuda_stream = 17
         combine.cuda = SimpleNamespace(CUstream=int)
@@ -443,8 +495,11 @@ class KernelTests(unittest.TestCase):
         dx = [torch.zeros((3, len(ids), 128), device="cuda", dtype=torch.bfloat16) for ids in domains]
         scores = [torch.zeros((len(ids), 8), device="cuda") for ids in domains]
         combine = TokenOrderCombine(dx, domains, 5, ctas=2, score_buffers=scores)
+        dense = torch.empty_like(combine.output)
+        combine.release_default_output()
         output = scores[0].new_full((5, 8), float("nan"))
         for iteration in range(2):
+            dense.fill_(float("nan"))
             expected = torch.zeros_like(output)
             for node, ids in enumerate(domains):
                 scores[node].zero_()
@@ -452,7 +507,8 @@ class KernelTests(unittest.TestCase):
                 expected[ids] += scores[node]
             ready = torch.cuda.Event()
             ready.record()
-            combine.run(local_finished=ready, scores=output)
+            combine.run(local_finished=ready, output=dense, scores=output)
+            self.assertTrue((dense == 0).all().item())
             torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
     def test_token_order_empty_domains_and_iteration_reuse(self):

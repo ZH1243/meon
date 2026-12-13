@@ -23,7 +23,7 @@ The API loads `librdma_cpu_proxy.so` and its sibling `librouter_metadata_exchang
 
 Call initialization, forward, backward and close in the same order on all 16 ranks. Initialization registers transport buffers, establishes the RDMA and IPC connections, captures the exchange and staging graphs and warms the compute path before the application submits its first route. The proxy retains these resources across calls. The application owns its model parameters and chooses its router and loss.
 
-With the default `enable_backward=True`, warmup borrows the first backward's gradient workspaces. A forward-only proxy creates a temporary pair of forward weights for warmup. In either mode, `initialize_proxy(warmup_weights=(w1, w2))` uses the supplied parameters for warmup. Every real forward binds the parameters passed to that call.
+With the default `enable_backward=True` and internally allocated outputs, warmup borrows the first backward's gradient workspaces. A forward-only proxy creates a temporary pair of forward weights for warmup. In either mode, `initialize_proxy(warmup_weights=(w1, w2))` uses the supplied parameters for warmup. Every real forward binds the parameters passed to that call.
 
 ### Forward-only execution
 
@@ -109,6 +109,50 @@ loss.backward()
 optimizer.step()
 optimizer.zero_grad()
 ```
+
+### Caller-allocated outputs
+
+By default `caller_allocated_outputs=False` and Meon allocates results. Set it to `True` at initialization to supply all destinations in the explicit API. The module functions and proxy methods accept the same keyword-only `out`. Each returned tensor is the exact Python object supplied. Forward-only sessions use the same forward signature and return `(output, None)`. Use the default mode for `ep.moe` and autograd, which have no `out` argument.
+
+```python
+import torch
+from meon import initialize_proxy, forward_pass, backward_pass
+
+with initialize_proxy(num_forward_calls=1, caller_allocated_outputs=True) as ep:
+    t, d, h, e = ep.num_tokens, ep.token_dimension, ep.intermediate_size, ep.local_experts
+    kw = dict(device=ep.device, dtype=ep.dtype)
+    o = torch.empty(t, d, **kw)
+    grads = (torch.empty(t, d, **kw),
+             torch.empty(e, 2 * h, d, **kw).mT,
+             torch.empty(e, h, d, **kw),
+             torch.empty(t, ep.top_k, dtype=torch.float32, device=ep.device))
+    output, ctx = forward_pass(ep, x, expert_ids, scores, w1, w2, out=o)
+    grad_output = downstream_gradient(output)
+    dx, dw1, dw2, dscores = backward_pass(grad_output, ctx, out=grads)
+    assert output is o and all(a is b for a, b in zip((dx, dw1, dw2, dscores), grads))
+```
+
+Equivalently, call `ep.forward_pass(x, expert_ids, scores, w1, w2, out=o)` and `ep.backward_pass(grad_output, ctx, out=grads)`. The initializer keyword is a Python session option. Worker flags and the native ABI are unchanged.
+
+Use ordinary writable strided tensors on `ep.device` with `requires_grad=False`, no lazy conjugation or negation and a **16-byte aligned start address**. Strides are in elements. Here E is the local expert count, T the local token count, D the model width, I the intermediate width and K the router's top-k. The H800 profile uses E=8, T=8192, D=7168, I=2048 and K=8.
+
+| Destination | Shape | Required strides | Dtype | H800 MiB |
+| --- | --- | --- | --- | ---: |
+| O | [T, D] | (D, 1) | Model | 112 |
+| dX | [T, D] | (D, 1) | Model | 112 |
+| dW1 | [E, D, 2I] | (2I×D, 1, D) | Model | 448 |
+| dW2 | [E, I, D] | (I×D, D, 1) | Model | 224 |
+| dScores | [T, K] | (K, 1) | FP32 | 0.25 |
+
+Use the transposed allocation shown above for dW1 even when the forward received a contiguous W1. A destination must have a disjoint byte range from the call's inputs, the parameters of all outstanding contexts and every other destination. Aligned, disjoint slices of one allocation are allowed. Validation conservatively includes holes between the first and last elements of a strided input. Keep a forward's weights unchanged until its backward returns.
+
+Omitting a destination, passing a partial gradient tuple, supplying `out` in default mode or failing a layout or overlap check rejects the call collectively. The forward budget, operation number and live context remain available for a corrected retry. These checks also run with `check_router_inputs=False`.
+
+#### Stream and lifetime contract
+
+Make inputs and destinations ready on the caller's current CUDA stream. If another stream still reads a buffer, order the caller stream after that reader with an event or `wait_stream` before passing the buffer again. Do not resize, free or mutate a destination during its call. The final combine writes O or dX and dScores directly. The two weight GEMMs write dW1 and dW2 directly. All writes finish before return, including with [deferred completion](#deferring-forward-and-backward-completion). The caller can read, release or reuse each buffer as soon as its own consumers permit. A saved forward has its own packed X and H and does not need the original X or O for backward.
+
+In this mode, setup uses temporary dW1 and dW2 for backward warmup. It avoids preallocating a first dX and dScores, preserves score reduction and decoder warmup, and releases the temporary weight bindings and the combine output prototype before returning. This removes the persistent first-gradient set (784.25 MiB) and default dense combine output (112 MiB) at the BF16 profile above. PyTorch can keep freed blocks reserved. These are storage sizes, and the actual allocator peak also depends on setup, workspaces, routing and application allocations.
 
 ### Tensors on each rank
 
@@ -659,7 +703,160 @@ done
 
 `meon/control/call_agreement` measures the host vote after local input preparation. For each saved forward, compare `meon/control/save_status` plus `meon/control/forward_done` on Gloo with the single `meon/control/forward_done` range on native control. The latter includes both the save vote and the completion wait. Use `meon/training/step` to compare the slowest rank's steady-state host step across runs. It spans the six calls through submission of the parameter updates. The final step includes session teardown. H800 captures 1 and 2 predate the native vote implementation.
 
+## Compare caller-allocated outputs on H800
+
+[run_forward3.py](../examples/run_forward3.py) fills A in place and chains A → B → A → B each step. Its two allocations total **224 MiB per GPU** at the full BF16 shape. With `--check`, the first dense reference reads A before layer 2 overwrites it. Every later reference consumes the preceding reference output.
+
+[run_meon3.py](../examples/run_meon3.py) uses the same forward sequence. In unchecked runs it fills B with the supplied dO after F3, then runs B3, B2, B1 through B → A → B → A. Each layer has independent parameters. The example submits both SGD adds at learning rate 0.001 immediately after each backward. It submits the next call from the same stream, so staging orders both gradient reads before the next overwrite. The adds can run during the previous pass's pending completion.
+
+| Reused by all layers and steps | BF16 profile, MiB per GPU |
+| --- | ---: |
+| A and B | 224 |
+| One dW1 | 448 |
+| One dW2 | 224 |
+| One FP32 dScores | 0.25 |
+| **Total** | **896.25** |
+
+This counts the reusable destinations only. Inputs such as router scores, parameters, saved slots, workspaces and communication storage are separate. Checked training uses caller-allocated **separate** destinations for each layer, preserves the initial X and dO, and delays updates until the independent dense autograd check passes. All checked buffers are reused across steps.
+
+**Late failures can leave partial updates.** If a pending send or completion fails, the next call or close reports the original pass and forward ID. Immediate SGD may already have changed parameters. Discard the failed step and restore consistent parameters on all ranks before restarting. Meon does not roll back optimizer writes. The final operation drains pending work before automatic shutdown.
+
+### Paired correctness and profiling commands
+
+Use the [installation and fabric settings](#install-on-both-hosts) on both eight-GPU nodes. Set `NODE_RANK` to 0 and 1 respectively, `MASTER_ADDR` to node 0 and `PEER_HOST` to the other node. Run these Bash blocks in order on both hosts. The first block checks all layers at a smaller size with the same scheduling and reservation flags. The version-2 scripts are the baselines.
+
+```bash
+set -o pipefail
+export MEON_TRAINING_CONTROL=auto
+launch=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
+        --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}")
+common=(--inter-node-combine-per-group --down-output-reset=end-of-iteration
+        --defer-iteration-completion --top_k=8 --grouped-gemm-output-dimension=2048)
+train=(--backward-dx-use-forward-w1 --reserve-saved-forward-slots=3
+       --saved-for-backward-slot-capacity-factor=1.5 --up-gemm-workspace-capacity-factor=1.5)
+for name in forward2 forward3 meon2 meon3; do
+    extra=()
+    if [[ $name == meon* ]]; then extra=("${train[@]}"); fi
+    "${launch[@]}" "examples/run_$name.py" "${common[@]}" "${extra[@]}" \
+        --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024 || exit 1
+done
+```
+
+Profile each unchecked workload in a fresh process. The two forward scripts support `--report-timings`. The training comparison below uses the same Nsight step boundaries for both versions. For an independent wall clock, `run_meon3.py --report-timings` starts after a shared barrier and waits for the final caller-stream update after shutdown.
+
+```bash
+mkdir -p results
+for name in forward2 forward3 meon2 meon3; do
+    extra=(--report-timings)
+    if [[ $name == meon* ]]; then extra=("${train[@]}"); fi
+    stem="results/$name-node$NODE_RANK"
+    nsys profile --trace=cuda,nvtx --sample=none -o "$stem" \
+        "${launch[@]}" "examples/run_$name.py" "${common[@]}" "${extra[@]}" \
+        --trace-up-launch --report-peak-memory --num_iterations=5 \
+        --num_tokens=8192 --token_dimension=7168 2>&1 | tee "$stem.log" || exit 1
+    nsys export --type sqlite --output "$stem.sqlite" "$stem.nsys-rep" || exit 1
+    sqlite3 -header -csv "$stem.sqlite" < scripts/caller_output_profile.sql > "$stem.csv" || exit 1
+done
+```
+
+The [SQL report](../scripts/caller_output_profile.sql) emits one row per rank and step. Combine the two node files by **node and PID**, keeping 16 processes per run. Compare each version-3 run with its matching version-2 run.
+
+- Sum `forward_malloc` and `backward_malloc` separately. They count raw `cudaMalloc` entries across all threads of the process within call intervals. Cached PyTorch allocations may issue no CUDA allocation calls.
+- Compare the median `host_step_ms` at step 1 and across steps 2–4. Use the maximum `end_to_end_ms` over all ranks for the full five steps. It spans the first step start through final shutdown and the last SGD kernel, including gaps between steps.
+- Check for six SGD kernels in every training step and three `meon/control/deferred_backward` ranges per rank per step. The query associates launches between backward calls or after B1 with their GPU activity by process and correlation ID. `exposed_sgd_ms` measures the part of those kernels outside deferred backward completion on that rank. This is a timeline overlap measurement. Other work may also overlap SGD.
+- Take the maximum `peak_allocated_bytes` and `peak_reserved_bytes` from all 16 ranks' logs. These counters include initialization. Inspect any `meon/forward/allocate_saved_slot` ranges before attributing changes to output allocation.
+
 ## Verification
+
+### Caller-allocated outputs on the Mac
+
+Local verification on 2026-12-13 used an Apple M1 Max with 10 CPU cores and 32 GB, arm64 macOS 15.6.1, Apple Clang 14.0.3, CMake 3.25.3, Python 3.9.12 and CPU PyTorch 1.13.1. The native Debug build disabled CUDA and verbs. QuACK was at `d57a58d`.
+
+| Check | Result |
+| --- | --- |
+| Native Debug CTest | 49 passed, 8 CUDA skips |
+| Python discovery | 307 passed, 20 skips |
+| Six focused Python modules | 158 passed, 11 skips |
+| Deferred completion, reuse, cancellation and shutdown | 80 passed across 20 repetitions |
+| Gloo on loopback | Six two-rank checks and the 16-rank caller-output retry passed on every rank |
+| Metadata and QuACK | Four metadata tests and one QuACK layout test passed, seven GPU tests skipped |
+| Launch profiles | Both workload sizes and both modes resolved on all 16 simulated ranks |
+
+The CPU tests use real tensors and simulated device events and transport. The example regressions compared all six updated weights with version 2 after two steps, with exact equality in checked and unchecked execution. The Gloo retry test invalidated the forward destination only on rank 1 and dW1 only on rank 0. The SQL test used synthetic Nsight tables. [Paired checks and unchecked traces on H800](#compare-caller-allocated-outputs-on-h800) are outstanding, including actual CUDA allocation counts, peak allocated and reserved memory, latency, optimizer overlap and slowest-rank elapsed time.
+
+From the repository root, the verification commands were
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap
+export OMP_NUM_THREADS=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+PYTHONPATH=tests/python "$py" -B -m unittest -q test_backward_activation test_benchmark_routing_worker test_caller_output_profile \
+    test_delayed_backward test_inter_node_combine test_training_session
+"$py" -B -m unittest discover -s tests/python -q
+"$py" -B -m unittest discover -s metadata -p test_metadata_cute.py -q
+(cd "$QUACK_ROOT" && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$py" -B -m pytest --noconftest -p no:cacheprovider -q \
+    tests/test_hopper_dx_layout.py tests/test_hopper_backward_gather.py)
+PYTHONPATH=python "$py" -B examples/run_forward3.py --help
+PYTHONPATH=python "$py" -B examples/run_meon3.py --help
+git diff --check
+
+PYTHONPATH=tests/python "$py" -B - <<'PY'
+import unittest
+from test_benchmark_routing_worker import BenchmarkRoutingWorkerTests as Tests
+names = ('test_caller_forward_only_reuse_and_automatic_shutdown',
+         'test_deferred_caller_outputs_released_while_sends_are_pending',
+         'test_caller_output_final_drain_and_late_failure',
+         'test_deferred_training_failed_receive_unblocks_clear_and_skips_completion')
+suite = unittest.TestSuite(Tests(name) for _ in range(20) for name in names)
+raise SystemExit(not unittest.TextTestRunner(verbosity=0).run(suite).wasSuccessful())
+PY
+
+export GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python OMP_NUM_THREADS=1
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29970 --module unittest -v \
+    test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_caller_output_gloo_rejection_and_retry
+torchrun --nnodes=1 --nproc_per_node=16 --master_addr=127.0.0.1 --master_port=29973 --rdzv_conf=timeout=60 --module unittest -q \
+    test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_caller_output_gloo_rejection_and_retry
+gloo=(torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1)
+"${gloo[@]}" --master_port=29971 --rdzv_conf=timeout=15 --module unittest -q \
+    test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_backward_gloo_disagreement_retry_and_peer_close &&
+"${gloo[@]}" --master_port=29967 --rdzv_conf=timeout=15 --module unittest -q \
+    test_backward_activation.BackwardActivationTests.test_input_gradient_reference_across_gloo_ranks &&
+"${gloo[@]}" --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q \
+    test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo &&
+"${gloo[@]}" --master_port=29969 --rdzv_conf=timeout=15 --module unittest -q \
+    test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph &&
+"${gloo[@]}" --master_port=29972 --rdzv_conf=timeout=15 --module unittest -q \
+    test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+
+PYTHONPATH=python "$py" -B - <<'PY'
+import os
+from meon.config import resolve_config
+common = ["--inter-node-combine-per-group", "--down-output-reset=end-of-iteration",
+          "--defer-iteration-completion", "--top_k=8", "--grouped-gemm-output-dimension=2048"]
+train = ["--backward-dx-use-forward-w1", "--reserve-saved-forward-slots=3",
+         "--saved-for-backward-slot-capacity-factor=1.5", "--up-gemm-workspace-capacity-factor=1.5"]
+for rank in range(16):
+    os.environ.update(RANK=str(rank), WORLD_SIZE="16", LOCAL_RANK=str(rank % 8),
+                      LOCAL_WORLD_SIZE="8", GROUP_RANK=str(rank // 8))
+    for backward in (False, True):
+        for n, t, d in ((3, 1024, 1024), (5, 8192, 7168)):
+            flags = common + (train if backward else []) + (["--trace-up-launch"] if n == 5 else [])
+            flags += [f"--num_tokens={t}", f"--token_dimension={d}"]
+            args, native, _ = resolve_config(flags, dict(num_forward_calls=3*n), enable_backward=backward)
+            assert args.inter_node_combine_per_group and args.down_output_reset == "end-of-iteration"
+            assert args.defer_iteration_completion and args.benchmark_backward == backward
+            assert args.backward_dx_use_forward_w1 == backward and args.num_forward_calls == 3*n
+            assert args.reserve_saved_forward_slots == 3
+            assert args.saved_for_backward_slot_capacity_factor == args.up_gemm_workspace_capacity_factor == 1.5
+            assert args.expert_gemm_dimension == 2048
+            values = dict(arg[2:].split("=", 1) for arg in native if arg.startswith("--") and "=" in arg)
+            assert (values["num_tokens"], values["token_dimension"], values["top_k"]) == (str(t), str(d), "8")
+print("64 profile configurations passed")
+PY
+```
 
 ### Backward start at call agreement on the Mac
 

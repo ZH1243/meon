@@ -8,6 +8,8 @@ Training programs can install meon in editable mode and call the two-node Hopper
 
 The three-layer example shares one proxy across all six forward and backward calls in each training step and checks each layer against dense PyTorch autograd. [H800 commands](docs/python-library.md#three-layer-training-on-h800) · [Example](examples/run_meon2.py)
 
+Training frameworks can pass `caller_allocated_outputs=True` to `initialize_proxy` and supply reusable tensors through `out=` on the explicit APIs. The three-layer examples share two dense buffers across calls and steps. [Ownership and layouts](docs/python-library.md#caller-allocated-outputs) · [Forward only](examples/run_forward3.py) · [Training with immediate SGD](examples/run_meon3.py) · [Paired H800 checks](docs/python-library.md#compare-caller-allocated-outputs-on-h800)
+
 ## First run on a Mac or Linux CPU
 
 From this checkout, with CMake 3.18+ and a C++17 compiler:

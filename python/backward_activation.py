@@ -127,7 +127,8 @@ class BackwardActivation:
         if self.input_grad is None:
             self.input_grad = InputGradient(self.torch, self.up.weights, self.send,
                                             outputs[0] if outputs is not None else None,
-                                            use_forward_w1=self.dx_use_forward_w1)
+                                            use_forward_w1=self.dx_use_forward_w1,
+                                            allocate_output=outputs is None)
         self._initial_outputs = None
 
     def _workspace(self, rows):
@@ -173,6 +174,10 @@ class BackwardActivation:
             bind_input_gradient(down, self.dh, self.input_grad.weights)()
             down.reset_outputs(down._written_output_rows)
             self.torch.cuda.current_stream(self.send.device).synchronize()
+            if self.original is None:
+                # Embedded calls rebind all destinations. Only the default
+                # session keeps a first gradient set, owned by the proxy.
+                self.input_grad.output = self.weight_grads.dw1 = self.weight_grads.dw2 = None
 
     def bind(self, down, up=None):
         """Compile before the barrier so every rank can immediately dispatch and compute."""
@@ -258,7 +263,6 @@ class BackwardActivation:
                 self.generator.manual_seed(seed)
                 self.send.normal_(generator=self.generator)
             else:
-                self.input_grad.output, self.weight_grads.dw1, self.weight_grads.dw2, ds = outputs
                 self.input_grad.refresh_weights(up.weights)
             if prepared_rows is None:
                 if grad_output is not None:
@@ -278,6 +282,7 @@ class BackwardActivation:
                                               restore_maps=restore_maps, prepared_rows=prepared_rows)
             try:
                 if grad_output is not None:
+                    self.input_grad.output, self.weight_grads.dw1, self.weight_grads.dw2, ds = outputs
                     from meon.score_gradients import packed_score_slots, scatter_score_gradients
                     with torch.cuda.nvtx.range("meon/backward/score_grad"):
                         score_positions = packed_score_slots(self.metadata, up, down)

@@ -442,6 +442,129 @@ class DelayedBackwardTests(unittest.TestCase):
 
 
 @unittest.skipIf(torch is None, "requires PyTorch")
+class CallerExampleTests(unittest.TestCase):
+    def test_configured_buffer_footprints(self):
+        import run_forward3
+        import run_meon3
+
+        ep = SimpleNamespace(local_experts=8, num_tokens=8192, token_dimension=7168, intermediate_size=2048, top_k=8,
+                             dtype=torch.bfloat16, device="meta")
+        forward = run_forward3.allocate_buffers(ep)
+        buffers = run_meon3.allocate_buffers(ep, check=False)
+        by_id = {id(t): t for t in (buffers.x, *buffers.outputs, buffers.grad_output)}
+        self.assertEqual(len(by_id), 2)
+        for outputs in buffers.gradients:
+            by_id.update((id(t), t) for t in outputs)
+        self.assertEqual(len(by_id), 5)
+        self.assertEqual(sum(t.numel() * t.element_size() for t in forward), 224 * 2**20)
+        self.assertEqual(sum(t.numel() * t.element_size() for t in by_id.values()), 896.25 * 2**20)
+        _, dw1, dw2, ds = buffers.gradients[0]
+        self.assertEqual((tuple(dw1.shape), dw1.stride()), ((8, 7168, 4096), (7168 * 4096, 1, 7168)))
+        self.assertTrue(dw2.is_contiguous() and ds.is_contiguous())
+        self.assertEqual(ds.dtype, torch.float32)
+
+    def test_forward3_reuses_two_addresses_and_keeps_independent_reference(self):
+        import run_forward
+        import run_forward3 as example
+
+        ep = MagicMock(local_experts=128, num_tokens=9, token_dimension=5, intermediate_size=3,
+                       dtype=torch.float32, device="cpu")
+        ep.__enter__.return_value = ep
+        calls, references = [], []
+
+        def forward(x, ids, scores, w1, w2, *, out):
+            self.assertFalse(torch.is_grad_enabled())
+            calls.append((x.data_ptr(), out.data_ptr()))
+            out.copy_(batched_experts(x, ids, w1, w2, scores))
+            if len(calls) % 3 == 1:
+                out.mul_(1.001)
+            return out, None
+
+        def check(x, *args, **kwargs):
+            if len(calls) % 3 != 1:
+                torch.testing.assert_close(x, references[-1], rtol=0, atol=0)
+            expected = run_forward.check_forward(x, *args, **kwargs)
+            references.append(expected)
+            return expected
+
+        ep.forward_pass = forward
+        argv = ["run_forward3.py", "--num_iterations=2", "--check", "--inter-node-combine-per-group",
+                "--down-output-reset=end-of-iteration", "--defer-iteration-completion"]
+        with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
+                patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), patch.object(sys, "argv", argv), \
+                patch.object(example, "initialize_proxy", return_value=ep) as initialize, \
+                patch.object(example.dist, "init_process_group"), patch.object(example.dist, "destroy_process_group"), \
+                patch.object(example.dist, "get_rank", return_value=0), patch.object(example.dist, "all_reduce"), \
+                patch.object(run_forward, "gather", lambda x: x.clone()), patch.object(example, "check_forward", check):
+            example.main()
+        initialize.assert_called_once_with(argv[3:], enable_backward=False, caller_allocated_outputs=True,
+                                           num_forward_calls=6)
+        a, b = calls[0]
+        self.assertNotEqual(a, b)
+        self.assertEqual(calls, [(a, b), (b, a), (a, b)] * 2)
+        self.assertEqual(len(references), 6)
+
+    def test_training3_immediate_and_checked_updates_match_training2(self):
+        import run_meon2 as baseline
+        import run_meon3 as example
+
+        def run(check, caller):
+            torch.manual_seed(87)
+            ep = SimpleNamespace(local_experts=128, num_tokens=9, token_dimension=5, intermediate_size=3, top_k=8,
+                                 dtype=torch.float32, device="cpu")
+            parameters = baseline.make_parameters(ep, check)
+            if caller:
+                buffers = example.allocate_buffers(ep, check)
+            calls, writes = [], []
+
+            def forward(x, ids, scores, w1, w2, *, out=None):
+                layer = next(i for i, (w, _) in enumerate(parameters) if w is w1)
+                calls.append(("F", layer))
+                leaves = tuple(t.detach().clone().requires_grad_() for t in (x, w1, w2, scores))
+                y = batched_experts(leaves[0], ids, *leaves[1:])
+                if caller:
+                    self.assertIs(out, buffers.outputs[layer])
+                    self.assertNotEqual(x.data_ptr(), out.data_ptr())
+                    out.copy_(y.detach())
+                return (out if caller else y.detach()), (y, leaves, layer)
+
+            def backward(grad, ctx, *, out=None):
+                y, leaves, layer = ctx
+                calls.append(("B", layer))
+                for i, pair in enumerate(parameters):
+                    updated = int(caller and not check and i > layer)
+                    self.assertEqual([w._version for w in pair], [v + updated for v in versions[i]])
+                grads = torch.autograd.grad(y, leaves, grad)
+                if not caller:
+                    return grads
+                self.assertIs(out, buffers.gradients[layer])
+                self.assertNotEqual(grad.data_ptr(), out[0].data_ptr())
+                writes.append(tuple(t.data_ptr() for t in out))
+                for dest, src in zip(out, grads):
+                    dest.copy_(src)
+                return out
+
+            ep.forward_pass, ep.backward_pass = forward, backward
+            for step in range(2):
+                versions = [[w._version for w in pair] for pair in parameters]
+                if caller:
+                    example.training_step(ep, parameters, buffers, step, check)
+                else:
+                    baseline.training_step(ep, parameters, step, check)
+            self.assertEqual(calls, [("F", 0), ("F", 1), ("F", 2), ("B", 2), ("B", 1), ("B", 0)] * 2)
+            if caller:
+                self.assertEqual(writes[:3], writes[3:])
+                self.assertEqual(len({w[1:] for w in writes}), 3 if check else 1)
+            return [w for pair in parameters for w in pair]
+
+        with patch.object(baseline, "gather", lambda x: x.detach().clone()), \
+                patch.object(baseline.dist, "get_rank", return_value=0), patch.object(baseline.dist, "all_reduce"):
+            for check in (False, True):
+                with self.subTest(check=check):
+                    torch.testing.assert_close(run(check, True), run(check, False), rtol=0, atol=0)
+
+
+@unittest.skipIf(torch is None, "requires PyTorch")
 class SavedBufferTests(unittest.TestCase):
     """Run the public session and its real capture/replay around a one-expert CPU projection."""
 
@@ -570,7 +693,7 @@ class SavedBufferTests(unittest.TestCase):
         ds.zero_()[tokens, slots] = (da * a).sum(1)
         return call.outputs
 
-    def checked_forward(self, rows, x=None, *, save=None, module=False):
+    def checked_forward(self, rows, x=None, *, save=None, module=False, destination=None):
         from meon import forward_pass
         from run_meon2 import dense_partial
 
@@ -582,7 +705,14 @@ class SavedBufferTests(unittest.TestCase):
         ids[chosen, torch.arange(rows) % 8] = 0
         inputs = (x, ids, scores, w1, w2)
         flags = {} if save is None else {"save_for_backward": save}
+        if destination is not None:
+            flags["out"] = destination
         out, ctx = forward_pass(self.ep, *inputs, **flags) if module else self.ep.forward_pass(*inputs, **flags)
+        if destination is not None:
+            self.assertIs(out, destination)
+            # The independent graph must keep the original layer input through
+            # backward, even after subsequent layers overwrite the arena.
+            x = x.detach().clone().requires_grad_()
         ref = dense_partial(x, ids, scores, w1, w2, 0, torch.float32)
         torch.testing.assert_close(out, ref)
         if save is True or (save is None and self.ep.enable_backward):
@@ -594,10 +724,13 @@ class SavedBufferTests(unittest.TestCase):
             self.assertIsNone(ctx)
         return out, (ctx, ref, (x, w1, w2, scores))
 
-    def checked_backward(self, entry, grad):
+    def checked_backward(self, entry, grad, *, destination=None):
         ctx, ref, leaves = entry
         expected = torch.autograd.grad(ref, leaves, grad)
-        actual = self.ep.backward_pass(grad, ctx)
+        actual = self.ep.backward_pass(grad, ctx, out=destination)
+        if destination is not None:
+            for returned, supplied in zip(actual, destination):
+                self.assertIs(returned, supplied)
         for value, reference in zip(actual, expected):
             torch.testing.assert_close(value, reference)
         return actual[0]
@@ -802,6 +935,27 @@ class SavedBufferTests(unittest.TestCase):
             for entry in reversed(entries):
                 grad = self.checked_backward(entry, grad)
             self.assertEqual([self.pointers(slot) for slot in pool.slots], pointers)
+            self.assertFalse(any(slot.in_use for slot in pool.slots))
+
+    def test_caller_outputs_reuse_dense_and_weight_buffers_across_saved_and_empty_routes(self):
+        import run_meon3
+
+        pool = self.start_proxy(3, 0.125, caller_allocated_outputs=True, num_forward_calls=6)
+        self.assertIsNone(self.ep.first_gradients)
+        buffers = run_meon3.allocate_buffers(self.ep, check=False)
+        slots = [self.pointers(slot) for slot in pool.slots]
+        for counts in ((5, 7, 3), (4, 0, 6)):
+            value, entries = buffers.x.normal_(), []
+            for rows, out in zip(counts, buffers.outputs):
+                out.fill_(float("nan"))
+                value, entry = self.checked_forward(rows, value, destination=out, module=True)
+                entries.append(entry)
+            grad = buffers.grad_output.normal_()
+            for entry, out in zip(reversed(entries), reversed(buffers.gradients)):
+                for tensor in out:
+                    tensor.fill_(float("nan"))
+                grad = self.checked_backward(entry, grad, destination=out)
+            self.assertEqual(slots, [self.pointers(slot) for slot in pool.slots])
             self.assertFalse(any(slot.in_use for slot in pool.slots))
 
     def test_saved_combine_maps_survive_overwrite_empty_routes_and_slot_reuse(self):

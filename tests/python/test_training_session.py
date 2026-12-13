@@ -284,16 +284,20 @@ class SessionTests(unittest.TestCase):
             binding = patch.object(torch.cuda, name, value)
             binding.start()
             self.addCleanup(binding.stop)
-        self.ep = meon.Proxy(torch, 0, None)
-        self.ep.device = torch.device("cpu")
         self.meta = SimpleNamespace(rank=0, _all=lambda value: [value], r=torch.empty(3, 8, dtype=torch.int32),
             staging=SimpleNamespace(source=torch.zeros(3, 4)), session=SimpleNamespace(weights=(torch.empty(3, 8),)))
-        self.w1, self.w2 = self.ep.bind_runtime(self.meta, 8, 3, 2)
-        self.assertEqual(self.w1.data_ptr(), self.ep.first_gradients[1].data_ptr())
-        self.w1, self.w2 = torch.randn_like(self.w1), torch.randn_like(self.w2)
         self.ids = torch.arange(8).expand(3, -1)
         self.s = torch.rand(3, 8)
         self.x = torch.randn(3, 4)
+        self.start_session()
+
+    def start_session(self, **options):
+        self.ep = meon.Proxy(torch, 0, None, **options)
+        self.ep.device = torch.device("cpu")
+        self.w1, self.w2 = self.ep.bind_runtime(self.meta, 8, 3, 2)
+        if not self.ep.caller_allocated_outputs:
+            self.assertEqual(self.w1.data_ptr(), self.ep.first_gradients[1].data_ptr())
+        self.w1, self.w2 = torch.randn_like(self.w1), torch.randn_like(self.w2)
         self.closed = []
 
         def engine():
@@ -325,6 +329,80 @@ class SessionTests(unittest.TestCase):
         self.ep._engine = engine()
         self.ep._resume(None)
         self.addCleanup(self.ep.close)
+
+    def test_default_session_keeps_first_gradients_and_rejects_out(self):
+        self.assertFalse(self.ep.caller_allocated_outputs)
+        inputs = (self.x, self.ids, self.s, self.w1, self.w2)
+        initial = self.ep.first_gradients
+        with self.assertRaisesRegex(ValueError, "caller_allocated_outputs=True"):
+            meon.forward_pass(self.ep, *inputs, out=torch.empty_like(self.x))
+        output, ctx = self.ep.forward_pass(*inputs)
+        with self.assertRaisesRegex(ValueError, "caller_allocated_outputs=True"):
+            meon.backward_pass(output, ctx, out=initial)
+        self.assertIs(self.ep.backward_pass(output, ctx), initial)
+        self.assertIsNone(self.ep.first_gradients)
+
+    def test_caller_layout_validation_overlap_and_collective_retry(self):
+        self.ep.close()
+        self.start_session(caller_allocated_outputs=True)
+        ep = self.ep
+        self.assertIsNone(ep.first_gradients)
+        inputs = self.x, self.ids, self.s, self.w1, self.w2
+        output = torch.empty_like(self.x)
+        votes = []
+        self.meta._all = lambda vote: votes.append(vote) or [vote]
+        with self.assertRaisesRegex(ValueError, "out="):
+            ep.moe(self.x.requires_grad_(), *inputs[1:])
+        with self.assertRaisesRegex(ValueError, "out="):
+            ep.forward_pass(*inputs)
+        for bad, error in (
+                (self.x.detach(), "overlaps x"),
+                (self.s.flatten()[:12].view_as(output), "overlaps scores"),
+                (self.ids[0].view(torch.float32)[:12].view_as(output), "overlaps expert_ids"),
+                (self.w1.mT.view(-1)[4:16].view_as(output), "overlaps w1"),
+                (self.w2.view(-1)[4:16].view_as(output), "overlaps w2"),
+                (output[:1], "shape"), (output.double(), "dtype"), (output.to("meta"), "cpu"),
+                (torch.empty(4, 3).T, "strides"), (torch.empty(1, 4).expand_as(output), "strides"),
+                (torch.empty(13)[1:].view_as(output), "aligned"),
+                (torch.empty_like(output, requires_grad=True), "autograd")):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                meon.forward_pass(ep, *inputs, out=bad)
+        self.assertTrue(all(v[1] == 0 and v[2] for v in votes))
+        self.assertEqual((ep._iteration, ep._operation), (0, 0))
+        result, ctx = meon.forward_pass(ep, *inputs, out=output)
+        self.assertIs(result, output)
+        self.assertEqual(result.data_ptr(), output.data_ptr())
+        with self.assertRaisesRegex(ValueError, "overlaps forward 0 w2"):
+            ep.forward_pass(*inputs[:3], self.w1.clone(), self.w2.clone(),
+                            out=self.w2.flatten()[:12].view_as(output))
+
+        # Four adjacent slices in one allocation, with nonzero storage offsets.
+        arena = torch.full((12 + 192 + 96 + 24,), float("nan"))
+        dx, dw1, dw2, ds = (arena[:12].view_as(self.x), arena[12:204].view(8, 6, 4).mT,
+                            arena[204:300].view_as(self.w2), arena[300:].view_as(self.s))
+        outputs = dx, dw1, dw2, ds
+        addresses = [t.data_ptr() for t in outputs]
+        votes.clear()
+        for bad, error in (
+                (None, "out="), (outputs[:3], "out="), (list(outputs), "out="),
+                ((None, dw1, dw2, ds), "dx"), ((dx, dw1.contiguous(), dw2, ds), "strides"),
+                ((dx, dw1, dw2.mT, ds), "dw2"), ((dx, dw1, dw2, ds.half()), "dscores"),
+                ((dx, dw1, dw2.to("meta"), ds), "dw2"), ((output, dw1, dw2, ds), "overlaps grad_output"),
+                ((dx, self.w1, dw2, ds), "overlaps forward 0 w1"),
+                ((dx, dw1, self.w2, ds), "overlaps forward 0 w2"),
+                ((dx, arena[8:200].view(8, 6, 4).mT, dw2, ds), "overlaps dx"),
+                ((dx, dw1, dw2, arena[296:320].view_as(ds)), "overlaps dw2"),
+                ((dx, dw1, dw2, torch.empty(25)[1:].view_as(ds)), "aligned")):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                ep.backward_pass(output, ctx, out=bad)
+        self.assertTrue(all(v[1] == 1 and v[2] for v in votes))
+        self.assertTrue(arena.isnan().all())
+        with patch.object(ep, "_allocate_gradients", side_effect=AssertionError("allocated gradients")):
+            gradients = meon.backward_pass(output, ctx, out=outputs)
+        for i, (actual, supplied) in enumerate(zip(gradients, outputs)):
+            self.assertIs(actual, supplied)
+            self.assertEqual(actual.data_ptr(), addresses[i])
+            self.assertTrue((actual == i + 1).all())
 
     def test_lifetime_retry_and_early_close(self):
         for invalid_id in (0, -1, 128):

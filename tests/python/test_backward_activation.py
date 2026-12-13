@@ -10,6 +10,7 @@ import sys
 import threading
 from types import SimpleNamespace
 import unittest
+import weakref
 from unittest.mock import Mock, patch
 
 try:
@@ -25,6 +26,75 @@ from backward_weights import WeightGradients, check_packed_x, check_weight_gradi
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class BackwardActivationTests(unittest.TestCase):
+    def test_caller_warmup_keeps_score_reduction_but_releases_all_gradient_storage(self):
+        from meon import Proxy, score_gradients
+        from rdma_proxy_worker import DownProjectionRunner, GroupedGemmRunner
+
+        source = torch.empty(4, 8)
+        meta = SimpleNamespace(r=torch.empty(4, 8, dtype=torch.int32), staging=SimpleNamespace(source=source))
+        for supplied in (False, True):
+            parameters = (torch.ones(2, 6, 8).mT, torch.ones(2, 3, 8)) if supplied else None
+            ep = Proxy(torch, 0, parameters, caller_allocated_outputs=True)
+            ep.device = source.device
+            up = GroupedGemmRunner.__new__(GroupedGemmRunner)
+            down = DownProjectionRunner.__new__(DownProjectionRunner)
+            with patch.object(ep, "_allocate_gradients", side_effect=AssertionError("full gradients")):
+                up.weights, down.weights = ep.bind_runtime(meta, 2, 3, 1)
+            self.assertIsNone(ep.first_gradients)
+            up.transposed_weights = up.weights.mT
+            up._prepared_binding = up._prepared_launch = up._prepared_plan = (up.weights,)
+            up.output_storage = up.output = torch.empty(4, 3)
+            up.tile_n, up.weight_storage = 2, True
+            down.up, down.routes, down._written_output_rows = up, 1, [1]
+            down.launch_gemm = (down.weights,)
+            down.inputs = SimpleNamespace(W_up=down.weights)
+            down.reset_outputs = lambda rows: None
+            down.packed_score_codes = torch.zeros(1, dtype=torch.int16)
+            scratch = [weakref.ref(t) for t in ep._warmup_dw]
+            writes = []
+
+            def write_weights(*args):
+                self.assertIs(model.weight_grads.dw1, scratch[0]())
+                self.assertIs(model.weight_grads.dw2, scratch[1]())
+                model.weight_grads.dw1.zero_()
+                model.weight_grads.dw2.zero_()
+                writes.append("dw")
+
+            def sync():
+                self.assertTrue(all(ref() is not None for ref in scratch))
+                writes.append("join")
+
+            dgated = Mock()
+            with patch.dict(sys.modules, {"quack.epilogue.library": SimpleNamespace(dgated_mod=dgated),
+                                         "quack.gemm_interface": SimpleNamespace(gemm=Mock())}), \
+                    patch.object(score_gradients, "decode_packed_score_codes",
+                                 wraps=score_gradients.decode_packed_score_codes) as decode, \
+                    patch.object(torch.cuda, "Event", Mock), patch.object(torch.cuda.nvtx, "range", contextlib.nullcontext), \
+                    patch.object(torch.cuda, "current_stream", return_value=SimpleNamespace(synchronize=sync)), \
+                    patch.object(torch, "empty_like", side_effect=AssertionError("dense gradient")), \
+                    patch.object(WeightGradients, "launch", write_weights), \
+                    patch("backward_activation.bind_input_gradient", new=lambda *a: lambda: writes.append("dx")):
+                model = BackwardActivation(torch, meta, up, ep.take_backward_warmup_outputs(),
+                                           dx_use_forward_w1=True)
+                dgated.assert_called_once_with("swiglu", has_scale=True, has_reduce=True)
+                model._workspace = lambda rows: (torch.empty(rows, 6), None)
+                model._pack_input = lambda rows: source[:rows]
+                model.dh, model.weighted_a = torch.empty(1, 6), up.output[:1]
+                model.bind = lambda down: (1, lambda: writes.append("dh"))
+                model.warmup(down)
+                decode.assert_called_once()
+            self.assertEqual(writes, ["dh", "dw", "dx", "join"])
+            self.assertIsNone(model.input_grad.output)
+            self.assertIsNone(model._initial_outputs)
+            self.assertIsNone(ep._warmup_dw)
+            self.assertEqual(model.score_partials.shape, (0, 2))
+            down.release_warmup_weights()
+            self.assertTrue(all(ref() is None for ref in scratch))
+            if supplied:
+                self.assertTrue(all((param == 1).all() for param in parameters))
+            up.bind_weights(torch.empty(2, 6, 8).mT)
+            self.assertEqual(up.weights.data_ptr(), up.transposed_weights.data_ptr())
+
     def test_warmup_decodes_only_packed_scores_before_stream_sync(self):
         from meon import score_gradients
 

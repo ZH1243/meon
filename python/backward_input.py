@@ -31,18 +31,18 @@ def bind_input_gradient(down, dh, weights):
 
 
 class InputGradient:
-    def __init__(self, torch, w1, source, output=None, *, use_forward_w1=False):
+    def __init__(self, torch, w1, source, output=None, *, use_forward_w1=False, allocate_output=True):
         self.torch = torch
         if use_forward_w1:
             # Only the packed path owns weights between launches.
             self.weights = None
-        elif output is None:
+        elif output is None and allocate_output:
             self.weights = interleaved_input_weights(w1)
         else:
             experts, hidden, channels = w1.shape
             self.weights = w1.new_empty((experts, channels, hidden))
             self.refresh_weights(w1)
-        self.output = torch.empty_like(source) if output is None else output
+        self.output = torch.empty_like(source) if output is None and allocate_output else output
         self.start = torch.cuda.Event(enable_timing=True)
         self.gemm_done = torch.cuda.Event(enable_timing=True)
 
@@ -99,6 +99,9 @@ class InputGradient:
         if defer_completion is not None:
             # Keep the bound GEMM and replay alive through the local clear.
             # The coordinator owns cancellation once this job is submitted.
+            # Per-group enqueue already bound dScores. The shared closure
+            # must not pin it while finish_backward_returns waits for sends.
+            scores = None
             defer_completion(iteration, down, finish_returns)
             return
         return self.start.elapsed_time(self.gemm_done), self.start.elapsed_time(inter.end)

@@ -24,6 +24,13 @@ def _aligned_contiguous(tensor):
     return dense.clone() if dense.data_ptr() % 16 else dense
 
 
+def _byte_span(tensor):
+    """Bound all referenced bytes, including holes in a strided input view."""
+    start = tensor.data_ptr()
+    extent = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+    return start, start + extent * tensor.element_size()
+
+
 class _InputStaging(AbstractContextManager):
     """Keep one call's registered input writes inside its admission attempt."""
 
@@ -115,12 +122,14 @@ class Proxy:
     close_request = object()
 
     @_accept_saved_forward_aliases
-    def __init__(self, torch, device, warmup_weights, *, enable_backward=True, check_router_inputs=True,
+    def __init__(self, torch, device, warmup_weights, *, enable_backward=True, caller_allocated_outputs=False,
+                 check_router_inputs=True,
                  reserve_saved_forward_slots=0, saved_for_backward_slot_capacity_factor=1.5):
         self._torch = torch
         self.device = torch.device("cuda", device)
         self._warmup_weights = warmup_weights
         self._enable_backward = enable_backward
+        self._caller_allocated_outputs = caller_allocated_outputs
         self._check_router_inputs = check_router_inputs
         self._reserve_saved_forward_slots = reserve_saved_forward_slots
         self._saved_for_backward_slot_capacity_factor = saved_for_backward_slot_capacity_factor
@@ -130,6 +139,7 @@ class Proxy:
         self._retiring_context = None
         self._contexts = {}
         self.first_gradients = None
+        self._warmup_dw = None
         self._iteration = 0
         self._operation = 0
 
@@ -139,31 +149,51 @@ class Proxy:
         return self._enable_backward
 
     @property
+    def caller_allocated_outputs(self):
+        """Whether every explicit call requires an out destination."""
+        return self._caller_allocated_outputs
+
+    @property
     def num_forward_calls(self):
         """Configured number of forward calls per rank."""
         return self.num_iterations
 
     def bind_runtime(self, metadata, local_experts, intermediate_size, num_iterations, control=None):
         # This runs inside the collectively checked training setup.
+        if not isinstance(self.caller_allocated_outputs, bool):
+            raise ValueError("caller_allocated_outputs must be a bool")
         worker.validate_saved_forward_reservation(self._reserve_saved_forward_slots,
                                                   self._saved_for_backward_slot_capacity_factor)
         self._metadata = metadata
         self._control = control or TrainingControl(metadata)
         self._send = metadata.staging.source
         self.num_tokens, self.token_dimension = self._send.shape
+        self.top_k = metadata.r.shape[1]
         self.dtype = self._send.dtype
         self.local_experts = local_experts
         self.intermediate_size = intermediate_size
         self.num_iterations = num_iterations
         if self.enable_backward:
-            self.first_gradients = self._allocate_gradients()
+            if self.caller_allocated_outputs:
+                # Only the two weight GEMMs need destinations during compute
+                # warmup. Never overwrite user-supplied warmup parameters.
+                self._warmup_dw = self._allocate_weight_pair()
+            else:
+                self.first_gradients = self._allocate_gradients()
         weights, self._warmup_weights = self._warmup_weights, None
         if weights is not None:
             return self._weight_views(*weights)
-        # A training session can borrow dW1/dW2. Forward-only warmup needs just
-        # the two forward operands, replaced when the first caller binds its weights.
-        warmup = self.first_gradients[1:3] if self.enable_backward else self._allocate_weight_pair()
+        warmup = self.first_gradients[1:3] if self.first_gradients is not None else self._warmup_dw
+        if warmup is None:
+            warmup = self._allocate_weight_pair()
         return tuple(w.zero_() for w in warmup)
+
+    def take_backward_warmup_outputs(self):
+        """Transfer warmup scratch to the worker. Only real combines need dX and dScores."""
+        if self._warmup_dw is None:
+            return self.first_gradients
+        dw, self._warmup_dw = self._warmup_dw, None
+        return (None, *dw, None)
 
     def reserve_saved_forwards(self, down, options, async_scatter):
         if not self.enable_backward or not self._reserve_saved_forward_slots:
@@ -197,12 +227,41 @@ class Proxy:
         self._check_tensor("w2", w2, (e, h, d), (self.dtype,))
         return _aligned_contiguous(w1.mT).mT, _aligned_contiguous(w2)
 
-    def _stage_forward(self, x, expert_ids, scores, w1, w2, staging):
+    def _check_outputs(self, outputs, inputs):
+        # Compare addresses, including offsets and mixed element sizes. An arena
+        # can supply several disjoint buffers. No CUDA work or storage copies.
+        spans = [(name, *_byte_span(tensor)) for name, tensor in inputs]
+        for ctx in self._contexts.values():
+            for i, (weight, _) in enumerate(ctx._weights, 1):
+                spans.append((f"forward {ctx._generation} w{i}", *_byte_span(weight)))
+        for name, tensor, shape, dtype, strides in outputs:
+            self._check_tensor(name, tensor, shape, (dtype,))
+            if tensor.stride() != strides:
+                raise ValueError(f"{name} requires strides {strides}")
+            if tensor.requires_grad or tensor.is_neg() or tensor.is_conj():
+                raise ValueError(f"{name} must be writable without autograd or lazy view transforms")
+            start, end = _byte_span(tensor)
+            if not start or start % 16:
+                raise ValueError(f"{name} requires a 16-byte aligned data pointer")
+            for other, lo, hi in spans:
+                if start < hi and lo < end:
+                    raise ValueError(f"{name} overlaps {other}")
+            spans.append((name, start, end))
+
+    def _stage_forward(self, x, expert_ids, scores, w1, w2, staging, out):
         torch, metadata = self._torch, self._metadata
         self._check_tensor("x", x, self._send.shape, (self.dtype,))
         self._check_tensor("expert_ids", expert_ids, metadata.r.shape, (torch.int32, torch.int64))
         self._check_tensor("scores", scores, metadata.r.shape, (torch.float32,))
         weights = self._weight_views(w1, w2)
+        if self.caller_allocated_outputs:
+            if out is None:
+                raise ValueError("caller_allocated_outputs=True requires forward_pass(..., out=output)")
+            self._check_outputs(
+                [("out", out, self._send.shape, self.dtype, (self.token_dimension, 1))],
+                [("x", x), ("expert_ids", expert_ids), ("scores", scores), ("w1", w1), ("w2", w2)])
+        elif out is not None:
+            raise ValueError("out requires caller_allocated_outputs=True")
         if self._check_router_inputs:
             ordered = expert_ids.sort(dim=1).values
             invalid = ((ordered[:, 0] < 0).any() | (ordered[:, -1] >= 128).any()
@@ -211,11 +270,11 @@ class Proxy:
                 raise ValueError("every token must select eight distinct global expert IDs in [0, 128)")
             if not (torch.isfinite(scores) & (scores >= 0)).all().item():
                 raise ValueError("scores must be finite and nonnegative")
-        output = torch.empty_like(self._send)
+        output = out if self.caller_allocated_outputs else torch.empty_like(self._send)
         staging.enqueue_forward(torch.cuda.current_stream(self.device), metadata, x, expert_ids, scores)
         return (*weights, output)
 
-    def _validate_backward(self, grad_output, ctx):
+    def _validate_backward(self, grad_output, ctx, out):
         if not self.enable_backward:
             raise ValueError("backward_pass requires enable_backward=True")
         if not isinstance(ctx, ForwardContext) or self._contexts.get(ctx._generation) is not ctx:
@@ -223,6 +282,19 @@ class Proxy:
         if any(_version(w) != version for w, version in ctx._weights):
             raise RuntimeError("expert weights changed between forward and backward")
         self._check_tensor("grad_output", grad_output, self._send.shape, (self.dtype,))
+        if self.caller_allocated_outputs:
+            if not isinstance(out, tuple) or len(out) != 4:
+                raise ValueError("caller_allocated_outputs=True requires out=(dx, dw1, dw2, dscores)")
+            e, d, h = self.local_experts, self.token_dimension, self.intermediate_size
+            self._check_outputs([
+                ("dx", out[0], self._send.shape, self.dtype, (d, 1)),
+                ("dw1", out[1], (e, d, 2 * h), self.dtype, (2 * h * d, 1, d)),
+                ("dw2", out[2], (e, h, d), self.dtype, (h * d, d, 1)),
+                ("dscores", out[3], self._metadata.r.shape, self._torch.float32, (self.top_k, 1)),
+            ], [("grad_output", grad_output)])
+            return grad_output, out
+        if out is not None:
+            raise ValueError("out requires caller_allocated_outputs=True")
         outputs = self.first_gradients if self.first_gradients is not None else self._allocate_gradients()
         return grad_output, outputs
 
@@ -299,15 +371,15 @@ class Proxy:
             ctx._retire()
         self._contexts.clear()
         self._engine = self._metadata = self._control = self._send = self.first_gradients = None
-        self._warmup_weights = None
+        self._warmup_weights = self._warmup_dw = None
 
-    def forward_pass(self, x, expert_ids, scores, w1, w2, save_for_backward=_DEFAULT_SAVE):
-        """Return owned O and a single-use context or None. Saving defaults to enable_backward."""
+    def forward_pass(self, x, expert_ids, scores, w1, w2, save_for_backward=_DEFAULT_SAVE, *, out=None):
+        """Return O and a single-use context or None. Caller allocation requires a dense out tensor."""
         if save_for_backward is _DEFAULT_SAVE:
             save_for_backward = self.enable_backward
-        return self._forward(x, expert_ids, scores, w1, w2, True, save_for_backward)
+        return self._forward(x, expert_ids, scores, w1, w2, True, save_for_backward, out=out)
 
-    def _forward(self, x, expert_ids, scores, w1, w2, can_backward, save_for_backward=True):
+    def _forward(self, x, expert_ids, scores, w1, w2, can_backward, save_for_backward=True, *, out=None):
         def prepare():
             if not isinstance(save_for_backward, bool):
                 raise ValueError("save_for_backward must be a bool")
@@ -320,7 +392,7 @@ class Proxy:
                 raise RuntimeError("all configured forwards have completed")
             if reuse_after_agreement:
                 self._metadata.check_forward_ready(self._iteration)
-            return self._stage_forward(x, expert_ids, scores, w1, w2, staging)
+            return self._stage_forward(x, expert_ids, scores, w1, w2, staging, out)
 
         torch = self._torch
         with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
@@ -341,10 +413,10 @@ class Proxy:
             self._operation += 1
             return output, ctx
 
-    def backward_pass(self, grad_output, ctx):
-        """Return owned dX, dW1, dW2 and FP32 dScores in the original top-k slot order."""
+    def backward_pass(self, grad_output, ctx, *, out=None):
+        """Return (dx, dw1, dw2, dscores). Caller allocation requires out in this order."""
         def prepare():
-            grad, outputs = self._validate_backward(grad_output, ctx)
+            grad, outputs = self._validate_backward(grad_output, ctx, out)
             if self._control.combined_backward:
                 staging.enqueue_backward(torch, self._metadata, grad, ctx, self._operation)
             return grad, outputs
@@ -391,12 +463,15 @@ class Proxy:
 
 
 @_accept_saved_forward_aliases
-def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=True, warmup_weights=None, **options):
+def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=True, warmup_weights=None,
+                     caller_allocated_outputs=False, **options):
     """Collectively initialize the H800 profile for training or forward-only execution.
 
     num_forward_calls limits successful forwards per rank. Omit it to inherit the
     configured budget. num_iterations is a compatibility alias.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
+    Set caller_allocated_outputs=True to require out= on the explicit APIs.
+    Use the default allocation mode for autograd.
     Set check_router_inputs=False to skip value checks only if every token has
     eight distinct expert IDs in [0, 128) and finite, nonnegative scores.
     Tensor shape, dtype and device checks remain enabled.
@@ -414,6 +489,7 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     torch = worker.import_torch_for_proxy(device)
     library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)
     proxy = Proxy(torch, device, warmup_weights, enable_backward=enable_backward,
+                  caller_allocated_outputs=caller_allocated_outputs,
                   check_router_inputs=args.check_router_inputs,
                   reserve_saved_forward_slots=args.reserve_saved_forward_slots,
                   saved_for_backward_slot_capacity_factor=args.saved_for_backward_slot_capacity_factor)
@@ -424,9 +500,9 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     return proxy
 
 
-def forward_pass(proxy, x, expert_ids, scores, w1, w2, save_for_backward=_DEFAULT_SAVE):
-    return proxy.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward)
+def forward_pass(proxy, x, expert_ids, scores, w1, w2, save_for_backward=_DEFAULT_SAVE, *, out=None):
+    return proxy.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward, out=out)
 
 
-def backward_pass(grad_output, ctx):
-    return ctx._proxy.backward_pass(grad_output, ctx)
+def backward_pass(grad_output, ctx, *, out=None):
+    return ctx._proxy.backward_pass(grad_output, ctx, out=out)

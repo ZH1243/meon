@@ -1,4 +1,4 @@
-"""Run the public API with application-owned data on two eight-GPU Hopper nodes."""
+"""Run the public API with application-owned data on one or two eight-GPU Hopper nodes."""
 
 import argparse
 import math
@@ -74,10 +74,10 @@ def main():
             w2 = torch.randn(e, h, d, **kw).mul_(1 / math.sqrt(h))
             for step in range(ep.num_forward_calls):
                 x = torch.randn(ep.num_tokens, d, **kw)
-                logits = torch.randn(ep.num_tokens, e * 16, device=ep.device)
+                logits = torch.randn(ep.num_tokens, ep.num_experts, device=ep.device)
                 if options.check and step == 1:
                     # Half the expert ranks produce zero rows but still consume all returns.
-                    logits.view(ep.num_tokens, 16, e)[:, 1::2].fill_(-torch.inf)
+                    logits.view(ep.num_tokens, ep.world_size, e)[:, 1::2].fill_(-torch.inf)
                 selected, ids = logits.topk(ep.top_k)
                 scores = selected.softmax(dim=-1)
                 if options.check:

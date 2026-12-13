@@ -30,13 +30,13 @@ class ConfigurationTests(unittest.TestCase):
         from benchmark_metadata_backend import BenchmarkMetadataBackend
 
         lib = worker.load_proxy_library(Path(os.environ["MEON_TEST_PROXY_LIBRARY"]).resolve())
-        for rank in range(16):
+        for world, rank in [(w, r) for w in (8, 16) for r in range(w)]:
             env = dict(RANK=str(rank), LOCAL_RANK=str(rank % 8), GROUP_RANK=str(rank // 8),
-                       LOCAL_WORLD_SIZE="8", WORLD_SIZE="16")
+                       LOCAL_WORLD_SIZE="8", WORLD_SIZE=str(world))
             for backward in (False, True):
                 for experts in (64, 128, 256):
                     for k in (4, 8, 16):
-                        with self.subTest(rank=rank, backward=backward, experts=experts, k=k), patch.dict(os.environ, env):
+                        with self.subTest(world=world, rank=rank, backward=backward, experts=experts, k=k), patch.dict(os.environ, env):
                             argv = ["--inter-node-combine-per-group", "--down-output-reset=end-of-iteration",
                                     "--defer-iteration-completion", f"--num_experts={experts}", f"--top_k={k}"]
                             if backward:
@@ -49,8 +49,39 @@ class ConfigurationTests(unittest.TestCase):
                             try:
                                 backend = BenchmarkMetadataBackend(lib, handle, None, None, weighted=True)
                                 self.assertEqual((backend.num_experts, backend.top_k), (experts, k))
+                                self.assertEqual(backend.config.num_nodes, world // 8)
                             finally:
                                 lib.rdma_proxy_destroy(handle)
+
+    def test_single_node_h800_keeps_compute_and_local_returns(self):
+        env = dict(RANK="7", LOCAL_RANK="7", GROUP_RANK="0", WORLD_SIZE="8", LOCAL_WORLD_SIZE="8",
+                   PEER_HOST="unused.example")
+        with patch.dict(os.environ, env):
+            common = ["--inter-node-combine-per-group", "--defer-iteration-completion", "--no-check-router-inputs",
+                      "--up-gemm-workspace-capacity-factor=1.5"]
+            for backward in (False, True):
+                flags = (["--backward-dx-use-forward-w1", "--reserve-saved-forward-slots=3",
+                          "--saved-for-backward-slot-capacity-factor=1.5"] if backward else ["--trace-up-launch"])
+                args, native, topology = resolve_config(common + flags, {}, enable_backward=backward)
+                self.assertEqual((topology["num_nodes"], topology["world_size"], topology["node_rank"]), (1, 8, 0))
+                self.assertEqual(Path(native[native.index("--config") + 1]).name, "single_node_config.json")
+                self.assertNotIn("--num_nodes=2", native)
+                self.assertNotIn("--peer_host=unused.example", native)
+                self.assertIn("--router_benchmark_early_forward_rdma_enabled=false", native)
+                self.assertIn("--num_tokens=8192", native)
+                self.assertIn("--token_dimension=7168", native)
+                self.assertTrue(args.intra_node_combine_publish_ready and args.inter_node_combine_per_group)
+                self.assertTrue(args.benchmark_metadata_exchange and args.pooled_up_gemm and args.weighted_contributions)
+                self.assertTrue(args.defer_iteration_completion and args.down_output_reset == "end-of-iteration")
+                self.assertFalse(args.rdma_return_token_results or args.check_rdma_return_token_results)
+                self.assertEqual((args.benchmark_backward, args.backward_dx_use_forward_w1), (backward, backward))
+                self.assertEqual((args.expert_gemm_dimension, args.down_sm_count), (2048, 124))
+            with self.assertRaisesRegex(ValueError, "at least two nodes"):
+                resolve_config(["--rdma-return-token-results"], {})
+            for world, local in (("4", "4"), ("8", "4"), ("24", "8")):
+                with patch.dict(os.environ, WORLD_SIZE=world, LOCAL_WORLD_SIZE=local):
+                    with self.assertRaisesRegex(ValueError, "one or two"):
+                        resolve_config(None, {})
 
     def test_launch_profiles_can_be_replaced_independently(self):
         env = dict(RANK="15", GROUP_RANK="1", LOCAL_RANK="7", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")

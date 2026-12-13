@@ -1,4 +1,4 @@
-"""Compare unsaved embedded forwards on two eight-GPU Hopper nodes."""
+"""Compare unsaved embedded forwards on one or two eight-GPU Hopper nodes."""
 
 import argparse
 import math
@@ -64,7 +64,7 @@ def main():
                 x = torch.randn(ep.num_tokens, d, **kw)
                 logits = torch.randn(ep.num_tokens, ep.num_experts, device=ep.device, generator=generator)
                 if options.check and step == 1:
-                    logits.view(ep.num_tokens, 16, e)[:, 1::2].fill_(-torch.inf)
+                    logits.view(ep.num_tokens, ep.world_size, e)[:, 1::2].fill_(-torch.inf)
                 selected, ids = logits.topk(ep.top_k)
                 scores = selected.softmax(-1)
                 if options.check:

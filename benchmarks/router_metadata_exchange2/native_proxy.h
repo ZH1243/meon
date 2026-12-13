@@ -50,7 +50,7 @@ typedef struct {
 } Rme2Stats;
 int rme2_abi_version(void);
 int rme2_set_batch_payload_copy(Rme2Proxy*, int enabled);
-/* Two-node only; configure before IPC connect/capture. Receiver copies the
+/* Configure before IPC connect/capture for route records. Receiver copies the
  * directory and all eight local records (including self) to mapped host memory.
  * No CPU-submitted D2H; gather always waits on receiver completion on the GPU.
  * Rejects staging-before-D2H ordering. */
@@ -74,19 +74,19 @@ int rme2_set_local_staging_after_d2h(Rme2Proxy*, int enabled);
  * N = remote node slice length, and system-fence stores before completion.
  * Never overwrite until all consumers/sends from the prior iteration finish. */
 int rme2_enable_direct_x3_x4(Rme2Proxy*, void** payload, uint64_t* bytes);
-/* Optional two-node receiver integration, after connect and before capture or
+/* Optional receiver integration, after connect and before capture or
  * the first submission. device_r points to this GPU's contiguous int32[T,top_k]
  * route table; retain its address until disconnect/destroy and regenerate it
  * only between iterations. The receiver copies it and the submitted local
  * node_offsets/x3/x4 into reusable mapped host storage. */
 int rme2_enable_source_snapshot(Rme2Proxy*, const int32_t* device_r);
-/* Optional two-node device views. Enable before RDMA initialization on both
- * peers. Local index values alias the completed IPC records. Each remote
+/* Optional device views. Enable before connecting IPC and any RDMA peers.
+ * Local index values alias the completed IPC records. Each remote
  * record also writes its index payload into separate registered GPU storage.
  * rdma_sent_bytes / rdma_received_bytes include both writes in this mode. */
 int rme2_enable_device_indices(Rme2Proxy*);
 /* Select on every rank before RDMA setup, in place of enable_device_indices.
- * Requires the weighted two-node receiver. The full and metadata waits cover
+ * Requires the weighted receiver. The full and metadata waits cover
  * both GPU lists and the pinned host records for the submitted epoch. */
 int rme2_enable_device_indices_and_weights(Rme2Proxy*);
 /* After connection, returns a stable int32 GPU pointer, capacity in elements.
@@ -99,7 +99,8 @@ int rme2_device_indices(Rme2Proxy*, int source, void** indices, int* capacity);
  * Same capacity, visibility and retirement contract as rme2_device_indices. */
 int rme2_device_weights(Rme2Proxy*, int source, void** weights, int* capacity);
 const char* rme2_error(void);
-/* Two-node variant. Supply both weight pointers or neither. Slots require
+/* Routed variant for one or two nodes. On one node enable the receiver
+ * kernel before connect. Supply both weight pointers or neither. Slots require
  * weights. All three buffers contain tokens * top_k entries. */
 int rme2_create_with_geometry(int rank, int device, int tokens, const char* name, double timeout,
         int validate, int core, int progressive, int barrier, int nodes, int node,
@@ -155,7 +156,8 @@ int rme2_capture_end(Rme2Proxy*, int launch_barrier);
  * Caller keeps captured tensors alive through disconnect/destroy. */
 int rme2_staging_capture_begin(Rme2Proxy*, void* cuda_stream);
 int rme2_staging_capture_end(Rme2Proxy*);
-/* Two-node submissions require node_offsets/x3/x4; single-node ignores them.
+/* Route records require node_offsets/x3/x4. Only the standalone single-node
+ * index format ignores them.
  * All input buffers must remain alive and unchanged until wait completes. */
 int rme2_submit(Rme2Proxy*, uint64_t iteration, const int32_t* offsets,
                 const int32_t* indices, const int32_t* node_offsets,
@@ -168,7 +170,7 @@ typedef const char* (*Rme2PayloadLastError)(void);
 /* Optional ABI 15 capability. The first epoch can use the same callback after
  * all ranks reserve their payload resources and agree they are ready. */
 int rme2_supports_initial_local_forwarding(void);
-/* Optional ABI 15 submission for one two-node split epoch. Retire any
+/* Optional ABI 15 submission for one split epoch. Retire any
  * preceding payload on every rank first. After publishing metadata, the worker
  * calls the native payload request once with epoch - 1 and the recorded staging
  * event. wait_metadata can return independently. A successful benchmark_route_views
@@ -180,7 +182,7 @@ int rme2_submit_with_local_forwarding(Rme2Proxy*, uint64_t iteration, const int3
                 const int32_t* x3, const uint8_t* x4, void* cuda_stream,
                 struct RdmaProxyHandle* payload, Rme2RequestLocalForwarding request, Rme2PayloadLastError last_error);
 int rme2_wait(Rme2Proxy*, Rme2Stats*);
-/* Optional two-node wait for the submitted 1-based epoch with a captured
+/* Optional wait for the submitted 1-based epoch with a captured
  * staging graph and source snapshot. Opens source_snapshot_view and
  * benchmark_route_views once the host records and owner-GPU indices are visible.
  * Staging can still be writing its destinations. With this wait alone, a
@@ -202,15 +204,15 @@ int rme2_view(Rme2Proxy*, int source, const int32_t** offsets,
  * through the next submit/destroy, available only after successful wait. */
 int rme2_x3_x4_view(Rme2Proxy*, const int32_t** x3, const uint8_t** x4, int* count);
 /* This local source's outgoing route after a successful full or metadata wait for the given
- * 1-based iteration. node_offsets has 3 entries. x3/x4 each have
- * node_offsets[2] valid entries and R has T*top_k. All four are read-only and
+ * 1-based iteration. node_offsets has nodes+1 entries. x3/x4 each have
+ * node_offsets[nodes] valid entries and R has T*top_k. All four are read-only and
  * borrowed through the next submit or destroy. */
 int rme2_source_snapshot_view(Rme2Proxy*, uint64_t iteration, const int32_t** node_offsets,
                               const int32_t** x3, const uint8_t** x4, const int32_t** r);
 /* Optional meon handoff using the descriptors in include/rdma_proxy_c_api.h.
  * Enable the source snapshot and call rme2_wait_metadata or rme2_wait successfully
  * for this 1-based iteration.
- * Supply storage for at least 16 sources and initialize both struct_size fields.
+ * Supply storage for at least nodes*8 sources and initialize both struct_size fields.
  * In weighted mode pass the base member of RdmaProxyBenchmarkWeightedRouting
  * with its full size to receive the pinned incoming and original FP32 weights.
  * On success routing->sources points to the supplied array, in global-rank order.

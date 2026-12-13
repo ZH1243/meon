@@ -17,22 +17,23 @@ void test_benchmark_route_views(bool weighted, bool slots, rme2::two::Geometry g
     using namespace rme2;
     constexpr int tokens = 32;
     const uint64_t epoch = (uint64_t{1} << 32) + 3;
+    const int nodes = geometry.num_nodes, world = geometry.source_count();
     const int k = geometry.top_k, capacity = tokens * k;
     const int header = geometry.expert_words(), last = 7 + geometry.local_experts();
     const auto words = two::words(capacity, weighted, slots, geometry);
     const auto route_offset = two::x3_x4_offset(capacity, weighted, slots, geometry);
-    check((route_offset + two::x3_x4_bytes(tokens) / 4) == words);
+    check((route_offset + (nodes == 2 ? two::x3_x4_bytes(tokens) / 4 : 0)) == words);
     check(receiver::flags_offset(capacity, weighted, slots, geometry) >= words * 4);
     std::vector<int32_t> arena(words);
     std::array<int32_t*, two::sources> records{};
-    for (int rank = 0; rank < two::sources; ++rank) {
+    for (int rank = 0; rank < world; ++rank) {
         const auto offset = two::record_offset(rank, capacity, weighted, slots, geometry);
         check(offset >= size_t(geometry.directory_size()));
         check(offset + two::stride(capacity, weighted, slots, geometry) <= route_offset);
         records[rank] = arena.data() + offset;
     }
     std::array<Installed, two::sources> installed{};
-    for (int rank = 0; rank < two::sources; ++rank) {
+    for (int rank = 0; rank < world; ++rank) {
         auto* h = records[rank];
         h[0] = two::magic;
         h[1] = two::record_version(weighted, slots, geometry);
@@ -57,26 +58,26 @@ void test_benchmark_route_views(bool weighted, bool slots, rme2::two::Geometry g
     int32_t remote_x3[] = {2, 7};
     uint8_t remote_x4[] = {0x80, 3};
     two::InstalledX3X4 remote{remote_x3, remote_x4, 2, epoch};
-    std::vector<int32_t> storage((receiver::source_snapshot_bytes(tokens, weighted, k) + 3) / 4);
-    const auto local = receiver::source_snapshot(storage.data(), tokens, weighted, k);
+    std::vector<int32_t> storage((receiver::source_snapshot_bytes(tokens, weighted, k, nodes) + 3) / 4);
+    const auto local = receiver::source_snapshot(storage.data(), tokens, weighted, k, nodes);
     check(local.x3 == local.r + capacity * (weighted ? 2 : 1));
     if (weighted) check(local.weights == reinterpret_cast<float*>(local.r + capacity));
-    check(local.x4 + 2 * tokens == reinterpret_cast<uint8_t*>(storage.data() + storage.size()));
+    check(local.x4 + nodes * tokens == reinterpret_cast<uint8_t*>(storage.data() + storage.size()));
     local.node_offsets[1] = 3;
     local.node_offsets[2] = 7;
     int event;
-    for (int node = 0; node < 2; ++node) {
-        const auto staged = local_staging_view(epoch, node, tokens, local, &event);
+    for (int node = 0; node < nodes; ++node) {
+        const auto staged = local_staging_view(epoch, node, tokens, local, &event, nodes);
         check(staged.struct_size == sizeof(staged) && staged.epoch == epoch && staged.staging_event == &event);
         check(staged.rows == (node ? 4u : 3u) && staged.x4 == local.x4 + local.node_offsets[node]);
     }
     local.node_offsets[1] = 0;
-    check(local_staging_view(epoch, 0, tokens, local, &event).rows == 0);
+    check(local_staging_view(epoch, 0, tokens, local, &event, nodes).rows == 0);
     local.node_offsets[1] = -1;
-    rejects([&] { local_staging_view(epoch, 1, tokens, local, &event); });
+    rejects([&] { local_staging_view(epoch, 1, tokens, local, &event, nodes); });
     local.node_offsets[1] = 3;
-    rejects([&] { local_staging_view(epoch, 0, tokens, local, nullptr); });
-    std::array<RdmaProxyBenchmarkSource, two::sources> sources{};
+    rejects([&] { local_staging_view(epoch, 0, tokens, local, nullptr, nodes); });
+    std::vector<RdmaProxyBenchmarkSource> sources(world);
     RdmaProxyBenchmarkScoreRouting scores{};
     auto& extended = scores.weighted;
     auto& route = extended.routing;
@@ -84,14 +85,14 @@ void test_benchmark_route_views(bool weighted, bool slots, rme2::two::Geometry g
     const auto size = slots ? sizeof(scores) : weighted ? sizeof(extended) : sizeof(route);
     route.struct_size = size;
     host.struct_size = sizeof(host);
-    auto collect = [&](uint64_t requested, int capacity = two::sources) {
+    auto collect = [&](uint64_t requested, int capacity = -1) {
         collect_benchmark_route_views(requested, tokens, installed, remote, local,
-                                      sources.data(), capacity, &route, &host, slots, k);
+                                      sources.data(), capacity < 0 ? world : capacity, &route, &host, slots, k, nodes);
     };
     collect(epoch);
-    check(route.num_sources == two::sources && route.sources == sources.data() && route.struct_size == size);
+    check(route.num_sources == world && route.sources == sources.data() && route.struct_size == size);
     if (weighted) check(extended.local_weights == local.weights && !extended.source_weights[0]);
-    for (int rank = 0; rank < two::sources; ++rank) {
+    for (int rank = 0; rank < world; ++rank) {
         check(sources[rank].offsets == installed[rank].offsets && sources[rank].indices == installed[rank].indices);
         check(sources[rank].count == static_cast<uint64_t>(rank));
         if (weighted && rank) {
@@ -103,11 +104,12 @@ void test_benchmark_route_views(bool weighted, bool slots, rme2::two::Geometry g
             }
         }
     }
-    check(route.remote_x3 == remote_x3 && route.remote_x4 == remote_x4 && route.remote_count == 2);
+    if (nodes == 1) check(!route.remote_x3 && !route.remote_x4 && !route.remote_count);
+    else check(route.remote_x3 == remote_x3 && route.remote_x4 == remote_x4 && route.remote_count == 2);
     check(!route.device_r && !route.device_node_offsets && !route.device_x3 && !route.device_x4);
-    check(host.node_offset_count == 3 && host.packed_count == 7 && host.assignment_count == uint64_t(capacity));
+    check(host.node_offset_count == uint64_t(nodes + 1) && host.packed_count == uint64_t(local.node_offsets[nodes]) && host.assignment_count == uint64_t(capacity));
     check(host.node_offsets == local.node_offsets && host.x3 == local.x3 && host.x4 == local.x4 && host.r == local.r);
-    rejects([&] { collect(epoch, two::sources - 1); });
+    rejects([&] { collect(epoch, world - 1); });
     --host.struct_size;
     rejects([&] { collect(epoch); });
     host.struct_size = sizeof(host);
@@ -117,21 +119,21 @@ void test_benchmark_route_views(bool weighted, bool slots, rme2::two::Geometry g
 
     // Reuse the descriptors for an empty generation. A stale last source or
     // remote slice must leave every output from the previous handoff intact.
-    for (int rank = 0; rank < two::sources; ++rank) {
+    for (int rank = 0; rank < world; ++rank) {
         records[rank][last] = 0;
         install(installed[rank], records[rank] + 6, nullptr, tokens, epoch + 1, false, geometry.local_experts(), k);
     }
     local.node_offsets[1] = local.node_offsets[2] = 0;
-    rejects([&] { collect(epoch + 1); });  // Remote view is stale.
+    if (nodes == 2) rejects([&] { collect(epoch + 1); });  // Remote view is stale.
     remote = {nullptr, nullptr, 0, epoch + 1};
-    installed.back().iteration = epoch;
+    installed[world - 1].iteration = epoch;
     rejects([&] { collect(epoch + 1); });
-    check(sources.back().count == two::sources - 1 && sources[1].count == 1);
-    check(route.remote_count == 2 && host.packed_count == 7);
-    installed.back().iteration = epoch + 1;
-    installed.back().count = 1;  // A live prefix needs an index pointer.
+    check(sources.back().count == world - 1 && sources[1].count == 1);
+    check(route.remote_count == (nodes == 2 ? 2u : 0u) && host.packed_count == (nodes == 2 ? 7u : 3u));
+    installed[world - 1].iteration = epoch + 1;
+    installed[world - 1].count = 1;  // A live prefix needs an index pointer.
     rejects([&] { collect(epoch + 1); });
-    installed.back().count = 0;
+    installed[world - 1].count = 0;
     collect(epoch + 1);
     check(!route.remote_count && !route.remote_x3 && !route.remote_x4 && !host.packed_count);
     for (const auto& view : sources) check(view.offsets && !view.indices && !view.count);
@@ -267,6 +269,11 @@ int main() {
                 test_benchmark_route_views(true, false, geometry);
                 test_benchmark_route_views(true, true, geometry);
                 test_device_index_endpoint(true, true, geometry, true);
+                const two::Geometry local{experts, k, 1};
+                check(local.valid() && local.local_experts() == experts / 8 && local.receiver_records() == 8);
+                test_benchmark_route_views(false, false, local);
+                test_benchmark_route_views(true, false, local);
+                test_benchmark_route_views(true, true, local);
             }
         }
         test_device_index_endpoint(true, true);

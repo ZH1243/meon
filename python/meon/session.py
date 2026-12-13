@@ -1,4 +1,4 @@
-"""Collective, rank-local API for the two-node Hopper MoE pipeline."""
+"""Collective, rank-local API for the Hopper MoE pipeline."""
 
 import math
 import threading
@@ -172,6 +172,7 @@ class Proxy:
         self.num_experts = getattr(metadata, "num_experts", 128)
         self.dtype = self._send.dtype
         self.local_experts = local_experts
+        self.world_size = self.num_experts // local_experts
         self.intermediate_size = intermediate_size
         self.num_iterations = num_iterations
         if self.enable_backward:
@@ -471,7 +472,7 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     num_forward_calls limits successful forwards per rank. Omit it to inherit the
     configured budget. num_iterations is a compatibility alias.
     Use the same num_experts (64, 128 or 256) and top_k (4, 8 or 16) on all
-    16 ranks. Each GPU owns num_experts // 16 consecutive experts.
+    8 or 16 ranks. Each GPU owns num_experts // WORLD_SIZE consecutive experts.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
     Set caller_allocated_outputs=True to require out= on the explicit APIs.
     Use the default allocation mode for autograd.

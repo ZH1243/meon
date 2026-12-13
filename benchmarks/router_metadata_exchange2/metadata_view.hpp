@@ -6,6 +6,7 @@
 
 namespace rme2 {
 constexpr int gpus = 8, experts = 128, epg = 16, header_words = epg + 2;
+constexpr int max_local_experts = 256 / gpus;
 // Header: absolute source begin, then epg+1 normalized offsets. The arrays
 // remain in pinned storage; installation changes only this view and progress.
 struct Installed {
@@ -13,10 +14,10 @@ struct Installed {
     const int32_t* indices = nullptr;
     int count = 0;
     uint64_t iteration = 0;
-    std::array<int32_t, epg> heads{}, tails{};
+    std::array<int32_t, max_local_experts> heads{}, tails{};
 };
 inline int check_header(const int32_t* header, int capacity, int count_experts = epg) {
-    if (count_experts < 1 || count_experts > epg)
+    if (count_experts < 1 || count_experts > max_local_experts)
         throw std::runtime_error("invalid expert count");
     const auto* offsets = header + 1;
     if (header[0] < 0 || header[0] > capacity || offsets[0] != 0 ||

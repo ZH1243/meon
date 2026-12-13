@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
+from datetime import timedelta
 import os
 from pathlib import Path
 import sys
@@ -31,6 +32,18 @@ class DownInputs:
     route_weights: object
 
 
+def init_test_group(test):
+    import torch.distributed as dist
+
+    # A torchrun store survives group destruction. PyTorch 1.13 reuses
+    # its first barrier key when another test initializes the default group.
+    timeout = timedelta(seconds=30)
+    store, rank, world = next(dist.rendezvous("env://", timeout=timeout))
+    dist.init_process_group("gloo", store=dist.PrefixStore(test.id(), store),
+                            rank=rank, world_size=world, timeout=timeout)
+    test.addCleanup(dist.destroy_process_group)
+
+
 def batched_experts(x, ids, w1, w2, scores):
     # Evaluate all selected experts per token in one batch. The example's
     # reference instead enumerates each owner's local experts.
@@ -45,7 +58,7 @@ class DelayedBackwardTests(unittest.TestCase):
         import run_forward
 
         def run(mode):
-            ep = MagicMock(local_experts=8, num_experts=128, top_k=8, token_dimension=4, intermediate_size=3, num_tokens=7, num_forward_calls=3,
+            ep = MagicMock(local_experts=8, num_experts=128, world_size=16, top_k=8, token_dimension=4, intermediate_size=3, num_tokens=7, num_forward_calls=3,
                            device=torch.device("cpu"), dtype=torch.float32)
             ep.forward_pass.return_value = (None, None)
             with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
@@ -392,27 +405,39 @@ class DelayedBackwardTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "layer 2 dScores"):
             run(corrupt_slots=True)
 
-    @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") in ("2", "8"), "requires two or eight torchrun ranks")
     def test_sharded_reference_matches_a_single_composed_autograd_graph(self):
         import run_forward
         import run_meon2 as example
         import torch.distributed as dist
 
-        dist.init_process_group("gloo")
-        self.addCleanup(dist.destroy_process_group)
+        init_test_group(self)
         rank = dist.get_rank()
-        local, owned = slice(rank * 4, (rank + 1) * 4), slice(rank * 2, (rank + 1) * 2)
+        world = dist.get_world_size()
+        per_gpu = 16 if world == 8 else 2
+        experts = world * per_gpu
+        local = slice(rank * 4, (rank + 1) * 4)
+        owned = slice(rank * per_gpu, (rank + 1) * per_gpu)
         generator = torch.Generator().manual_seed(91)
-        value = torch.randn(8, 5, generator=generator).requires_grad_()
+        value = torch.randn(4 * world, 5, generator=generator).requires_grad_()
         layers, outputs, routes, parameters = [], [], [], []
         for layer in range(3):
-            ids = torch.rand(8, 4, generator=generator).topk(2).indices
-            if layer == 1:
-                ids = torch.tensor([1, 0]).expand_as(ids)
-            scores = torch.rand(8, 2, generator=generator)
-            scores[0, 1] = 0
-            w1 = torch.randn(4, 5, 6, generator=generator).mul_(0.5).requires_grad_()
-            w2 = torch.randn(4, 3, 5, generator=generator).mul_(0.6).requires_grad_()
+            if world == 8:
+                from stack_routes import layer_route
+                # Build the same full graph on every rank, including the
+                # checked example's empty odd GPUs and zero-weight routes.
+                ep = SimpleNamespace(num_tokens=len(value), num_experts=experts, top_k=8, world_size=world, device="cpu")
+                with torch.random.fork_rng(devices=[]):
+                    torch.manual_seed(112 + layer)
+                    ids, scores = layer_route(ep, 0, layer, True)
+            else:
+                ids = torch.rand(8, 4, generator=generator).topk(2).indices
+                if layer == 1:
+                    ids = torch.tensor([1, 0]).expand_as(ids)
+                scores = torch.rand(8, 2, generator=generator)
+                scores[0, 1] = 0
+            w1 = torch.randn(experts, 5, 6, generator=generator).mul_(0.5).requires_grad_()
+            w2 = torch.randn(experts, 3, 5, generator=generator).mul_(0.6).requires_grad_()
             layers.append((value, w1, w2, scores.requires_grad_()))
             value = batched_experts(value, ids, w1, w2, scores)
             outputs.append(value.detach()[local])
@@ -428,7 +453,7 @@ class DelayedBackwardTests(unittest.TestCase):
         # PyTorch 1.13 Gloo implements list all_gather. Production uses NCCL's
         # contiguous all_gather_into_tensor for the same rank-major ordering.
         def gather(tensor):
-            parts = [torch.empty_like(tensor.contiguous()) for _ in range(2)]
+            parts = [torch.empty_like(tensor.contiguous()) for _ in range(world)]
             dist.all_gather(parts, tensor.contiguous())
             return torch.cat(parts)
 
@@ -446,15 +471,16 @@ class CallerExampleTests(unittest.TestCase):
     def test_routing_shapes_and_empty_odd_ranks(self):
         from stack_routes import layer_route
 
-        for experts in (64, 128, 256):
+        for world, experts in [(w, e) for w in (8, 16) for e in (64, 128, 256)]:
             for k in (4, 8, 16):
-                ep = SimpleNamespace(num_tokens=9, num_experts=experts, top_k=k, device="cpu")
+                ep = SimpleNamespace(num_tokens=9, num_experts=experts, world_size=world,
+                                     top_k=k, device="cpu")
                 for layer in range(3):
                     ids, scores = layer_route(ep, 1 - layer, layer, True)
                     self.assertEqual(ids.shape, (9, k))
                     self.assertEqual(scores.shape, ids.shape)
                     self.assertTrue((ids < experts).all() and (ids >= 0).all())
-                    self.assertTrue(((ids // (experts // 16)) % 2 == 0).all())
+                    self.assertTrue(((ids // (experts // world)) % 2 == 0).all())
                     self.assertTrue((ids.sort(dim=1).values.diff(dim=1) > 0).all())
                     self.assertTrue((scores[:2, layer] == 0).all())
 
@@ -472,7 +498,7 @@ class CallerExampleTests(unittest.TestCase):
                 args = [] if ms is None else [f"--forward-sleep-ms={ms}"]
                 with self.subTest(example=example.__name__, args=args):
                     events = []
-                    ep = MagicMock(local_experts=8, num_experts=128, num_tokens=9, token_dimension=5, intermediate_size=3,
+                    ep = MagicMock(local_experts=8, num_experts=128, world_size=16, num_tokens=9, token_dimension=5, intermediate_size=3,
                                    top_k=8, dtype=torch.float32, device="cpu")
                     ep.__enter__.return_value = ep
 
@@ -528,11 +554,18 @@ class CallerExampleTests(unittest.TestCase):
         self.assertTrue(dw2.is_contiguous() and ds.is_contiguous())
         self.assertEqual(ds.dtype, torch.float32)
 
+        ep.local_experts = 16  # 128 global experts on one node
+        local = run_meon3.allocate_buffers(ep, check=False)
+        unique = {id(t): t for grads in local.gradients for t in grads}
+        self.assertEqual(len(unique), 5)
+        self.assertEqual(sum(t.numel() * t.element_size() for t in unique.values()), 1568.25 * 2**20)
+        self.assertEqual(local.gradients[0][1].shape, (16, 7168, 4096))
+
     def test_forward3_reuses_two_addresses_and_keeps_independent_reference(self):
         import run_forward
         import run_forward3 as example
 
-        ep = MagicMock(local_experts=128, num_experts=128, top_k=8, num_tokens=9, token_dimension=5, intermediate_size=3,
+        ep = MagicMock(local_experts=128, num_experts=128, world_size=16, top_k=8, num_tokens=9, token_dimension=5, intermediate_size=3,
                        dtype=torch.float32, device="cpu")
         ep.__enter__.return_value = ep
         calls, references = [], []
@@ -576,7 +609,7 @@ class CallerExampleTests(unittest.TestCase):
         def run(check, caller, experts=128, k=8):
             torch.manual_seed(87)
             # Simulate the whole expert bank in one CPU process.
-            ep = SimpleNamespace(local_experts=experts, num_experts=experts, num_tokens=9,
+            ep = SimpleNamespace(local_experts=experts, num_experts=experts, world_size=16, num_tokens=9,
                                  token_dimension=5, intermediate_size=3, top_k=k, dtype=torch.float32, device="cpu")
             parameters = baseline.make_parameters(ep, check)
             if caller:
@@ -935,12 +968,11 @@ class SavedBufferTests(unittest.TestCase):
             (FORWARD, 0, 0, False), (FORWARD, 1, 1, False), (FORWARD, 2, 2, False)])
         self.assertIsNone(self.ep._engine)
 
-    @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") in ("2", "8"), "requires two or eight torchrun ranks")
     def test_forward_only_gloo_admission_retry_and_peer_close(self):
         import torch.distributed as dist
 
-        dist.init_process_group("gloo")
-        self.addCleanup(dist.destroy_process_group)
+        init_test_group(self)
         rank = dist.get_rank()
 
         def votes(value):

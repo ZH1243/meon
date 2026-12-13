@@ -20,6 +20,6 @@ py-modules = [
 ]
 
 [tool.setuptools.data-files]
-"share/meon/config" = ["config/node0_config.json", "config/node1_config.json", "config/two_node_torchrun.args", "config/h800_training.args"]
+"share/meon/config" = ["config/single_node_config.json", "config/node0_config.json", "config/node1_config.json", "config/two_node_torchrun.args", "config/h800_training.args"]
 "share/meon/metadata" = ["metadata/metadata_cute.py"]
 "share/meon/benchmarks/router_metadata_exchange2" = ["benchmarks/router_metadata_exchange2/native.py"]

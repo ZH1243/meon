@@ -80,9 +80,10 @@ class NativeAbiTests(unittest.TestCase):
     def test_submit_passes_the_native_target_only_for_armed_epochs(self):
         proxy = Proxy.__new__(Proxy)
         proxy.handle, proxy.nodes, proxy.lib = 123, 2, MagicMock()
+        proxy.route_records = True
         proxy.lib.rme2_submit.return_value = proxy.lib.rme2_submit_with_local_forwarding.return_value = 0
         proxy.num_experts, proxy.top_k = 128, 8
-        plan = MagicMock(num_experts=128, top_k=8)
+        plan = MagicMock(num_nodes=2, num_experts=128, top_k=8)
         for pointer, address in zip((plan.expert_offsets, plan.expert_token_indices, plan.node_offsets,
                                      plan.x3, plan.x4), range(10, 15)):
             pointer.data_ptr.return_value = address
@@ -92,6 +93,26 @@ class NativeAbiTests(unittest.TestCase):
         proxy.submit(2, plan, stream, local_forwarding=target)
         proxy.lib.rme2_submit.assert_called_once_with(123, 1, 10, 11, 12, 13, 14, 20)
         proxy.lib.rme2_submit_with_local_forwarding.assert_called_once_with(123, 2, 10, 11, 12, 13, 14, 20, *target)
+
+    def test_local_receiver_uses_geometry_and_submits_local_route(self):
+        lib = MagicMock()
+        lib.rme2_abi_version.return_value = 15
+        for name in ("create_with_geometry", "set_batch_payload_copy", "set_d2h_after_local_staging",
+                     "set_local_staging_after_d2h", "set_receiver_kernel", "set_receiver_overlap_exchange", "submit"):
+            getattr(lib, "rme2_" + name).return_value = 0
+        with patch("native.C.CDLL", return_value=lib):
+            proxy = Proxy("unused.so", 0, 0, 33, "/test", 120, True, -1, nodes=1, receiver_kernel=True)
+        self.assertEqual(proxy.experts_per_gpu, 16)
+        lib.rme2_create.assert_not_called()
+        self.assertEqual(lib.rme2_create_with_geometry.call_args.args[-8:-4], (1, 0, 128, 8))
+        plan = MagicMock(num_nodes=1, num_experts=128, top_k=8)
+        stream = SimpleNamespace(cuda_stream=17)
+        proxy.submit(1, plan, stream)
+        self.assertEqual(lib.rme2_submit.call_args.args[4:7],
+                         (plan.node_offsets.data_ptr(), plan.x3.data_ptr(), plan.x4.data_ptr()))
+        plan.num_nodes = 2
+        with self.assertRaisesRegex(ValueError, "shapes differ"):
+            proxy.submit(2, plan, stream)
 
     def test_full_wait_counters_survive_the_next_wait(self):
         proxy = Proxy.__new__(Proxy)

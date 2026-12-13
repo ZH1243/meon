@@ -38,8 +38,10 @@ class Proxy:
                  nodes=1, node=0, d2h_after_local_staging=False, local_staging_after_d2h=False,
                  receiver_kernel=False, receiver_overlap_exchange=False, weights=None, expert_slots=None,
                  num_experts=128, top_k=8):
-        extended = (num_experts, top_k) != (128, 8)
-        if num_experts not in (64, 128, 256) or top_k not in (4, 8, 16) or (extended and nodes != 2):
+        # The standalone single-node benchmark still uses its legacy index-only layout.
+        self.route_records = nodes == 2 or receiver_kernel
+        extended = (num_experts, top_k) != (128, 8) or (nodes == 1 and receiver_kernel)
+        if num_experts not in (64, 128, 256) or top_k not in (4, 8, 16) or (extended and not self.route_records):
             raise ValueError("unsupported metadata routing shape")
         self.num_experts, self.top_k = num_experts, top_k
         self.experts_per_gpu = num_experts // (nodes * 8)
@@ -217,11 +219,11 @@ class Proxy:
         self.check(self.lib.rme2_staging_capture_end(self.handle))
 
     def submit(self, iteration, plan, stream, *, local_forwarding=()):
-        if self.nodes == 2 and (getattr(plan, "num_experts", 128), getattr(plan, "top_k", 8)) != (
-                self.num_experts, self.top_k):
+        if self.route_records and (getattr(plan, "num_nodes", 2), getattr(plan, "num_experts", 128),
+                                   getattr(plan, "top_k", 8)) != (self.nodes, self.num_experts, self.top_k):
             raise ValueError("metadata plan and exchange routing shapes differ")
         route_pointers = ((plan.node_offsets.data_ptr(), plan.x3.data_ptr(), plan.x4.data_ptr())
-                          if self.nodes == 2 else (None,) * 3)
+                          if self.route_records else (None,) * 3)
         submit = self.lib.rme2_submit_with_local_forwarding if local_forwarding else self.lib.rme2_submit
         self.check(submit(self.handle, iteration, plan.expert_offsets.data_ptr(),
                           plan.expert_token_indices.data_ptr(), *route_pointers, stream.cuda_stream, *local_forwarding))

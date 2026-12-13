@@ -29,7 +29,7 @@ __global__ void consume_host(const int32_t* arena, const int32_t* host, int node
     __shared__ int bad;
     if (threadIdx.x == 0) bad = 0;
     __syncthreads();
-    for (int slot = 0; slot < rme2::receiver::records; ++slot) {
+    for (int slot = 0; slot < geometry.receiver_records(); ++slot) {
         const size_t offset = two::record_offset(slot, capacity, weighted, slots, geometry);
         if (threadIdx.x == 0 && (results[slot].epoch != epoch || results[slot].error))
             atomicOr(&bad, 1);
@@ -69,20 +69,20 @@ constexpr size_t source_guard_bytes = 16;
 constexpr uint8_t source_guard = 0x5a;
 
 ReceiverSourceCopy source_copy(Device& d, int tokens, bool weighted, rme2::two::Geometry geometry) {
-    const auto input = rme2::receiver::source_snapshot(d.source_device, tokens, weighted, geometry.top_k);
+    const auto input = rme2::receiver::source_snapshot(d.source_device, tokens, weighted, geometry.top_k, geometry.num_nodes);
     return {input.node_offsets, input.x3, input.x4, input.r,
-            rme2::receiver::source_snapshot(d.source_mapped, tokens, weighted, geometry.top_k), input.weights};
+            rme2::receiver::source_snapshot(d.source_mapped, tokens, weighted, geometry.top_k, geometry.num_nodes), input.weights};
 }
 
 void prepare_source(Device& d, int tokens, int source, int pattern, uint64_t epoch, bool weighted, rme2::two::Geometry geometry) {
-    const auto bytes = rme2::receiver::source_snapshot_bytes(tokens, weighted, geometry.top_k);
+    const auto bytes = rme2::receiver::source_snapshot_bytes(tokens, weighted, geometry.top_k, geometry.num_nodes);
     // Give input tails a different value from the output guard to catch over-copies.
     d.source_cpu.assign((bytes + 3) / 4, -1);
-    const auto input = rme2::receiver::source_snapshot(d.source_cpu.data(), tokens, weighted, geometry.top_k);
+    const auto input = rme2::receiver::source_snapshot(d.source_cpu.data(), tokens, weighted, geometry.top_k, geometry.num_nodes);
     const int lengths[][2] = {{0, 0}, {tokens, tokens}, {tokens, 0}, {0, tokens},
                               {tokens / 2, (tokens + 1) / 2}};
     input.node_offsets[0] = 0;
-    for (int node = 0; node < 2; ++node) {
+    for (int node = 0; node < geometry.num_nodes; ++node) {
         const int count = lengths[pattern][node];
         const int first = input.node_offsets[node];
         input.node_offsets[node + 1] = first + count;
@@ -100,15 +100,15 @@ void prepare_source(Device& d, int tokens, int source, int pattern, uint64_t epo
 }
 
 void check_source(Device& d, int tokens, bool enabled, bool weighted, rme2::two::Geometry geometry) {
-    const auto bytes = rme2::receiver::source_snapshot_bytes(tokens, weighted, geometry.top_k);
+    const auto bytes = rme2::receiver::source_snapshot_bytes(tokens, weighted, geometry.top_k, geometry.num_nodes);
     std::vector<int32_t> expected((bytes + source_guard_bytes + 3) / 4);
     std::memset(expected.data(), source_guard, expected.size() * sizeof(int32_t));
     if (enabled) {
-        const auto input = rme2::receiver::source_snapshot(d.source_cpu.data(), tokens, weighted, geometry.top_k);
-        const auto out = rme2::receiver::source_snapshot(expected.data(), tokens, weighted, geometry.top_k);
-        std::copy_n(input.node_offsets, 3, out.node_offsets);
-        std::copy_n(input.x3, input.node_offsets[2], out.x3);
-        std::copy_n(input.x4, input.node_offsets[2], out.x4);
+        const auto input = rme2::receiver::source_snapshot(d.source_cpu.data(), tokens, weighted, geometry.top_k, geometry.num_nodes);
+        const auto out = rme2::receiver::source_snapshot(expected.data(), tokens, weighted, geometry.top_k, geometry.num_nodes);
+        std::copy_n(input.node_offsets, geometry.num_nodes + 1, out.node_offsets);
+        std::copy_n(input.x3, input.node_offsets[geometry.num_nodes], out.x3);
+        std::copy_n(input.x4, input.node_offsets[geometry.num_nodes], out.x4);
         std::copy_n(input.r, geometry.top_k * tokens, out.r);
         if (weighted) std::copy_n(input.weights, geometry.top_k * tokens, out.weights);
     }
@@ -134,7 +134,7 @@ void run(int tokens, bool overlap_exchange, bool weighted = false, bool slots = 
         peers.ptr[g] = d.arena;
         check(cudaHostAlloc(reinterpret_cast<void**>(&d.host), words * 4, cudaHostAllocMapped));
         check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d.mapped), d.host, 0));
-        check(cudaHostAlloc(reinterpret_cast<void**>(&d.results), receiver::records * sizeof(receiver::Result), cudaHostAllocMapped));
+        check(cudaHostAlloc(reinterpret_cast<void**>(&d.results), geometry.receiver_records() * sizeof(receiver::Result), cudaHostAllocMapped));
         check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d.mapped_results), d.results, 0));
         check(cudaHostAlloc(reinterpret_cast<void**>(&d.consumer_status), 4, cudaHostAllocMapped));
         check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d.mapped_consumer_status), d.consumer_status, 0));
@@ -142,7 +142,7 @@ void run(int tokens, bool overlap_exchange, bool weighted = false, bool slots = 
         check(cudaMalloc(reinterpret_cast<void**>(&d.values), capacity * 4));
         if (weighted)
             check(cudaMalloc(reinterpret_cast<void**>(&d.weight_storage), (8 * capacity + 2) * sizeof(float)));
-        const auto bytes = receiver::source_snapshot_bytes(tokens, weighted, geometry.top_k);
+        const auto bytes = receiver::source_snapshot_bytes(tokens, weighted, geometry.top_k, geometry.num_nodes);
         check(cudaMalloc(reinterpret_cast<void**>(&d.source_device), bytes));
         check(cudaHostAlloc(reinterpret_cast<void**>(&d.source_host), bytes + source_guard_bytes, cudaHostAllocMapped));
         check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d.source_mapped), d.source_host, 0));
@@ -155,7 +155,7 @@ void run(int tokens, bool overlap_exchange, bool weighted = false, bool slots = 
         check(cudaDeviceSynchronize());
     }
     uint64_t epoch = uint64_t{1} << 32; // Exercise both halves of the wire epoch.
-    for (int node = 0; node < 2; ++node) {
+    for (int node = 0; node < geometry.num_nodes; ++node) {
         // Reuse every allocation/flag. Include empty, balanced, concentrated,
         // shrinking and growing records, both banks and partial CUDA blocks.
         for (int pattern = 0; pattern < 5; ++pattern) {
@@ -165,13 +165,13 @@ void run(int tokens, bool overlap_exchange, bool weighted = false, bool slots = 
                 auto& d = gpu[source];
                 std::fill(d.host, d.host + words, sentinel);
                 *d.consumer_status = sentinel;
-                for (int s = 0; s < receiver::records; ++s) d.results[s] = {};
+                for (int s = 0; s < geometry.receiver_records(); ++s) d.results[s] = {};
                 d.offsets_cpu.assign(geometry.num_experts + 1, 0);
                 d.values_cpu.resize(capacity);
                 const int routes = pattern == 0 ? 0 : pattern == 4 ? capacity / 3 : capacity;
                 for (int i = 0; i < routes; ++i) {
                     const int e = pattern == 2 ? ((source + 1) % 8 + node * 8) * geometry.local_experts() :
-                                  pattern == 3 ? ((source + 3) % 8 + (1 - node) * 8) * geometry.local_experts() : i % geometry.num_experts;
+                                  pattern == 3 ? ((source + 3) % 8 + (geometry.num_nodes - 1 - node) * 8) * geometry.local_experts() : i % geometry.num_experts;
                     ++d.offsets_cpu[e + 1];
                 }
                 for (int e = 0; e < geometry.num_experts; ++e) d.offsets_cpu[e + 1] += d.offsets_cpu[e];
@@ -223,10 +223,10 @@ void run(int tokens, bool overlap_exchange, bool weighted = false, bool slots = 
                 check(cudaEventSynchronize(d.consumed));
                 require(*d.consumer_status == 0, "downstream consumer saw incorrect host or GPU routing records");
                 std::vector<int32_t> expected(words, sentinel);
-                for (int slot = 0; slot < receiver::records; ++slot)
+                for (int slot = 0; slot < geometry.receiver_records(); ++slot)
                     require(d.results[slot].epoch == epoch && !d.results[slot].error,
                             "receiver completion mismatch");
-                for (int slot = 0; slot < two::sources; ++slot) {
+                for (int slot = 0; slot < geometry.source_count(); ++slot) {
                     const int source = slot % 8;
                     const auto& input = gpu[source];
                     const int global_dest = (slot / 8) * 8 + dest;
@@ -244,7 +244,7 @@ void run(int tokens, bool overlap_exchange, bool weighted = false, bool slots = 
                         std::copy_n(out, geometry.expert_words(), record);
                         std::copy_n(input.values_cpu.data() + first, count, record + geometry.expert_words());
                         if (weighted) {
-                            const auto snapshot = receiver::source_snapshot(gpu[source].source_cpu.data(), tokens, true, geometry.top_k);
+                            const auto snapshot = receiver::source_snapshot(gpu[source].source_cpu.data(), tokens, true, geometry.top_k, geometry.num_nodes);
                             if (slots)
                                 std::memcpy(record + geometry.expert_words() + 2 * count,
                                             reinterpret_cast<const uint8_t*>(input.values_cpu.data()) + first, count);
@@ -252,13 +252,15 @@ void run(int tokens, bool overlap_exchange, bool weighted = false, bool slots = 
                         }
                     }
                 }
-                auto* route_header = expected.data() + two::sources * geometry.expert_words();
-                std::fill_n(route_header, two::header_words, 0);
-                route_header[0] = two::x3_x4_magic; route_header[1] = two::version;
-                route_header[2] = int32_t(uint32_t(epoch)); route_header[3] = int32_t(uint32_t(epoch >> 32));
-                route_header[4] = node * 8 + dest; route_header[5] = (1 - node) * 8 + dest;
-                const auto* offsets = receiver::source_snapshot(d.source_cpu.data(), tokens, weighted, geometry.top_k).node_offsets;
-                route_header[6] = offsets[2 - node] - offsets[1 - node];
+                if (geometry.num_nodes == 2) {
+                    auto* route_header = expected.data() + two::sources * geometry.expert_words();
+                    std::fill_n(route_header, two::header_words, 0);
+                    route_header[0] = two::x3_x4_magic; route_header[1] = two::version;
+                    route_header[2] = int32_t(uint32_t(epoch)); route_header[3] = int32_t(uint32_t(epoch >> 32));
+                    route_header[4] = node * 8 + dest; route_header[5] = (1 - node) * 8 + dest;
+                    const auto* offsets = receiver::source_snapshot(d.source_cpu.data(), tokens, weighted, geometry.top_k, geometry.num_nodes).node_offsets;
+                    route_header[6] = offsets[2 - node] - offsets[1 - node];
+                }
                 // Includes self, the entire directory, untouched incoming RDMA
                 // bank/x3/x4 receive record, and every unused capacity tail.
                 require(std::equal(expected.begin(), expected.end(), d.host), "payload/guard mismatch");
@@ -267,42 +269,43 @@ void run(int tokens, bool overlap_exchange, bool weighted = false, bool slots = 
     }
     check(cudaSetDevice(0));
     auto& d = gpu[0];
-    const auto bad_slot = two::record_offset(8 + 1, capacity, weighted, slots, geometry);
+    const int last_node = geometry.num_nodes - 1, invalid_source = last_node * 8 + 1;
+    const auto bad_slot = two::record_offset(invalid_source, capacity, weighted, slots, geometry);
     const int32_t invalid_count = capacity + 1;
     check(cudaMemcpyAsync(d.arena + bad_slot + 7 + geometry.local_experts(), &invalid_count, sizeof(invalid_count),
                           cudaMemcpyHostToDevice, d.receive));
     std::fill(d.host, d.host + words, sentinel);
-    launch_receiver(d.arena, d.mapped, 0, 1, capacity, epoch, d.cycles_per_ms * 1000,
+    launch_receiver(d.arena, d.mapped, 0, last_node, capacity, epoch, d.cycles_per_ms * 1000,
                     d.mapped_results, d.receive, {}, weighted, nullptr, slots, geometry);
     check(cudaStreamSynchronize(d.receive));
-    require(d.results[9].error == receiver::record_error, "invalid count was not rejected");
-    require(d.host[bad_slot] == sentinel && d.host[9 * geometry.expert_words()] == sentinel, "invalid record overwrote host memory");
+    require(d.results[invalid_source].error == receiver::record_error, "invalid count was not rejected");
+    require(d.host[bad_slot] == sentinel && d.host[invalid_source * geometry.expert_words()] == sentinel, "invalid record overwrote host memory");
     // Reuse the same published inbox and replace only the source offsets.
     // Rejecting this length must happen before reading x3/x4 beyond capacity.
     const auto local = source_copy(d, tokens, weighted, geometry);
-    const int32_t too_long[] = {0, tokens, 2 * tokens + 1};
-    const auto device_source = receiver::source_snapshot(d.source_device, tokens, weighted, geometry.top_k);
-    check(cudaMemcpyAsync(device_source.node_offsets, too_long, sizeof(too_long),
+    const int32_t too_long[] = {0, tokens + (geometry.num_nodes == 1), 2 * tokens + 1};
+    const auto device_source = receiver::source_snapshot(d.source_device, tokens, weighted, geometry.top_k, geometry.num_nodes);
+    check(cudaMemcpyAsync(device_source.node_offsets, too_long, (geometry.num_nodes + 1) * sizeof(int32_t),
                           cudaMemcpyHostToDevice, d.receive));
-    std::memset(d.source_host, source_guard, receiver::source_snapshot_bytes(tokens, weighted, geometry.top_k) + source_guard_bytes);
-    launch_receiver(d.arena, d.mapped, 0, 1, capacity, epoch, d.cycles_per_ms * 1000,
+    std::memset(d.source_host, source_guard, receiver::source_snapshot_bytes(tokens, weighted, geometry.top_k, geometry.num_nodes) + source_guard_bytes);
+    launch_receiver(d.arena, d.mapped, 0, last_node, capacity, epoch, d.cycles_per_ms * 1000,
                     d.mapped_results, d.receive, local, weighted, nullptr, slots, geometry);
     check(cudaStreamSynchronize(d.receive));
-    const auto snapshot = receiver::source_snapshot(d.source_host, tokens, weighted, geometry.top_k);
-    require(std::equal(too_long, too_long + 3, snapshot.node_offsets) &&
+    const auto snapshot = receiver::source_snapshot(d.source_host, tokens, weighted, geometry.top_k, geometry.num_nodes);
+    require(std::equal(too_long, too_long + geometry.num_nodes + 1, snapshot.node_offsets) &&
             !receiver::valid_source_offsets(snapshot.node_offsets[0], snapshot.node_offsets[1],
-                                            snapshot.node_offsets[2], tokens),
+                                            snapshot.node_offsets[geometry.num_nodes], tokens),
             "invalid source node offsets were not exposed for rejection");
     const auto* x3_bytes = reinterpret_cast<const uint8_t*>(snapshot.x3);
     const auto guard_intact = [](uint8_t b) { return b == source_guard; };
-    require(std::all_of(x3_bytes, x3_bytes + 2 * tokens * sizeof(int32_t), guard_intact) &&
-            std::all_of(snapshot.x4, snapshot.x4 + 2 * tokens, guard_intact),
+    require(std::all_of(x3_bytes, x3_bytes + geometry.num_nodes * tokens * sizeof(int32_t), guard_intact) &&
+            std::all_of(snapshot.x4, snapshot.x4 + geometry.num_nodes * tokens, guard_intact),
             "invalid source offsets overwrote pinned x3/x4");
     std::fill(d.host, d.host + words, sentinel);
-    launch_receiver(d.arena, d.mapped, 0, 1, capacity, epoch + 1, d.cycles_per_ms * 5,
+    launch_receiver(d.arena, d.mapped, 0, last_node, capacity, epoch + 1, d.cycles_per_ms * 5,
                     d.mapped_results, d.receive, {}, weighted, nullptr, slots, geometry);
     check(cudaStreamSynchronize(d.receive));
-    for (int s = 0; s < receiver::records; ++s)
+    for (int s = 0; s < geometry.receiver_records(); ++s)
         require(d.results[s].epoch == epoch + 1 && d.results[s].error == receiver::timeout_error,
                 "missing producer/stale epoch did not time out");
     require(std::all_of(d.host, d.host + words, [](int x) { return x == sentinel; }),
@@ -345,7 +348,8 @@ int main() {
             run(257, overlap, true);
             for (int experts : {64, 128, 256})
                 for (int k : {4, 8, 16})
-                    run(257, overlap, true, true, {experts, k});
+                    for (int nodes : {1, 2})
+                        run(257, overlap, true, true, {experts, k, nodes});
             std::cout << "receiver CUDA: overlap_exchange=" << overlap
                       << "; publication, self/directory readback, downstream ordering, guards and timeout passed\n";
         }

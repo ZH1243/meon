@@ -1019,9 +1019,9 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
     const uintptr_t* device_weights = nullptr;
     uint32_t max_padding = 0;
     if (device_indices) {
-        if (receive_buffer_count != BenchmarkIndexPadding::sources ||
+        if (receive_buffer_count != device_indices->num_sources || receive_buffer_count > BenchmarkIndexPadding::sources ||
             a_idx_capacity > std::numeric_limits<uint32_t>::max())
-            throw std::runtime_error("benchmark device indices require 16 source lists with a uint32 extent");
+            throw std::runtime_error("benchmark device indices require one list per source with a uint32 extent");
         padding.common_count = static_cast<uint32_t>(a_idx_capacity);
         if (config_.router_weighted_contributions_enabled &&
             device_indices->struct_size >= sizeof(RdmaProxyBenchmarkDeviceWeights))
@@ -1104,7 +1104,7 @@ void CudaBuffers::initialize_router_computation_scheduler_locked(const RdmaProxy
     // Verify all aliases before touching any slot. The NIC/IPC producer has
     // already written the live prefix; only stale logical padding is writable.
     if (max_padding && config_.mock_mode) {
-        for (uint32_t source = 0; source < BenchmarkIndexPadding::sources; ++source) {
+        for (uint32_t source = 0; source < receive_buffer_count; ++source) {
             std::fill(padding.indices[source] + padding.counts[source],
                       padding.indices[source] + padding.common_count, 0);
             if (padding.weights[source])

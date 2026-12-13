@@ -55,8 +55,10 @@ def resolve_config(config, overrides, *, enable_backward=True, base_args_file=No
     root = Path(__file__).resolve().parents[2]
     data = data_root() / "config"
     local_size = worker.environment_integer("LOCAL_WORLD_SIZE")
-    if local_size != 8 or worker.environment_integer("WORLD_SIZE") != 16:
-        raise ValueError("the training session requires two torchrun nodes of eight GPUs each")
+    world_size = worker.environment_integer("WORLD_SIZE")
+    if local_size != 8 or world_size not in (8, 16):
+        raise ValueError("the training session requires one or two torchrun nodes of eight GPUs each")
+    single = world_size == local_size
     node = int(os.environ.get("GROUP_RANK", worker.environment_integer("RANK") // local_size))
     library = Path(os.environ.get("RDMA_PROXY_BUILD_DIR", root / "build-hopper")) / "librdma_cpu_proxy.so"
     if "RDMA_PROXY_BUILD_DIR" not in os.environ:
@@ -65,18 +67,26 @@ def resolve_config(config, overrides, *, enable_backward=True, base_args_file=No
             if installed.is_file():
                 library = installed
                 break
+    default_config = "single_node_config.json" if single else f"node{node}_config.json"
+    profiles = (_profile_args(data, "two_node_torchrun.args", base_args_file)
+                + _profile_args(data, "h800_training.args", training_args_file))
+    if single:
+        # Keep the same compute/NVLink profile. torchrun supplies num_nodes.
+        profiles = [arg for arg in profiles if arg not in (
+            "--rdma-return-token-results", "--check-rdma-return-token-results")
+            and not arg.startswith(("--num_nodes=", "--router_benchmark_early_forward_rdma_enabled="))]
+        profiles.append("--router_benchmark_early_forward_rdma_enabled=false")
     argv = [
-        "--config", os.environ.get("RDMA_PROXY_CONFIG", str(data / f"node{node}_config.json")),
+        "--config", os.environ.get("RDMA_PROXY_CONFIG", str(data / default_config)),
         f"--library={library}",
         "--cuda-device-map=" + os.environ.get("CUDA_DEVICE_MAP", "0,1,2,3,4,5,6,7"),
         "--rdma-device-map=" + os.environ.get("RDMA_DEVICE_MAP", ",".join(
             f"mlx5_bond_{i}" for i in (1, 4, 3, 2, 7, 6, 8, 5))),
-        *_profile_args(data, "two_node_torchrun.args", base_args_file),
-        *_profile_args(data, "h800_training.args", training_args_file),
+        *profiles,
         "--gemm-arch=" + os.environ.get("RDMA_PROXY_GEMM_ARCH", "hopper"),
     ]
     for env, name in (("PEER_HOST", "peer_host"), ("RDMA_GID_INDEX", "gid_index"), ("RDMA_PORT", "rdma_port")):
-        if os.environ.get(env):
+        if os.environ.get(env) and not (single and env == "PEER_HOST"):
             argv.append(f"--{name}={os.environ[env]}")
     parser = worker.worker_parser(_LibraryParser)
     if isinstance(config, Mapping):

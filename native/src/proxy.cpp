@@ -565,8 +565,8 @@ void Proxy::initialize() {
         iteration_routing_ = std::make_unique<IterationRouting>(config_);
         iteration_routing_->initialize();
     }
-    rdma_context_.initialize();
-    if (!config_.rdma_device_name2.empty()) {
+    if (!config_.peers.empty()) rdma_context_.initialize();
+    if (!config_.peers.empty() && !config_.rdma_device_name2.empty()) {
         rdma_context2_ = std::make_unique<RdmaContext>(qp_config(config_.num_qps_per_peer / 2));
         rdma_context2_->initialize();
     }
@@ -658,9 +658,9 @@ void Proxy::install_borrowed_benchmark_route_views(uint64_t iteration, const Rdm
                                                   const RdmaProxyBenchmarkDeviceIndices* device_indices,
                                                   BenchmarkInstall mode) {
     if (device_indices) {
-        constexpr auto sources = BenchmarkIndexPadding::sources;
-        std::array<uintptr_t, 2 * sources> addresses{};
-        if (device_indices->struct_size < sizeof(*device_indices) ||
+        const auto sources = static_cast<uint32_t>(config_.num_nodes * config_.num_gpus_per_node);
+        std::array<uintptr_t, 2 * BenchmarkIndexPadding::sources> addresses{};
+        if (sources > BenchmarkIndexPadding::sources || device_indices->struct_size < sizeof(*device_indices) ||
             device_indices->num_sources != sources || !device_indices->indices ||
             device_indices->capacity_per_source < config_.num_tokens * config_.router_top_k ||
             device_indices->capacity_per_source > std::numeric_limits<uintptr_t>::max() / sizeof(int32_t))
@@ -684,8 +684,7 @@ void Proxy::install_borrowed_benchmark_route_views(uint64_t iteration, const Rdm
     }
     const bool first_split = mode == BenchmarkInstall::BeforeStaging && benchmark_compute_reserved_;
     const bool split = mode != BenchmarkInstall::Synchronous && (iteration != 0 || first_split) && device_indices &&
-        config_.router_local_input_early_ready_enabled && config_.num_nodes == 2 &&
-        config_.num_gpus_per_node == 8;
+        config_.router_local_input_early_ready_enabled && config_.num_gpus_per_node == 8;
     if (mode == BenchmarkInstall::BeforeStaging && (!split || !local_publication_binding_.stream))
         throw std::runtime_error("installation before staging requires a refreshed, bound direct compute route");
     install_benchmark_routing_impl(iteration, handoff, BenchmarkBorrow::RouteViews, &host_route,
@@ -711,7 +710,7 @@ void Proxy::start_benchmark_local_forwarding(uint64_t iteration, const RdmaProxy
         !staging.staging_event || staging.rows > config_.num_tokens || (staging.rows && !staging.x4))
         throw std::runtime_error("invalid benchmark local staging handoff");
     if (!config_.router_benchmark_metadata_enabled || !local_publication_binding_.stream ||
-        config_.num_nodes != 2 || config_.num_gpus_per_node != 8 || !routing_install_required(iteration) ||
+        config_.num_gpus_per_node != 8 || !routing_install_required(iteration) ||
         benchmark_expert_lists_borrowed_)
         throw std::runtime_error("local forwarding requires a refreshed bound route after retirement");
     if (!config_.nvlink_forward_local_staging_prepared_enabled || !forwarding_rounds_) return;
@@ -772,7 +771,10 @@ void Proxy::install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBe
     IterationRouteData route;
     route.source = std::make_unique<RouterRouting>(config_);
     ScopedPreparedRange remote_route(trace_install, "router/route_install/remote_x3_x4", iteration);
-    if (mode == BenchmarkInstall::Synchronous) {
+    if (config_.num_nodes == 1) {
+        if (handoff.remote_count)
+            throw std::runtime_error("a single-node route cannot contain remote rows");
+    } else if (mode == BenchmarkInstall::Synchronous) {
         const int other = 1 - config_.node_rank;
         auto remote = iteration_node_record(config_, other, config_.node_rank);
         route.source->copy_benchmark_node_slice(handoff.remote_x3, handoff.remote_x4, handoff.remote_count,
@@ -920,11 +922,11 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
         // Return-map construction borrows both the local route and peer x4 storage.
         cuda_buffers_.retire_return_maps();
         const bool split = mode != BenchmarkInstall::Synchronous;
-        const auto incoming_peers = split ? 1 : route.incoming_nodes.size();
+        const auto incoming_peers = split ? static_cast<size_t>(config_.num_nodes - 1) : route.incoming_nodes.size();
         if (!route.source || incoming_peers != peers_.size())
             throw std::runtime_error("iteration route is missing source or peer metadata");
         if (split) {
-            peers_.front().router_x4.swap(split_benchmark_receive_.next_masks);
+            if (!peers_.empty()) peers_.front().router_x4.swap(split_benchmark_receive_.next_masks);
         } else {
             for (auto& peer : peers_) {
                 auto& remote = route.incoming_nodes.at(peer.peer_rank);
@@ -942,8 +944,9 @@ void Proxy::install_iteration_routing(uint64_t iteration, IterationRouteData rou
             if (!split) {
                 prepare_forwarding_routing_tables();
                 reset_peer_forwarding_progress();
-                prepare_local_forwarding_routing_table();
             }
+            if (!split || (peers_.empty() && !config_.nvlink_forward_local_staging_prepared_enabled))
+                prepare_local_forwarding_routing_table();
         }
         local_router_input_staged_ = config_.router_local_input_staging_enabled && mode != BenchmarkInstall::BeforeStaging;
         routing_iteration_ = iteration;
@@ -1359,9 +1362,10 @@ void Proxy::complete_forward_step(uint64_t iteration) {
 }
 
 bool Proxy::training_vote_available() const {
-    return initialized_ && training_vote_slots_ && config_.num_nodes == 2 && peers_.size() == 1 &&
-           peers_[0].iteration_control && peers_[0].remote_gpu_index == config_.local_gpu_index &&
-           peers_[0].peer_rank == 1 - config_.node_rank;
+    if (!initialized_ || !training_vote_slots_) return false;
+    if (config_.num_nodes == 1) return peers_.empty();
+    return config_.num_nodes == 2 && peers_.size() == 1 && peers_[0].iteration_control &&
+           peers_[0].remote_gpu_index == config_.local_gpu_index && peers_[0].peer_rank == 1 - config_.node_rank;
 }
 
 int32_t Proxy::training_vote(uint32_t call, uint64_t operation, uint64_t generation, bool failed) {
@@ -1383,18 +1387,18 @@ int32_t Proxy::training_vote(uint32_t call, uint64_t operation, uint64_t generat
             local.failed = invalid_state;
     }
     const int gpu = config_.local_gpu_index, gpus = config_.num_gpus_per_node;
-    auto& channel = *peers_[0].iteration_control;
+    auto* channel = peers_.empty() ? nullptr : peers_[0].iteration_control.get();
     try {
         if (atomic_load_u32(&local_iteration_sync_header_->training_vote_aborted))
             throw std::runtime_error("native training control was aborted");
         // Count attempted votes, including retries of the same API operation.
         const auto round = ++training_vote_round_;
         if (!round) throw std::runtime_error("training vote control round exhausted");
-        const auto remote = channel.exchange_training_vote(local, round, config_.node_rank * gpus + gpu,
-            peers_[0].peer_rank * gpus + gpu, config_.completion_timeout_ms, &early_forward_stop_);
         auto& slot = training_vote_slots_[gpu].rounds[round % 2];
         slot.pair[0] = local;
-        slot.pair[1] = remote;
+        if (channel)
+            slot.pair[1] = channel->exchange_training_vote(local, round, config_.node_rank * gpus + gpu,
+                peers_[0].peer_rank * gpus + gpu, config_.completion_timeout_ms, &early_forward_stop_);
         atomic_store_u64(&slot.sequence, round);
 
         // Round n+2 cannot publish until every local reader has entered n+1.
@@ -1410,7 +1414,8 @@ int32_t Proxy::training_vote(uint32_t call, uint64_t operation, uint64_t generat
                     throw std::runtime_error("local training vote timed out waiting for GPU " + std::to_string(i));
                 std::this_thread::yield();
             }
-            for (const auto& vote : arrival.pair) {
+            for (int n = 0; n < config_.num_nodes; ++n) {
+                const auto& vote = arrival.pair[n];
                 invalid |= vote.call < RDMA_PROXY_TRAINING_FORWARD || vote.call > RDMA_PROXY_TRAINING_FINISH_SAVED ||
                            vote.failed > 1 || finish != (vote.call == RDMA_PROXY_TRAINING_FINISH_SAVED);
                 close_requested |= vote.call == RDMA_PROXY_TRAINING_CLOSE;
@@ -1429,7 +1434,7 @@ int32_t Proxy::training_vote(uint32_t call, uint64_t operation, uint64_t generat
         return has_error || mismatch ? RDMA_PROXY_TRAINING_DIAGNOSE : RDMA_PROXY_TRAINING_PROCEED;
     } catch (...) {
         atomic_store_u32(&local_iteration_sync_header_->training_vote_aborted, 1);
-        channel.close();
+        if (channel) channel->close();
         payload_state_ = PayloadState::Failed;
         throw;
     }
@@ -4337,7 +4342,7 @@ Proxy::ForwardTransfer Proxy::prepare_forward_transfer(uint64_t iteration, bool 
     if (early && early_forward_stop_) throw std::runtime_error("benchmark forward transfer cancelled");
     if (!is_backward_epoch(iteration) && has_split_benchmark_route(route_iteration(iteration))) {
         ScopedPreparedRange range(config_.nvlink_forward_prepared_nvtx_enabled, "router/prepare_peer_transport");
-        install_benchmark_peer_tables(build_benchmark_peer_tables(route_iteration(iteration)));
+        if (!peers_.empty()) install_benchmark_peer_tables(build_benchmark_peer_tables(route_iteration(iteration)));
         if (forwarding_rounds_ && !config_.nvlink_forward_local_staging_prepared_enabled)
             forwarding_round_requested_.store(iteration + 1, std::memory_order_release);
     }

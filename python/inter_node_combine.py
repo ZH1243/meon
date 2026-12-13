@@ -290,10 +290,16 @@ class InterNodeCombine(TokenOrderCombine):
                 combine.storage_for_node(node) if node == combine.exchange.node
                 else combine.rdma_return.receive_storage[node] for node in combine.nodes)
         per_group = getattr(options, "inter_node_combine_per_group", False)
+        # With one domain the local producer publishes the same inclusive
+        # group count. Keep the finished-event dependency and reset ordering.
+        prefix = None
+        if per_group:
+            prefix = (combine.ready_groups.data_ptr() if len(combine.nodes) == 1
+                      else combine.rdma_return.receive_device_prefix)
         super().__init__(inputs, token_lists, num_tokens, options.check_inter_node_combine,
                          ctas=options.inter_node_combine_ctas, capacity_buffers=capacity_buffers,
                          prepared_rows=rows,
-                         receive_prefix=combine.rdma_return.receive_device_prefix if per_group else None,
+                         receive_prefix=prefix,
                          cancel=combine.cancel if per_group else None,
                          group_tiles=combine.group_tiles if per_group else 1,
                          score_buffers=(tuple(combine.score_storage.scores[i] if node == combine.exchange.node
@@ -301,7 +307,7 @@ class InterNodeCombine(TokenOrderCombine):
                                               for i, node in enumerate(combine.nodes))
                                         if getattr(combine, "score_storage", None) is not None else None))
         row_builder = "native" if self._build_rows is not None else "python"
-        schedule = "per RDMA receive group" if per_group else "after local combine and any RDMA returns"
+        schedule = "per input group" if per_group else "after local combine and any RDMA returns"
         print(f"Inter-node combine: CTAs={self.num_ctas}, output={tuple(self.output.shape)} row-major, "
               f"original token order; runs {schedule}, "
               f"row_builder={row_builder}", flush=True)

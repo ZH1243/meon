@@ -76,15 +76,20 @@ class ProviderTests(unittest.TestCase):
             self.check_capture(weighted=True, caller_inputs=True, score_slots=backward,
                                score_payload=True, score_exchange=True, reuse_after_agreement=True)
 
+    def test_single_node_capture(self):
+        for scores in (False, True):
+            self.check_capture(True, True, scores, scores, scores, True, 256, 16, nodes=1)
+
     def check_capture(self, weighted, caller_inputs=False, score_slots=False, score_payload=False, score_exchange=False,
-                      reuse_after_agreement=False, num_experts=128, top_k=8):
+                      reuse_after_agreement=False, num_experts=128, top_k=8, nodes=2):
         p = self.provider()
+        p.config.num_nodes = nodes
         p.num_experts, p.top_k = num_experts, top_k
         p.weighted = weighted
         p.caller_inputs = caller_inputs
         p.reuse_after_agreement = reuse_after_agreement
         p.score_slots = score_slots
-        p.node, p.local, p.rank = 1, 3, 11
+        p.node, p.local, p.rank = nodes - 1, 3, (nodes - 1) * 8 + 3
         p.torch, p.session, p.device_buffers = MagicMock(), MagicMock(), MagicMock()
         p.library = SimpleNamespace()
         if score_payload:
@@ -105,7 +110,11 @@ class ProviderTests(unittest.TestCase):
         with patch.dict(sys.modules, imports), patch.object(backend, "_load_module", return_value=cute_metadata):
             p._capture()
         cute_metadata.MetadataPlan.assert_called_once_with(
-            p.r, 3, num_experts=p.num_experts, rdma_x3_x4_payload=2**40, remote_output_node=0, weights=p.session.weights, expert_slots=p.session.expert_slots)
+            p.r, 3, num_experts=p.num_experts, num_nodes=nodes, rdma_x3_x4_payload=2**40 if nodes == 2 else 0,
+            remote_output_node=0 if nodes == 2 else -1, weights=p.session.weights, expert_slots=p.session.expert_slots)
+        self.assertEqual(len(p.route_view_buffers[0]), nodes * 8)
+        if nodes == 1:
+            p.session.enable_direct_x3_x4.assert_not_called()
         score_views = score_slots and score_payload and score_exchange
         record_type = backend.BenchmarkScoreRouting if score_views else (
             backend.BenchmarkWeightedRouting if weighted else backend.BenchmarkRouting)
@@ -115,7 +124,7 @@ class ProviderTests(unittest.TestCase):
         self.assertIs(p.batched_route_view, p.session.lib.rme2_benchmark_score_route_views if score_views
                       else p.session.lib.rme2_benchmark_route_views)
         cute_metadata.LocalStagingPlan.assert_called_once_with(
-            p.plan, source, destination, node_rank=1)
+            p.plan, source, destination, node_rank=p.node)
         p.session.capture_metadata.assert_called_once_with(p.plan, p.stream, launch_barrier=not reuse_after_agreement)
         p.session.lib.rme2_enable_source_snapshot.assert_called_once_with(p.session.handle, p.r.data_ptr())
         p.session.capture_staging.assert_called_once_with(p.staging, p.stream)
@@ -1009,16 +1018,22 @@ class ProviderTests(unittest.TestCase):
                 dist.destroy_process_group.assert_called_once_with(dist.new_group.return_value)
 
     def test_forward_only_metadata_connect_allocates_weights_without_score_slots(self):
+        for nodes in (1, 2):
+            self.check_connect(nodes)
+
+    def check_connect(self, nodes):
         p = self.provider()
+        p.config.num_nodes = nodes
         p.node = p.local = p.rank = 0
-        p.config.rdma_device_name = b"test-nic"
+        p.config.rdma_device_name = b"test-nic" if nodes == 2 else b""
         p.library = SimpleNamespace(_name="libproxy.so")
         p.torch, p.dist, p.group, p.device_buffers = MagicMock(), MagicMock(), object(), MagicMock()
         p.torch.cuda.device_count.return_value = 8
         p.torch.cuda.get_device_capability.return_value = (9, 0)
         payload = SimpleNamespace(shape=(20, 16), dtype="bf16")
         p.device_buffers.benchmark_staging_buffers.return_value = (payload, payload)
-        p._all = lambda value: [value] * 16
+        p.dist.get_world_size.return_value = nodes * 8
+        p._all = lambda value: [value] * (nodes * 8)
         p._enable_device_indices = MagicMock(return_value=False)
         p._capture_and_negotiate_reuse = MagicMock()
         p.caller_inputs = p.weighted = True
@@ -1026,6 +1041,10 @@ class ProviderTests(unittest.TestCase):
         with patch.object(backend, "_load_module", return_value=module):
             p.connect(True)
         p.dist.new_group.assert_not_called()
+        self.assertEqual(module.Proxy.call_args.kwargs["nodes"], nodes)
+        self.assertEqual(len(p.session.connect.call_args.args[0]), 8)
+        self.assertEqual(p.session.rdma_init.call_count, nodes - 1)
+        self.assertEqual(p.session.rdma_connect.call_count, nodes - 1)
         self.assertNotIn("expert_slots", module.Proxy.call_args.kwargs)
         self.assertEqual(len(module.Proxy.call_args.kwargs["weights"]), 2)
         self.assertEqual([call.args[0] for call in p.torch.empty.call_args_list], [(20, 8), 160])

@@ -73,7 +73,8 @@ def run_check_suite(torch, MetadataPlan, device):
     # when several experts on one GPU share a compact return row.
     from run import cpu_node_mask_reference
 
-    for experts in (64, 128, 256):
+    from itertools import product
+    for nodes, experts in product((1, 2), (64, 128, 256)):
         for k in (4, 8, 16):
             tokens, gpu = 257, 7
             ids = torch.empty((tokens, k), dtype=torch.int32, device=device)
@@ -84,23 +85,24 @@ def run_check_suite(torch, MetadataPlan, device):
                 routes = make_routes(tokens, pattern=pattern, num_experts=experts, top_k=k)
                 ids.copy_(torch.tensor(routes, dtype=torch.int32))
                 if pattern == "random":
-                    plan = MetadataPlan(ids, gpu, num_experts=experts, weights=(original, packed), expert_slots=slots)
+                    plan = MetadataPlan(ids, gpu, num_experts=experts, num_nodes=nodes,
+                                        weights=(original, packed), expert_slots=slots)
                 packed.fill_(-1)
                 slots.fill_(255)
                 plan.launch()
                 plan.check()
                 check_scan(plan)
-                _, token_lists, _ = cpu_node_mask_reference(ids, experts, experts // 16, 8, gpu)
+                _, token_lists, _ = cpu_node_mask_reference(ids, experts, experts // (8 * nodes), 8, gpu)
                 assignments = [[] for _ in range(experts)]
                 for node, order in enumerate(token_lists):
                     for token in order:
                         for slot, expert in enumerate(routes[token]):
-                            if expert // (experts // 2) == node:
+                            if expert // (experts // nodes) == node:
                                 assignments[expert].append(token * k + slot)
                 expected = [i for group in assignments for i in group]
                 if packed.tolist() != expected or slots.tolist() != [i % k for i in expected]:
-                    raise AssertionError(f"wrong packed weights or slots for {experts=}, {k=}, {pattern=}")
-            print(f"PASS {experts=}, {k=}, packed weights, original slots and changed routes")
+                    raise AssertionError(f"wrong packed weights or slots for {nodes=}, {experts=}, {k=}, {pattern=}")
+            print(f"PASS {nodes=}, {experts=}, {k=}, packed weights, original slots and changed routes")
 
     cases = [(n, 0, "affine") for n in (1, 31, 32, 33, 255, 256, 257)]
     cases += [(257, gpu, pattern) for gpu in (0, 7)

@@ -276,7 +276,9 @@ RDMA_PROXY_C_API int rdma_proxy_prepare_routing(RdmaProxyHandle* handle, uint64_
  * router_benchmark_metadata_validation_enabled=false the caller guarantees
  * this ordering and range, valid expert IDs, and valid, ordered x3/x4 slices.
  * remote_x3/x4 describes the same-local-GPU peer's incoming payload (one
- * destination mask per token).
+ * destination mask per token). On one node pass 8 sources, remote_count=0
+ * and NULL remote pointers. Only the first num_sources entries of each
+ * fixed-size weight/slot pointer array are used.
  * The four device arrays belong to this rank's completed metadata graph.
  * Complete exchange and local input staging before install. Install once per
  * retired epoch's successor, including epoch zero, before preparing or
@@ -310,7 +312,7 @@ typedef struct RdmaProxyBenchmarkWeightedRouting {
     const float* local_weights;
 } RdmaProxyBenchmarkWeightedRouting;
 
-/* Optional extension of the two-node weighted handoff. Set routing.struct_size
+/* Optional extension of the weighted handoff. Set routing.struct_size
  * to sizeof(RdmaProxyBenchmarkScoreRouting). Each source_slots[i] points to
  * sources[i].count original uint8 top-k slots in the same list order as its
  * weights and indices. NULL is valid for an empty source. The installer's
@@ -562,6 +564,8 @@ RDMA_PROXY_C_API int rdma_proxy_run_iteration_payload(RdmaProxyHandle* handle, u
  * gradient GEMM. Join both before complete_iteration or buffer reuse. */
 RDMA_PROXY_C_API int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64_t iteration);
 /* Optional training control v1. Negotiate availability on ALL ranks at setup.
+ * One node uses the shared vote slots alone. Two nodes also exchange the
+ * ballot with the same-index remote GPU before publishing the local slot.
  * Forward-only sessions can request the same vote storage with router_call_agreement_enabled.
  * Use FORWARD and CLOSE for call admission, then complete_iteration after forward GPU consumers.
  * Saved-forward and backward requests in this mode are reported through DIAGNOSE.

@@ -11,20 +11,29 @@ constexpr int weighted_version = 3, score_version = 4;
 constexpr int x3_x4_magic = 0x58335834, x3_x4_tag = 8, messages = 9;
 constexpr int directory_words = (sources + 1) * header_words;
 // Preserve the original directory and wire layout for 128/top-8. Topologies
-// with 16 experts per GPU need another eight offsets per expert record.
+// above eight experts per GPU extend the expert header to fit every offset.
 // x3/x4 describes GPU masks, so its header always stays at 16 words.
 struct Geometry {
     int num_experts = 128;
     int top_k = 8;
+    int num_nodes = nodes;
 
     bool valid() const {
-        return (num_experts == 64 || num_experts == 128 || num_experts == 256) &&
+        return (num_nodes == 1 || num_nodes == nodes) && (num_experts == 64 || num_experts == 128 || num_experts == 256) &&
                (top_k == 4 || top_k == 8 || top_k == 16);
     }
 #ifdef __CUDACC__
     __host__ __device__
 #endif
-    int local_experts() const { return num_experts / sources; }
+    int source_count() const { return gpus * num_nodes; }
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    int receiver_records() const { return source_count() + (num_nodes == 2); }
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    int local_experts() const { return num_experts / source_count(); }
 #ifdef __CUDACC__
     __host__ __device__
 #endif
@@ -32,7 +41,7 @@ struct Geometry {
 #ifdef __CUDACC__
     __host__ __device__
 #endif
-    int directory_size() const { return sources * expert_words() + header_words; }
+    int directory_size() const { return source_count() * expert_words() + (num_nodes == 2 ? header_words : 0); }
 };
 // Record: magic, version, epoch low/high, original global source, global
 // destination, absolute source begin, then local_experts+1 normalized offsets and padding.
@@ -45,7 +54,7 @@ __host__ __device__
 #endif
 inline int record_version(bool weighted, bool slots, Geometry geometry = {}) {
     const int base = slots ? score_version : (weighted ? weighted_version : version);
-    if (geometry.num_experts == 128 && geometry.top_k == 8) return base;
+    if (geometry.num_nodes == 2 && geometry.num_experts == 128 && geometry.top_k == 8) return base;
     return base | (geometry.local_experts() << 8) | (geometry.top_k << 16);
 }
 #ifdef __CUDACC__
@@ -57,11 +66,12 @@ inline size_t stride(int capacity, bool weighted = false, bool slots = false, Ge
 // One additional same-index source record: 64-byte header, count int32 x3
 // entries, then count uint8 x4 masks. Only the valid prefix goes over RDMA.
 inline size_t x3_x4_offset(int capacity, bool weighted = false, bool slots = false, Geometry geometry = {}) {
-    return geometry.directory_size() + sources * stride(capacity, weighted, slots, geometry);
+    return geometry.directory_size() + geometry.source_count() * stride(capacity, weighted, slots, geometry);
 }
 inline size_t x3_x4_bytes(int count) { return header_words * sizeof(int32_t) + size_t(count) * 5; }
 inline size_t words(int capacity, bool weighted = false, bool slots = false, Geometry geometry = {}) {
-    return x3_x4_offset(capacity, weighted, slots, geometry) + (x3_x4_bytes(capacity / geometry.top_k) + 3) / 4;
+    return x3_x4_offset(capacity, weighted, slots, geometry) +
+           (geometry.num_nodes == 2 ? (x3_x4_bytes(capacity / geometry.top_k) + 3) / 4 : 0);
 }
 #ifdef __CUDACC__
 __host__ __device__

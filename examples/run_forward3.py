@@ -1,4 +1,4 @@
-"""Chain three MoE forwards through two reusable buffers on two eight-GPU Hopper nodes."""
+"""Chain three MoE forwards through two reusable buffers on one or two eight-GPU Hopper nodes."""
 
 import argparse
 import math

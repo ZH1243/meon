@@ -124,7 +124,7 @@ void launch_exchange_two(PeerArenas peers, int source, int node, int capacity,
                          const int32_t* x3, const uint8_t* x4, bool direct_x3_x4_output,
                          bool receiver_kernel,
                          cudaStream_t stream, const float* expert_weights, const uint8_t* slots, rme2::two::Geometry geometry) {
-    exchange_two_kernel<<<16, 256, 0, stream>>>(peers, source, node, capacity, iteration,
+    exchange_two_kernel<<<geometry.source_count(), 256, 0, stream>>>(peers, source, node, capacity, iteration,
                                              offsets, values, node_offsets, x3, x4, direct_x3_x4_output,
                                              receiver_kernel, rme2::receiver::flags_offset(capacity, expert_weights != nullptr, slots != nullptr, geometry),
                                              expert_weights, slots, geometry);
@@ -136,13 +136,13 @@ __global__ void receiver_kernel(int32_t* inbox, int32_t* host, int rank, int nod
                                 ReceiverSourceCopy source, bool weighted, float* local_weight_slots, bool slots, rme2::two::Geometry geometry) {
     namespace two = rme2::two;
     const int slot = int(blockIdx.x);
-    if (slot >= rme2::receiver::records) {
+    if (slot >= geometry.receiver_records()) {
         // The receiver stream already waits on this iteration's local metadata
         // graph. These blocks can copy while the directory blocks poll peers.
-        const int first = (slot - rme2::receiver::records) * blockDim.x + threadIdx.x;
-        const int stride = (gridDim.x - rme2::receiver::records) * blockDim.x;
-        const int end = source.node_offsets[2];
-        if (first < 3) source.output.node_offsets[first] = source.node_offsets[first];
+        const int first = (slot - geometry.receiver_records()) * blockDim.x + threadIdx.x;
+        const int stride = (gridDim.x - geometry.receiver_records()) * blockDim.x;
+        const int end = source.node_offsets[geometry.num_nodes];
+        if (first <= geometry.num_nodes) source.output.node_offsets[first] = source.node_offsets[first];
         if (rme2::receiver::valid_source_offsets(source.node_offsets[0], source.node_offsets[1],
                                                  end, capacity / geometry.top_k)) {
             for (int i = first; i < end; i += stride) {
@@ -242,7 +242,7 @@ void launch_receiver(int32_t* inbox, int32_t* mapped_host, int rank, int node,
     // Bound concurrent copy work so a large R cannot consume the full grid
     // while local peers and the outbound exchange are publishing records.
     const int copy_blocks = source.output.r ? std::min(32, (capacity + threads - 1) / threads) : 0;
-    receiver_kernel<<<rme2::receiver::records + copy_blocks, threads, 0, stream>>>(inbox, mapped_host,
+    receiver_kernel<<<geometry.receiver_records() + copy_blocks, threads, 0, stream>>>(inbox, mapped_host,
         rank, node, capacity, iteration, timeout_cycles, rme2::receiver::flags_offset(capacity, weighted, slots, geometry),
         results, source, weighted, local_weight_slots, slots, geometry);
 }

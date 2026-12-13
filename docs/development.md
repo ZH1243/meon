@@ -32,7 +32,7 @@ cmake -S "$PROXY_ROOT" -B "$RDMA_PROXY_BUILD_DIR" \
 cmake --build "$RDMA_PROXY_BUILD_DIR" -j4
 ```
 
-**Single-node test.** Run on either host. Rendezvous uses loopback and the launcher initializes the local NICs. This checks projections and the enabled return/combine stages over three iterations.
+**Single-node test.** Run on either host. Rendezvous uses loopback. The proxy skips NIC initialization when there are no peers. This checks projections and the enabled return/combine stages over three iterations.
 
 ```bash
 MASTER_ADDR=127.0.0.1 bash scripts/run_single_node_torchrun.sh \
@@ -111,7 +111,7 @@ cmake -S "$PROXY_ROOT" -B "$RDMA_PROXY_BUILD_DIR" \
 cmake --build "$RDMA_PROXY_BUILD_DIR" -j4
 ```
 
-**Single node.** Run on either host. The launcher uses the local NIC map and loopback rendezvous. It ignores `PEER_HOST`.
+**Single node.** Run on either host. The launcher uses loopback rendezvous. It ignores `PEER_HOST` and requires no NIC.
 
 ```bash
 MASTER_ADDR=127.0.0.1 bash scripts/run_single_node_torchrun.sh \
@@ -262,7 +262,7 @@ GPU upload time and the gather-to-up-GEMM gap require a two-node hardware run.
 
 ### Routing shape checks
 
-These checks run on a CPU host. The Python suite uses `MEON_TEST_PROXY_LIBRARY` to resolve the H800 profiles, create native handles for all 16 ranks and query the effective routing shape for forward-only and training sessions. This covers 288 configurations. It does not initialize the GPU transport.
+These checks run on a CPU host. The Python suite uses `MEON_TEST_PROXY_LIBRARY` to resolve the H800 profiles, create native handles for each rank in worlds of 8 and 16, and query the effective routing shape for forward-only and training sessions. This covers 432 configurations. It does not initialize the GPU transport.
 
 The local test environment was an Apple M1 Max running macOS 15.6.1 arm64, Python 3.9.12 and PyTorch 1.13.1. Use the corresponding Python and shared-library paths on your machine. On Linux the library suffix is `.so` and the loopback interface is usually `lo`.
 
@@ -285,7 +285,21 @@ torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=299
 git diff --check
 ```
 
-The following checks require Hopper hardware. The first command checks the CuTe metadata against the independent CPU and CUDA references. Its extended suite checks the packed original slots and weights for all nine shapes. The receiver test uses eight local GPUs and checks both completion orderings, payload guards, empty routes and timeouts.
+### Single-node H800 validation
+
+Run the [CPU routing checks](#routing-shape-checks) above. For the eight-rank cases, use this block in place of the two-rank torchrun command.
+
+```bash
+PYTHONPATH=tests/python "$py" -B -m unittest -q test_delayed_backward
+export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+torchrun --nnodes=1 --nproc_per_node=8 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+```
+
+The Apple M1 Max CPU run passed 49 native tests (8 skipped), 11 exchange host tests, 321 Python tests (20 skipped) and 5 metadata tests. The native mock exercised eight local proxies through two three-layer steps, including empty expert ranks, saved-route replay and local completion. Both Gloo tests passed separately and together on all eight ranks. The first combined run stalled during process group initialization. The tests now use separate store prefixes to avoid reusing PyTorch 1.13 barrier keys. They compare the sharded three-layer reference with a single PyTorch autograd graph and exercise collective admission, retry and close with simulated transport.
+
+CUDA compilation, actual GPU transport, QuACK execution and profiling remain unverified on this host. On an eight-GPU Hopper host, rebuild both libraries, run the [H800 examples](python-library.md#single-node-h800) with `--check` first, then collect unchecked timing and memory reports. Inspect `--trace-up-launch` for local completion, pending joins and final drain.
+
+The following checks require Hopper hardware. The first command checks the CuTe metadata against the independent CPU and CUDA references. Its extended suite checks the packed original slots and weights for all nine shapes on both topologies. The receiver test uses eight local GPUs and checks both completion orderings, payload guards, empty routes and timeouts.
 
 ```bash
 python metadata/benchmark_metadata_cute.py --num-experts 256 --top-k 16 --tokens 257 --compare-cuda --check-suite
@@ -298,7 +312,7 @@ On two hosts, rebuild the [benchmark metadata backend](#benchmark-metadata-backe
 
 ### Benchmark metadata backend
 
-From the meon root, build on both hosts using the Hopper environment above. The CUDA and verbs build produces `librouter_metadata_exchange2.so` alongside `librdma_cpu_proxy.so`. The worker imports CuTe DSL and CUDA Python from the same environment used for the GPU exchange benchmark. An alternate build of the matching benchmark library can be selected with `MEON_BENCHMARK_METADATA_LIBRARY`.
+From the meon root, build on each host using the Hopper environment above. For one node, set `-DRDMA_PROXY_REQUIRE_VERBS=OFF` if verbs is unavailable. The Linux CUDA build produces `librouter_metadata_exchange2.so` alongside `librdma_cpu_proxy.so`. The worker imports CuTe DSL and CUDA Python from the same environment used for the GPU exchange benchmark. An alternate build of the matching benchmark library can be selected with `MEON_BENCHMARK_METADATA_LIBRARY`.
 
 ```bash
 cmake -S . -B build-hopper -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=90 \
@@ -306,7 +320,7 @@ cmake -S . -B build-hopper -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES
 cmake --build build-hopper --target rdma_cpu_proxy_shared -j4
 ```
 
-Use `--benchmark-metadata-exchange` on all ranks. The receiver requires two nodes with eight visible, peer-accessible GPUs and native P2P atomics per host, with CUDA ordinal equal to local rank. The meon launchers default to 128 experts and top-8 and supply a NIC for each GPU. [Run all nine supported routing shapes](python-library.md#expert-count-and-top-k) with the same settings on both hosts. Unit weights are the default. Add `--weighted-contributions` on both nodes to exchange the source's normalized FP32 weight for each expert assignment. Each same-index pair across hosts opens one metadata RC QP on its primary NIC during setup. A persistent C++ worker per GPU drives the benchmark exchange. Gloo coordinates setup and clean teardown. With prepared compute and compatible peers, every measured exchange uses the payload proxies’ persistent TCP connections for cross-node buffer readiness, starting at iteration 0. The expert records and remote x3/x4 travel over the benchmark's GPU IPC and RDMA paths.
+Use `--benchmark-metadata-exchange` on all ranks. The receiver requires one or two nodes with eight visible, peer-accessible GPUs and native P2P atomics per host, with CUDA ordinal equal to local rank. The meon launchers default to 128 experts and top-8. The [single-node H800 path](python-library.md#single-node-h800) uses local IPC. Two-node transport also uses a NIC for each GPU. [Run all nine supported routing shapes](python-library.md#expert-count-and-top-k) with the same settings on both hosts. Unit weights are the default. Add `--weighted-contributions` on both nodes to exchange the source's normalized FP32 weight for each expert assignment. Each same-index pair across hosts opens one metadata RC QP on its primary NIC during setup. A persistent C++ worker per GPU drives the benchmark exchange. Gloo coordinates setup and clean teardown. With prepared compute and compatible peers, every measured exchange uses the payload proxies’ persistent TCP connections for cross-node buffer readiness, starting at iteration 0. The expert records and remote x3/x4 travel over the benchmark's GPU IPC and RDMA paths.
 
 First run a small numerical check, starting the two commands concurrently in the corresponding host shells.
 

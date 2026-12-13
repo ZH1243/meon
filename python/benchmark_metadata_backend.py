@@ -1,4 +1,4 @@
-"""Bridge the two-node CuTe/rme2 metadata graphs into the running meon proxy."""
+"""Bridge the CuTe/rme2 metadata graphs into the running meon proxy."""
 
 import ctypes as C
 from contextlib import nullcontext
@@ -298,8 +298,8 @@ class BenchmarkMetadataBackend:
         self.owns_group = True
         self.rank = dist.get_rank(group=self.group)
         self.node, self.local = divmod(self.rank, 8)
-        if dist.get_world_size(group=self.group) != 16:
-            raise ValueError("benchmark metadata requires two torchrun nodes with eight ranks each")
+        if dist.get_world_size(group=self.group) not in (8, 16):
+            raise ValueError("benchmark metadata requires one or two torchrun nodes with eight ranks each")
 
     def agree_backward_mode(self, enabled):
         """Join all application ranks before native initialization chooses its transport layout."""
@@ -320,10 +320,10 @@ class BenchmarkMetadataBackend:
         c = self.config
         def local_setup():
             if (c.num_nodes, c.num_gpus_per_node, c.node_rank, c.local_gpu_index, c.cuda_device_id) != (
-                    2, 8, self.node, self.local, self.local):
+                    self.dist.get_world_size(group=self.group) // 8, 8, self.node, self.local, self.local):
                 raise ValueError("benchmark metadata requires contiguous node ranks and CUDA device ID equal to local rank")
-            if not c.rdma_device_name or not 0 < c.num_tokens <= 10_000_000:
-                raise ValueError("benchmark metadata requires an explicit NIC and 1 to 10,000,000 tokens")
+            if (c.num_nodes > 1 and not c.rdma_device_name) or not 0 < c.num_tokens <= 10_000_000:
+                raise ValueError("benchmark metadata requires 1 to 10,000,000 tokens and an explicit NIC for two nodes")
             torch = self.torch
             torch.cuda.set_device(self.local)
             if torch.cuda.device_count() < 8 or torch.cuda.get_device_capability(self.local)[0] < 9:
@@ -342,7 +342,7 @@ class BenchmarkMetadataBackend:
 
         shapes = self._all(self._setup_step("checking benchmark topology", local_setup))
         if len({shape for _, shape in shapes}) != 1 or any(
-                len({host for host, _ in shapes[n:n + 8]}) != 1 for n in (0, 8)):
+                len({host for host, _ in shapes[n:n + 8]}) != 1 for n in range(0, len(shapes), 8)):
             raise ValueError("benchmark metadata shape, seed, dtype, weight mode or node rank grouping differs across ranks")
 
         names = ["/meon_rme2_" + uuid.uuid4().hex if self.rank == 0 else None]
@@ -363,18 +363,19 @@ class BenchmarkMetadataBackend:
             if self.score_slots:
                 slot_options["expert_slots"] = torch.empty(c.num_tokens * self.top_k, device=device, dtype=torch.uint8)
             self.session = proxy_cls(library_path, self.local, self.local, c.num_tokens, shm_name,
-                                     c.completion_timeout_ms / 1000, False, -1, nodes=2, node=self.node,
+                                     c.completion_timeout_ms / 1000, False, -1, nodes=c.num_nodes, node=self.node,
                                      receiver_kernel=True, receiver_overlap_exchange=True,
                                      local_staging_after_d2h=True, weights=weights, **slot_options)
 
         self._setup_step("creating node metadata control", lambda: create() if self.local == 0 else None)
         self._setup_step("joining node metadata control", lambda: create() if self.local != 0 else None)
         direct_indices = self._enable_device_indices(peer_reuse)
-        descriptor = self._setup_step("registering metadata arenas", lambda: self.session.rdma_init(
-            os.fsdecode(c.rdma_device_name), c.rdma_port, c.gid_index))
-        peers = self._all(descriptor)
-        self._setup_step("connecting the same-index metadata QP",
-                         lambda: self.session.rdma_connect(peers[self.rank ^ 8]))
+        if c.num_nodes == 2:
+            descriptor = self._setup_step("registering metadata arenas", lambda: self.session.rdma_init(
+                os.fsdecode(c.rdma_device_name), c.rdma_port, c.gid_index))
+            peers = self._all(descriptor)
+            self._setup_step("connecting the same-index metadata QP",
+                             lambda: self.session.rdma_connect(peers[self.rank ^ 8]))
         exported = self._setup_step("exporting metadata IPC arena", self.session.export)
         self.exposed = True
         handles = self._all(exported)
@@ -498,7 +499,7 @@ class BenchmarkMetadataBackend:
             batch.restype = C.c_int
             # Each install consumes the descriptors synchronously. The pointed-to
             # records remain owned by the exchange through retirement.
-            self.route_view_buffers = ((BenchmarkSource * 16)(),
+            self.route_view_buffers = ((BenchmarkSource * (self.config.num_nodes * 8))(),
                                        record_type(struct_size=C.sizeof(record_type)),
                                        BenchmarkHostRoute(struct_size=C.sizeof(BenchmarkHostRoute)))
             self.batched_route_view = batch
@@ -590,9 +591,11 @@ class BenchmarkMetadataBackend:
         with torch.cuda.stream(self.stream):
             self.r = torch.arange(self.top_k, device=device, dtype=torch.int32).expand(
                 self.config.num_tokens, self.top_k).clone()
+            remote = self.config.num_nodes == 2
             self.plan = module.MetadataPlan(self.r, self.local, num_experts=self.num_experts,
-                                            rdma_x3_x4_payload=self.session.enable_direct_x3_x4(),
-                                            remote_output_node=1 - self.node, weights=self.session.weights,
+                                            num_nodes=self.config.num_nodes,
+                                            rdma_x3_x4_payload=self.session.enable_direct_x3_x4() if remote else 0,
+                                            remote_output_node=1 - self.node if remote else -1, weights=self.session.weights,
                                             expert_slots=self.session.expert_slots)
             self._enable_source_snapshot()
             if self.weighted and self.batched_route_view is None:
@@ -631,18 +634,19 @@ class BenchmarkMetadataBackend:
                                                   C.byref(record), C.byref(host)))
             return record, host
 
-        sources = (BenchmarkSource * 16)()
-        for rank in range(16):
+        sources = (BenchmarkSource * (self.config.num_nodes * 8))()
+        for rank in range(len(sources)):
             offsets, indices, count = _I32P(), _I32P(), C.c_int()
             session.check(session.lib.rme2_view(session.handle, rank, C.byref(offsets), C.byref(indices), C.byref(count)))
             if not offsets or count.value < 0 or (count.value and not indices):
                 raise RuntimeError(f"invalid borrowed benchmark record for source {rank}")
             sources[rank] = BenchmarkSource(offsets, indices, count.value)
         x3, x4, count = _I32P(), _U8P(), C.c_int()
-        session.check(session.lib.rme2_x3_x4_view(session.handle, C.byref(x3), C.byref(x4), C.byref(count)))
+        if self.config.num_nodes == 2:
+            session.check(session.lib.rme2_x3_x4_view(session.handle, C.byref(x3), C.byref(x4), C.byref(count)))
         if count.value < 0 or (count.value and (not x3 or not x4)):
             raise RuntimeError("invalid borrowed remote x3/x4 record")
-        record = BenchmarkRouting(C.sizeof(BenchmarkRouting), 16, sources, x3, x4, count.value)
+        record = BenchmarkRouting(C.sizeof(BenchmarkRouting), len(sources), sources, x3, x4, count.value)
         if self.source_snapshot_view is not None:
             offsets, source_x3, source_x4, r = _I32P(), _I32P(), _U8P(), _I32P()
             session.check(self.source_snapshot_view(session.handle, sequence, C.byref(offsets),

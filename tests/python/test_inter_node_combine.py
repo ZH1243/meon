@@ -321,6 +321,30 @@ class DynamicMappingTests(unittest.TestCase):
                 expected[token] += value
         return expected
 
+    def test_per_group_local_prefix_and_score_storage_without_network(self):
+        torch = self.torch
+        source = self.make_source(1)
+        source.rdma_return = None
+        source.cancel = torch.zeros(1, dtype=torch.int32, device=self.device)
+        source.ready_groups = torch.zeros_like(source.cancel)
+        source.group_tiles = 2
+        scores = torch.empty((1, self.capacity, 8), device=self.device)
+        source.score_storage = SimpleNamespace(scores=scores)
+        self.install(source, ([1, 3],))
+        options = SimpleNamespace(check_inter_node_combine=False, inter_node_combine_per_group=True,
+                                  inter_node_combine_ctas=2)
+        def setup(combine, inputs, *args, **kwargs):
+            self.assertEqual(kwargs["receive_prefix"], source.ready_groups.data_ptr())
+            self.assertIs(kwargs["cancel"], source.cancel)
+            self.assertEqual(kwargs["group_tiles"], 2)
+            self.assertEqual(len(inputs), 1)
+            self.assertEqual(kwargs["score_buffers"][0].data_ptr(), scores.data_ptr())
+            self.assertEqual(kwargs["capacity_buffers"][0].data_ptr(), source.storage_for_node(0).data_ptr())
+            combine.num_ctas = 2
+            combine.output = torch.empty((self.capacity, self.width), device=self.device)
+        with patch.object(TokenOrderCombine, "__init__", setup):
+            InterNodeCombine(source, options)
+
     def test_deferred_first_route_binds_registered_map_and_live_views(self):
         source = self.make_source(2)
         self.install(source, ([], []))

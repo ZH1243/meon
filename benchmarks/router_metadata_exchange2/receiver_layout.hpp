@@ -13,7 +13,7 @@ inline size_t flags_offset(int capacity, bool weighted = false, bool slots = fal
     return (bytes + 63) & ~size_t(63);
 }
 inline size_t allocation_bytes(int capacity, bool weighted = false, bool slots = false, two::Geometry geometry = {}) {
-    return flags_offset(capacity, weighted, slots, geometry) + records * sizeof(Flag);
+    return flags_offset(capacity, weighted, slots, geometry) + geometry.receiver_records() * sizeof(Flag);
 }
 
 // Private mapped host memory, separate from the two-node RDMA wire arena.
@@ -26,15 +26,15 @@ struct SourceSnapshot {
     float* weights;
 };
 constexpr int snapshot_header_words = 8;
-inline size_t source_snapshot_bytes(int tokens, bool weighted = false, int top_k = 8) {
-    return (snapshot_header_words + size_t(tokens) * (top_k * (weighted ? 2 : 1) + two::nodes)) * sizeof(int32_t)
-        + size_t(tokens) * two::nodes * sizeof(uint8_t);
+inline size_t source_snapshot_bytes(int tokens, bool weighted = false, int top_k = 8, int nodes = two::nodes) {
+    return (snapshot_header_words + size_t(tokens) * (top_k * (weighted ? 2 : 1) + nodes)) * sizeof(int32_t)
+        + size_t(tokens) * nodes * sizeof(uint8_t);
 }
-inline SourceSnapshot source_snapshot(int32_t* base, int tokens, bool weighted = false, int top_k = 8) {
+inline SourceSnapshot source_snapshot(int32_t* base, int tokens, bool weighted = false, int top_k = 8, int nodes = two::nodes) {
     auto* r = base + snapshot_header_words;
     auto* after_r = r + size_t(tokens) * top_k;
     auto* x3 = weighted ? after_r + size_t(tokens) * top_k : after_r;
-    return {base, x3, reinterpret_cast<uint8_t*>(x3 + size_t(tokens) * two::nodes), r,
+    return {base, x3, reinterpret_cast<uint8_t*>(x3 + size_t(tokens) * nodes), r,
             weighted ? reinterpret_cast<float*>(after_r) : nullptr};
 }
 #ifdef __CUDACC__

@@ -166,7 +166,7 @@ class TorchDeviceBuffers:
         if weights is not None:
             lists.append((DEVICE_BUFFER_ROUTER_ROUTE_WEIGHTS, self.torch.float32, weights))
         for kind, dtype, slots in lists:
-            if len(slots) != 2 * gpus_per_node:
+            if len(slots) != len(arrays) or len(slots) not in (gpus_per_node, 2 * gpus_per_node):
                 raise ValueError("benchmark routing requires one slot per global source")
             views[kind] = {}
             for source, array in enumerate(slots):
@@ -797,7 +797,7 @@ def add_down_arguments(parser):
     parser.add_argument("--inter-node-combine", action="store_true",
                         help="combine node sums into original token order after local combine and any RDMA returns")
     parser.add_argument("--inter-node-combine-per-group", action=argparse.BooleanOptionalAction, default=False,
-                        help="after local combine, reduce each column group as incoming RDMA returns become visible")
+                        help="after local combine, reduce by column group, waiting for any remote returns")
     parser.add_argument("--defer-iteration-completion", action=argparse.BooleanOptionalAction, default=False,
                         help="return from embedded passes after the local clear and any forward capture, "
                              "joining transport and retirement at the next call or close (requires "
@@ -909,8 +909,8 @@ def validate_down_arguments(args):
         raise ValueError("--check-inter-node-combine requires --inter-node-combine")
     if args.prebind_combine_output and not args.inter_node_combine:
         raise ValueError("--prebind-combine-output requires --inter-node-combine")
-    if args.inter_node_combine_per_group and not (args.inter_node_combine and args.rdma_return_token_results):
-        raise ValueError("--inter-node-combine-per-group requires --inter-node-combine and --rdma-return-token-results")
+    if args.inter_node_combine_per_group and not (args.inter_node_combine and args.intra_node_combine_publish_ready):
+        raise ValueError("--inter-node-combine-per-group requires --inter-node-combine and --intra-node-combine-publish-ready")
     if args.defer_iteration_completion:
         validate_deferred_completion(args)
     if args.inter_node_combine and not (args.intra_node_combine
@@ -2556,7 +2556,8 @@ def proxy_iterations(
         defer_completion = not (down_options.check_return_token_results or down_options.check_intra_node_combine
                                 or down_options.check_rdma_return_token_results or down_options.check_inter_node_combine
                                 or down_options.check_projections)
-    if combine_per_group and not hasattr(library, "rdma_proxy_enable_rdma_return_receive_publication"):
+    if (combine_per_group and down_options.rdma_return_token_results
+            and not hasattr(library, "rdma_proxy_enable_rdma_return_receive_publication")):
         raise RuntimeError("--inter-node-combine-per-group requires a rebuilt native proxy with RDMA receive publication")
     delayed_backward = training is not None and backward_enabled
     caller_allocated_outputs = training is not None and training.caller_allocated_outputs
@@ -2708,8 +2709,8 @@ def proxy_iterations(
             initial_weights = control.bind(library, handle, lambda: training.bind_runtime(
                 benchmark_metadata, num_experts // world_size, expert_gemm_dimension, num_iterations.value, control))
             if node_rank == 0 and local_gpu_index == 0:
-                print("meon training_control=" + ("native_tcp_shm" if control.native is not None else "gloo"),
-                      flush=True)
+                transport = "native_shm" if world_size == 8 else "native_tcp_shm"
+                print("meon training_control=" + (transport if control.native is not None else "gloo"), flush=True)
                 if getattr(benchmark_metadata, "reuse_after_agreement", False):
                     print("meon metadata_reuse=call_agreement", flush=True)
         if dynamic:

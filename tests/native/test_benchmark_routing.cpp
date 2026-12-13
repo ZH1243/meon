@@ -1191,6 +1191,200 @@ void check_cancelled_publication(Rank& rank, int gpu, bool publish_local, bool g
         throw std::runtime_error("failed to release only the unpublished suffix");
 }
 
+void initialize_ranks(ProxyConfig config, std::array<Rank, gpus>& ranks, bool event_forwarding, FirstIteration first) {
+    const auto id = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    config.local_iteration_sync_run_id = "bench_handoff_" + id;
+    config.nvlink_forward_exchange_dir = "/tmp/meon_bench_handoff_" + id;
+    const bool first_reserved = first == FirstIteration::Reserved;
+    for (int gpu = 0; gpu < gpus; ++gpu) {
+        auto& rank = ranks[gpu];
+        rank.weighted = config.router_weighted_contributions_enabled;
+        config.cuda_device_id = config.local_gpu_index = gpu;
+        rank.proxy = std::make_unique<Proxy>(config);
+        if (event_forwarding) {
+            rank.staging_event.expect_warmup = first_reserved;
+            BenchmarkRoutingTestAccess::use_mock_staging_event(*rank.proxy, first == FirstIteration::FailQuery && gpu == 0);
+        }
+        rank.proxy->set_external_device_buffer_allocator([&rank, gpu](const DeviceBufferAllocationRequest& r) {
+            const auto source = r.source_node_rank*gpus + r.source_gpu_index;
+            if (rank.pool && r.kind == DeviceBufferKind::kRdmaReceive)
+                return rank.rdma_receive = rank.pool + (r.peer_rank*gpus + gpu)*tokens*row_bytes;
+            if (rank.pool && r.kind == DeviceBufferKind::kNvlinkReceive)
+                return rank.inputs.at(source) = rank.pool + source*tokens*row_bytes;
+            if (r.kind == DeviceBufferKind::kNvlinkReceive && source == gpus + gpu)
+                return rank.inputs[source] = rank.rdma_receive;
+            rank.allocations.emplace_back(std::make_unique<uint8_t[]>(r.bytes));
+            auto* ptr = rank.allocations.back().get();
+            if (r.kind == DeviceBufferKind::kInputPool) rank.pool = ptr;
+            if (r.kind == DeviceBufferKind::kRdmaSend) rank.send = ptr;
+            if (r.kind == DeviceBufferKind::kRdmaReceive) rank.rdma_receive = ptr;
+            if (r.kind == DeviceBufferKind::kNvlinkReceive) rank.inputs.at(source) = ptr;
+            if (r.kind == DeviceBufferKind::kRouterAIdx)
+                rank.device_indices.at(source) = reinterpret_cast<int32_t*>(ptr);
+            if (r.kind == DeviceBufferKind::kRouterRouteWeights)
+                rank.device_weights.at(source) = reinterpret_cast<float*>(ptr);
+            return ptr;
+        });
+    }
+    on_all_gpus([&](int gpu) { ranks[gpu].proxy->initialize(); });
+    if (config.router_backward_dispatch_enabled)
+        for (auto& rank : ranks) rank.proxy->reserve_threaded_cpu_scatter(2, true);
+}
+
+// The same 128 experts and top-8 now span eight ranks. Rotate the destinations
+// through NVLink peers, pairs sharing one GPU (empty odd ranks), then self.
+void run_local_stack(bool backward) {
+    constexpr int local = 16, k = 8;
+    ProxyConfig c;
+    c.num_nodes = 1;
+    c.num_gpus_per_node = gpus;
+    c.num_tokens = tokens;
+    c.token_dimension = row_bytes / dtype_size(c.dtype);
+    c.num_iterations = 6;
+    c.mock_mode = true;
+    c.fill_test_data = c.validate_data = false;
+    c.router_num_experts = gpus * local;
+    c.router_top_k = k;
+    c.router_call_agreement_enabled = true;
+    c.router_backward_dispatch_enabled = c.router_delayed_backward_enabled = backward;
+    c.router_routing_enabled = c.router_dynamic_routing_enabled = c.router_benchmark_metadata_enabled = true;
+    c.router_weighted_contributions_enabled = c.router_pooled_up_gemm_enabled = true;
+    c.router_local_input_staging_enabled = c.router_local_input_early_ready_enabled = true;
+    c.nvlink_forwarding_enabled = c.nvlink_forward_synchronize_batches = true;
+    c.nvlink_forward_completion_notifications_enabled = c.nvlink_forward_preparation_enabled = true;
+    c.nvlink_forward_local_staging_prepared_enabled = c.nvlink_forward_submit_epilogue_enabled = true;
+    c.nvlink_forward_prepared_atomic_ring_enabled = c.nvlink_forward_local_batch_sync_enabled = true;
+    c.local_forwarding_rdma_overlap_enabled = c.sequential_peer_transfers = true;
+    c.nvlink_forward_prepared_batch_chunks = c.nvlink_forward_prepared_first_two_batch_chunks = 1;
+    c.nvlink_forward_prepared_first_two_batch_padding_enabled = c.nvlink_forward_prepared_remaining_batch_padding_enabled = true;
+    c.nvlink_forward_notification_scheduling_mode = "complete_round";
+    c.nvlink_forward_threshold_tokens = c.nvlink_forward_chunk_tokens = 1;
+    c.local_iteration_sync_enabled = true;
+    c.completion_timeout_ms = 10000;
+    std::array<Rank, gpus> ranks;
+    initialize_ranks(c, ranks, true, FirstIteration::Reserved);
+    for (auto& rank : ranks) {
+        if (!rank.proxy->training_vote_available() || !rank.proxy->reserve_benchmark_compute())
+            throw std::runtime_error("single-node control or reservation unavailable");
+        rank.proxy->bind_native_local_publication(1, nullptr, 0);
+    }
+    on_all_gpus([&](int gpu) {
+        auto& rank = ranks[gpu];
+        auto& proxy = *rank.proxy;
+        uint64_t op = 0;
+        const auto call = backward ? RDMA_PROXY_TRAINING_SAVED_FORWARD : RDMA_PROXY_TRAINING_FORWARD;
+        if (proxy.training_vote(call, 0, 0, gpu == 7) != RDMA_PROXY_TRAINING_DIAGNOSE)
+            throw std::runtime_error("local rejection did not reach all ranks");
+        const auto destination = [](int epoch, int src) {
+            return epoch % 3 == 0 ? (src + 1) % gpus : epoch % 3 == 1 ? (src & ~1) : src;
+        };
+        const auto check_rows = [&](int epoch, bool gradient) {
+            for (int src = 0; src < gpus; ++src) {
+                if (destination(epoch, src) != gpu) continue;
+                for (int t = 0; t < tokens; ++t) {
+                    const auto* row = rank.inputs[src] + t * row_bytes;
+                    const auto value = static_cast<uint8_t>(payload_value(epoch, src, t) + (gradient ? 128 : 0));
+                    if (!std::all_of(row, row + row_bytes, [value](uint8_t b) { return b == value; }))
+                        throw std::runtime_error("single-node payload reached the wrong receiver or row");
+                }
+            }
+        };
+        for (int epoch = 0; epoch < 6; ++epoch) {
+            const auto dest = [epoch, destination](int src) { return destination(epoch, src); };
+            proxy.check_benchmark_metadata_ready(epoch);
+            if (proxy.training_vote(call, op++, epoch, false) != RDMA_PROXY_TRAINING_PROCEED)
+                throw std::runtime_error("single-node forward rejected");
+            if (backward) proxy.begin_training_forward(epoch, true);
+            rank.source_offsets = {0, tokens};
+            for (int t = 0; t < tokens; ++t) {
+                rank.source_x3[t] = t;
+                rank.source_x4[t] = 1u << ((gpu - dest(gpu) + gpus) % gpus);
+                std::memset(rank.inputs[gpu] + t * row_bytes, payload_value(epoch, gpu, t), row_bytes);
+                for (int slot = 0; slot < k; ++slot) {
+                    rank.source_r[t*k + slot] = dest(gpu)*local + (epoch % 2)*k + slot;
+                    rank.source_weights[t*k + slot] = 1.f/k;
+                }
+            }
+            std::array<std::array<int32_t, local + 1>, gpus> offsets{};
+            std::array<RdmaProxyBenchmarkSource, gpus> sources{};
+            RdmaProxyBenchmarkScoreRouting score{};
+            auto& route = score.weighted.routing;
+            route = {backward ? sizeof(score) : sizeof(score.weighted), gpus, sources.data()};
+            score.weighted.local_weights = rank.source_weights.data();
+            int expected = 0;
+            for (int src = 0; src < gpus; ++src) {
+                auto& list = rank.indices[src];
+                list.clear();
+                for (int e = 0; e < local; ++e) {
+                    if (dest(src) == gpu && e/k == epoch%2) {
+                        for (int t = 0; t < tokens; ++t) {
+                            rank.expert_slots[src][list.size()] = e%k;
+                            rank.expert_weights[src][list.size()] = 1.f/k;
+                            list.push_back(t);
+                        }
+                    }
+                    offsets[src][e+1] = list.size();
+                }
+                expected += list.size();
+                sources[src] = {offsets[src].data(), list.data(), list.size()};
+                score.weighted.source_weights[src] = rank.expert_weights[src].data();
+                score.source_slots[src] = rank.expert_slots[src].data();
+                std::copy(list.begin(), list.end(), rank.device_indices[src]);
+                std::copy_n(rank.expert_weights[src].begin(), list.size(), rank.device_weights[src]);
+            }
+            auto indices = Rank::addresses_of(rank.device_indices);
+            auto weights = Rank::addresses_of(rank.device_weights);
+            RdmaProxyBenchmarkDeviceWeights slots{{sizeof(slots), gpus, tokens*k, indices.data()}, weights.data()};
+            RdmaProxyBenchmarkHostRoute host{sizeof(host), 2, tokens, tokens*k, rank.source_offsets.data(),
+                rank.source_x3.data(), rank.source_x4.data(), rank.source_r.data()};
+            RdmaProxyBenchmarkLocalStaging staging{sizeof(staging), uint64_t(epoch + 1), tokens,
+                                                    host.x4, &rank.staging_event};
+            proxy.start_benchmark_local_forwarding(epoch, staging);
+            proxy.install_borrowed_benchmark_route_views(epoch, route, host, &slots.device_indices,
+                                                         BenchmarkInstall::BeforeStaging);
+            proxy.complete_benchmark_staging(epoch);
+            const auto publication = expected ? RDMA_PROXY_LOCAL_REQUESTED : RDMA_PROXY_LOCAL_INACTIVE;
+            if (proxy.native_local_publication_state(epoch) != publication ||
+                proxy.router_computation_num_tokens() != static_cast<uint64_t>(expected))
+                throw std::runtime_error("missing local publication or incorrect expert extent");
+            const int32_t node = 0;
+            uint64_t count = 0;
+            proxy.build_inter_node_combine_rows(&node, 1, tokens, rank.inter_rows.data(), tokens + 2);
+            proxy.build_intra_node_combine_rows(&node, 1, tokens, rank.combine_rows.data(), gpus * (tokens + 2), &count);
+            if (count != tokens || rank.inter_rows[1] != 1 || rank.combine_rows[dest(gpu)*(tokens+2)+1] != 1)
+                throw std::runtime_error("incorrect local return map");
+            proxy.prepare_iteration_step(epoch);
+            proxy.run_iteration_payload(epoch);
+            check_rows(epoch, false);
+            if (backward) {
+                auto& saved = rank.forwards[epoch%3];
+                saved.local_x3 = {0, 1};
+                const auto& pub = proxy.router_notification_publication_buffers();
+                auto* rows = static_cast<int32_t*>(pub.device_pooled_a_idx.ptr);
+                saved.pooled_indices.assign(rows, rows + expected);
+                if (proxy.training_vote(RDMA_PROXY_TRAINING_FINISH_SAVED, 0, epoch, false) != RDMA_PROXY_TRAINING_PROCEED)
+                    throw std::runtime_error("local save failed");
+                proxy.release_forward(epoch);
+            } else proxy.complete_iteration_step(epoch);
+            proxy.retire_borrowed_benchmark_routing(epoch);
+            rank.poison_source_route();
+            rank.poison_expert_records();
+            if (backward && epoch%3 == 2) {
+                for (int id = epoch; id > epoch-3; --id) {
+                    const auto rows = proxy.prepare_backward_receivers(id, op);
+                    if (proxy.training_vote(RDMA_PROXY_TRAINING_BACKWARD, op++, id, false) != RDMA_PROXY_TRAINING_PROCEED)
+                        throw std::runtime_error("local backward rejected");
+                    dispatch_test_gradient(rank, gpu, id, rank.forwards[id%3], rows);
+                    check_rows(id, true);
+                    proxy.complete_iteration_step(id);
+                }
+            }
+        }
+        proxy.finish_run();
+    });
+    on_all_gpus([&](int gpu) { ranks[gpu].proxy->shutdown(); });
+}
+
 void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = false, bool batch_sync = false,
          bool early_rdma = true, bool pooled = false, bool weighted = false, bool event_forwarding = false,
          bool backward = false, FirstIteration first = FirstIteration::Eager, bool delayed = false, bool skip_middle = false) {
@@ -1234,45 +1428,10 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
     config.local_iteration_sync_enabled = true;
     config.completion_timeout_ms = 10000;
     config.peers.push_back(PeerAddress{1, "mock-peer", 18515});
-    const auto id = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    config.local_iteration_sync_run_id = "bench_handoff_" + id;
-    config.nvlink_forward_exchange_dir = "/tmp/meon_bench_handoff_" + id;
     check_borrowed_source_views(config);
     config.router_weighted_contributions_enabled = weighted;
     std::array<Rank, gpus> ranks;
-    for (int gpu = 0; gpu < gpus; ++gpu) {
-        auto& rank = ranks[gpu];
-        rank.weighted = weighted;
-        config.cuda_device_id = config.local_gpu_index = gpu;
-        rank.proxy = std::make_unique<Proxy>(config);
-        if (event_forwarding) {
-            rank.staging_event.expect_warmup = first_reserved;
-            BenchmarkRoutingTestAccess::use_mock_staging_event(*rank.proxy, first == FirstIteration::FailQuery && gpu == 0);
-        }
-        rank.proxy->set_external_device_buffer_allocator([&rank, gpu](const DeviceBufferAllocationRequest& r) {
-            const auto source = r.source_node_rank*gpus + r.source_gpu_index;
-            if (rank.pool && r.kind == DeviceBufferKind::kRdmaReceive)
-                return rank.rdma_receive = rank.pool + (r.peer_rank*gpus + gpu)*tokens*row_bytes;
-            if (rank.pool && r.kind == DeviceBufferKind::kNvlinkReceive)
-                return rank.inputs.at(source) = rank.pool + source*tokens*row_bytes;
-            if (r.kind == DeviceBufferKind::kNvlinkReceive && source == gpus + gpu)
-                return rank.inputs[source] = rank.rdma_receive;
-            rank.allocations.emplace_back(std::make_unique<uint8_t[]>(r.bytes));
-            auto* ptr = rank.allocations.back().get();
-            if (r.kind == DeviceBufferKind::kInputPool) rank.pool = ptr;
-            if (r.kind == DeviceBufferKind::kRdmaSend) rank.send = ptr;
-            if (r.kind == DeviceBufferKind::kRdmaReceive) rank.rdma_receive = ptr;
-            if (r.kind == DeviceBufferKind::kNvlinkReceive) rank.inputs.at(source) = ptr;
-            if (r.kind == DeviceBufferKind::kRouterAIdx)
-                rank.device_indices.at(source) = reinterpret_cast<int32_t*>(ptr);
-            if (r.kind == DeviceBufferKind::kRouterRouteWeights)
-                rank.device_weights.at(source) = reinterpret_cast<float*>(ptr);
-            return ptr;
-        });
-    }
-    on_all_gpus([&](int gpu) { ranks[gpu].proxy->initialize(); });
-    if (backward)
-        for (auto& rank : ranks) rank.proxy->reserve_threaded_cpu_scatter(2, true);
+    initialize_ranks(config, ranks, event_forwarding, first);
     if (first == FirstIteration::FailQuery) {
         auto& proxy = *ranks[0].proxy;
         try {
@@ -1709,6 +1868,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
 
 int main() {
     Logger::instance().set_level(LogLevel::kError);
+    for (bool backward : {false, true}) run_local_stack(backward);
     for (bool validate : {false, true}) check_split_receive_copy(validate);
     for (bool prepared : {false, true}) run(prepared, true, false);
     run(false, true, true);

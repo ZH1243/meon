@@ -1,4 +1,4 @@
-"""Train three independent MoE layers with caller-owned outputs on two Hopper nodes."""
+"""Train three independent MoE layers with caller-owned outputs on one or two eight-GPU Hopper nodes."""
 
 import argparse
 from contextlib import nullcontext

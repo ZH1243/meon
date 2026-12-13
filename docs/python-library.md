@@ -1,10 +1,10 @@
 # Use meon from a PyTorch process
 
-Each torchrun rank owns one GPU, one proxy and a contiguous range of experts. The default training profile uses 16 ranks across two Hopper nodes, 128 global experts and top-8 SwiGLU routing. It defaults to five forward calls per rank with 8,192 tokens per call, model width 7,168 and expert intermediate width 2,048. [Base launcher settings](../config/two_node_torchrun.args) · [H800 overrides](../config/h800_training.args)
+Each torchrun rank owns one GPU, one proxy and a contiguous range of experts. Launch eight ranks on one Hopper node or 16 across two, with eight GPUs per node. The default training profile uses 128 global experts and top-8 SwiGLU routing. It defaults to five forward calls per rank with 8,192 tokens per call, model width 7,168 and expert intermediate width 2,048. [Base launcher settings](../config/two_node_torchrun.args) · [H800 overrides](../config/h800_training.args)
 
 ## Install on both hosts
 
-Activate the conda environment that runs the existing Hopper benchmark. Use its CUDA-enabled PyTorch, matching CUDA toolkit and rdma-core. On both hosts, point `QUACK_ROOT` at the updated communication-overlap checkout with additive `ColVecReduce` support for the SM90 four-column pooled gather table. From the meon checkout on each host, with `CUDA_HOME` and `QUACK_ROOT` exported, run
+Activate the conda environment that runs the existing Hopper benchmark. Use its CUDA-enabled PyTorch and matching CUDA toolkit. Two-node runs also require rdma-core. On each host, point `QUACK_ROOT` at the updated communication-overlap checkout with additive `ColVecReduce` support for the SM90 four-column pooled gather table. From the meon checkout on each host, with `CUDA_HOME` and `QUACK_ROOT` exported, run
 
 ```bash
 export RDMA_PROXY_BUILD_DIR="$PWD/build-hopper"
@@ -17,11 +17,38 @@ cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared -j4
 python -m pip install -e .
 ```
 
-The API loads `librdma_cpu_proxy.so` and its sibling `librouter_metadata_exchange2.so` from the build directory. To use environment-local shared libraries, run `cmake --install "$RDMA_PROXY_BUILD_DIR" --prefix "$CONDA_PREFIX"` and unset `RDMA_PROXY_BUILD_DIR`. The default lookup checks the active environment's `lib` and `lib64` directories, then the checkout's `build-hopper`. Pass `library="/absolute/path/to/librdma_cpu_proxy.so"` to select a specific installation. Export the same NIC map, CUDA map, GID, RDMA port and peer address that work with the benchmark. The exchange backend requires CUDA device ID equal to the local rank. [Hopper environment and fabric setup](development.md#hopper-h100-quick-start)
+The API loads `librdma_cpu_proxy.so` and its sibling `librouter_metadata_exchange2.so` from the build directory. To use environment-local shared libraries, run `cmake --install "$RDMA_PROXY_BUILD_DIR" --prefix "$CONDA_PREFIX"` and unset `RDMA_PROXY_BUILD_DIR`. The default lookup checks the active environment's `lib` and `lib64` directories, then the checkout's `build-hopper`. Pass `library="/absolute/path/to/librdma_cpu_proxy.so"` to select a specific installation. For two nodes, export the same NIC map, CUDA map, GID, RDMA port and peer address that work with the benchmark. The exchange backend requires CUDA device ID equal to the local rank. [Hopper environment and fabric setup](development.md#hopper-h100-quick-start)
+
+## Single-node H800
+
+Rebuild both shared libraries and update Python using the [installation steps](#install-on-both-hosts) on one Linux host. For a CUDA-only installation, change `-DRDMA_PROXY_REQUIRE_VERBS=ON` to `-DRDMA_PROXY_REQUIRE_VERBS=OFF`. Expose eight peer-accessible Hopper GPUs with CUDA IPC and native peer atomics. Use local CUDA ordinals 0 through 7 in rank order. Keep `QUACK_ROOT` and `RDMA_PROXY_BUILD_DIR` exported. Clear `RDMA_PROXY_CONFIG` if it points to a two-node JSON file.
+
+From the checkout, run either example with the same application flags as on two nodes.
+
+```bash
+torchrun --standalone --nnodes=1 --nproc-per-node=8 examples/run_forward3.py \
+  --mode=forward-only --inter-node-combine-per-group --defer-iteration-completion \
+  --no-check-router-inputs --up-gemm-workspace-capacity-factor=1.5 \
+  --forward-sleep-ms=1.0 --trace-up-launch
+
+torchrun --standalone --nnodes=1 --nproc-per-node=8 examples/run_meon3.py \
+  --forward-sleep-ms=1.0 --backward-dx-use-forward-w1 \
+  --inter-node-combine-per-group --defer-iteration-completion --no-check-router-inputs \
+  --reserve-saved-forward-slots=3 --saved-for-backward-slot-capacity-factor=1.5 \
+  --up-gemm-workspace-capacity-factor=1.5
+```
+
+For a smaller dense-reference check, append `--check --num_iterations=2 --num_tokens=1024 --token_dimension=1024` to each command. For separate full-size unchecked runs, append `--report-timings --report-peak-memory`. The sleep remains in the example between adjacent forwards. Checked training holds each layer's results and delays SGD until the reference has used the original weights.
+
+`initialize_proxy()` uses torchrun's `WORLD_SIZE=LOCAL_WORLD_SIZE=8` to select [single_node_config.json](../config/single_node_config.json). It still reads the same two argument files, including `--down-output-reset=end-of-iteration`. It drops the profiles' two-node count and reverse RDMA options, disables early forward RDMA and ignores `PEER_HOST`. An explicit `--rdma-return-token-results` override requires a second node.
+
+The eight sources exchange routing records over CUDA IPC and move payloads over NVLink. `--inter-node-combine-per-group` produces token-order outputs and score gradients from the local sums using their local ready count. With `--defer-iteration-completion`, the caller can overlap work with the remaining local completion vote and route retirement. The next call, close or final shutdown joins that work. There is no reverse RDMA tail to overlap. Native call agreement logs `meon training_control=native_shm`. Gloo still handles setup, diagnostics and fallback.
+
+With the default 128 experts and top-8, each GPU owns 16 experts. The two reusable BF16 dense buffers still take 224 MiB per GPU. Unchecked training adds dW1 `[16,7168,4096]` (896 MiB), dW2 `[16,2048,7168]` (448 MiB) and FP32 dScores `[8192,8]` (0.25 MiB), for **1,568.25 MiB** of reusable outputs per GPU. Parameters, saved slots, input tensors and internal workspaces are separate. `--num_experts=64` gives eight local experts on one node and changes the global model.
 
 ## Call the layer
 
-Call initialization, forward, backward and close in the same order on all 16 ranks. Initialization registers transport buffers, establishes the RDMA and IPC connections, captures the exchange and staging graphs and warms the compute path before the application submits its first route. The proxy retains these resources across calls. The application owns its model parameters and chooses its router and loss.
+Call initialization, forward, backward and close in the same order on every rank. Initialization sets up IPC buffers and any RDMA connections, captures the exchange and staging graphs and warms the compute path before the application submits its first route. The proxy retains these resources across calls. The application owns its model parameters and chooses its router and loss.
 
 With the default `enable_backward=True` and internally allocated outputs, warmup borrows the first backward's gradient workspaces. A forward-only proxy creates a temporary pair of forward weights for warmup. In either mode, `initialize_proxy(warmup_weights=(w1, w2))` uses the supplied parameters for warmup. Every real forward binds the parameters passed to that call.
 
@@ -54,25 +81,27 @@ The training file takes precedence over the base file. Worker arguments or a map
 
 ### Expert count and top-k
 
-On two Hopper nodes with eight GPUs each, choose **64, 128 or 256 global experts** and **top-4, top-8 or top-16** independently. All nine combinations use `--benchmark-metadata-exchange`. The defaults remain 128 and 8. Rebuild both shared libraries and update Python on both hosts before changing the shape. The [installation command](#install-on-both-hosts) builds both libraries.
+On one or two Hopper nodes with eight GPUs each, choose **64, 128 or 256 global experts** and **top-4, top-8 or top-16** independently. All nine combinations use `--benchmark-metadata-exchange`. The defaults remain 128 and 8. Rebuild both shared libraries and update Python on every host before changing the shape. The [installation command](#install-on-both-hosts) builds both libraries.
 
-Use the same values on all 16 ranks. A session fixes the routing shape at initialization. The application can change the selected experts and scores every forward. For example, to use four local experts per GPU with sixteen selected experts per token, run
+Use the same values on all ranks. A session fixes the routing shape at initialization. The application can change the selected experts and scores every forward. For example, to use 64 global experts with sixteen selected experts per token, run
 
 ```python
 from meon import initialize_proxy
 
 with initialize_proxy(num_experts=64, top_k=16) as ep:
-    assert (ep.num_experts, ep.local_experts, ep.top_k) == (64, 4, 16)
+    assert (ep.num_experts, ep.local_experts, ep.top_k) == (64, 64 // ep.world_size, 16)
     # Build the router and per-rank weights with these dimensions.
 ```
 
 The equivalent profile lines are `--num_experts=64` and `--top_k=16`. Both version-3 examples accept the same overrides. The version-2 examples retain their 128/top-8 routing for baseline comparisons.
 
-| Global experts | Experts per GPU | Global IDs on rank r |
-| ---: | ---: | --- |
-| 64 | 4 | 4r through 4r + 3 |
-| 128 | 8 | 8r through 8r + 7 |
-| 256 | 16 | 16r through 16r + 15 |
+| Global experts | Experts per GPU on one node | Experts per GPU on two nodes |
+| ---: | ---: | ---: |
+| 64 | 8 | 4 |
+| 128 | 16 | 8 |
+| 256 | 32 | 16 |
+
+For `E = ep.local_experts = ep.num_experts // ep.world_size`, global rank r owns expert IDs rE through (r+1)E − 1.
 
 For fixed token count and widths, doubling the expert count doubles the local parameter and weight-gradient sizes. Doubling top-k doubles the number of assignments, the initial saved-row target and the size of each score tensor. A token can select more experts than one GPU owns. Multiple assignments to the same GPU share a token row while retaining distinct score slots.
 
@@ -115,7 +144,7 @@ with initialize_proxy(enable_backward=False, num_forward_calls=3) as ep:
 
 The module-level `forward_pass(ep, ...)` follows the same defaults. A forward-only proxy rejects `ep.backward_pass(...)` and the autograd entry point `ep.moe(...)`. Use `forward_pass` even if a caller's weights require gradients. The returned output belongs to the caller and has no autograd history. In either mode only successful forward calls consume the budget. A rejected call leaves the budget available for a retry.
 
-Set the initialization keyword on every rank. The ranks agree on the mode over Gloo before native transport initialization. With `MEON_TRAINING_CONTROL=auto` (the default), forward-only sessions use native TCP and node-local shared memory for forward and early-close votes when all 16 ranks report support. Rank 0 prints `meon training_control=native_tcp_shm` at startup. A rank requesting `MEON_TRAINING_CONTROL=gloo`, an older library or worker without forward-only votes, or an unavailable native channel selects Gloo for everyone. Validation errors and call mismatches use Gloo to report details before a retry.
+Set the initialization keyword on every rank. The ranks agree on the mode over Gloo before native transport initialization. With `MEON_TRAINING_CONTROL=auto` (the default), forward-only sessions use shared memory for forward and early-close votes when all ranks report support. Two-node sessions also exchange votes over TCP. Rank 0 prints `meon training_control=native_shm` or `meon training_control=native_tcp_shm` at startup. A rank requesting `MEON_TRAINING_CONTROL=gloo`, an older library or worker without forward-only votes, or an unavailable native channel selects Gloo for everyone. Validation errors and call mismatches use Gloo to report details before a retry.
 
 The forward-only proxy runs the caller's weighted routing, up-GEMM, activated SwiGLU output, down-GEMM, payload returns and token-order combine. The token-order combine finishes before each rank signals native iteration completion. The worker joins the remaining GPU work before retiring the borrowed route.
 
@@ -123,7 +152,7 @@ The single keyword overrides the H800 profile's benchmark backward setting. It s
 
 ### Deferring forward and backward completion
 
-On two Hopper nodes with eight GPUs each, set the following options on every rank to overlap caller work with transport and completion. Both training and forward-only sessions support this option.
+On one or two Hopper nodes with eight GPUs each, set the following options on every rank to overlap caller work with completion and any remaining transport. Both training and forward-only sessions support this option.
 
 ```python
 with initialize_proxy(enable_backward=True, num_forward_calls=3,
@@ -206,7 +235,7 @@ with initialize_proxy(num_forward_calls=1, caller_allocated_outputs=True) as ep:
 
 Equivalently, call `ep.forward_pass(x, expert_ids, scores, w1, w2, out=o)` and `ep.backward_pass(grad_output, ctx, out=grads)`. The initializer keyword is a Python session option. Worker flags and the native ABI are unchanged.
 
-Use ordinary writable strided tensors on `ep.device` with `requires_grad=False`, no lazy conjugation or negation and a **16-byte aligned start address**. Strides are in elements. Here E is the local expert count, T the local token count, D the model width, I the intermediate width and K the router's top-k. The H800 profile uses E=8, T=8192, D=7168, I=2048 and K=8.
+Use ordinary writable strided tensors on `ep.device` with `requires_grad=False`, no lazy conjugation or negation and a **16-byte aligned start address**. Strides are in elements. Here E is the local expert count, T the local token count, D the model width, I the intermediate width and K the router's top-k. The table shows the two-node H800 profile with E=8, T=8192, D=7168, I=2048 and K=8.
 
 | Destination | Shape | Required strides | Dtype | H800 MiB |
 | --- | --- | --- | --- | ---: |
@@ -279,7 +308,7 @@ The explicit API accepts a worker argument list, a mapping, a node JSON path and
 
 ### Metadata reuse at call agreement
 
-Rebuild `rdma_cpu_proxy_shared` and update the Python package on both hosts. With the default H800 profile, rank 0 prints `meon metadata_reuse=call_agreement` when all 16 ranks support this optimization. It applies from forward 0 in training and forward-only sessions, with or without deferred completion.
+Rebuild `rdma_cpu_proxy_shared` and update the Python package on each host. With the default H800 profile, rank 0 prints `meon metadata_reuse=call_agreement` when all ranks support this optimization. It applies from forward 0 in training and forward-only sessions, with or without deferred completion.
 
 Before voting, each rank joins pending completion and checks that its previous route has retired. Successful native or Gloo call agreement lets each rank submit that forward without a second TCP handshake or an eight-rank graph launch barrier. The local metadata stream synchronization and the wait for completed IPC writes before RDMA remain. A rejected forward launches no graph and can be retried. [Ordering and buffer lifetimes](architecture.md#processes-storage-and-setup)
 
@@ -760,7 +789,7 @@ Expect 120 saves and eight save threads per node. `expanded_saves` counts saves 
 
 ### Compare native and Gloo training control
 
-The updated library selects native training control when all 16 ranks support it. Rank 0 prints `meon training_control=native_tcp_shm` or `meon training_control=gloo` at startup. On the native path each of the six calls checks its requested operation through TCP and node-local shared memory. The three saved forwards include their save status in the existing forward-completion handshake. Gloo handles startup, clean teardown, fallback and detailed validation or save errors. Setting `MEON_TRAINING_CONTROL=gloo` on either host selects Gloo for the vote. Both modes support [combined backward start](#backward-start-at-call-agreement). [Control protocol and buffer lifetime](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
+On two nodes, the updated library selects native training control when all 16 ranks support it. Rank 0 prints `meon training_control=native_tcp_shm` or `meon training_control=gloo` at startup. On the native path each of the six calls checks its requested operation through TCP and node-local shared memory. The three saved forwards include their save status in the existing forward-completion handshake. Gloo handles startup, clean teardown, fallback and detailed validation or save errors. Setting `MEON_TRAINING_CONTROL=gloo` on either host selects Gloo for the vote. Both modes support [combined backward start](#backward-start-at-call-agreement). [Control protocol and buffer lifetime](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
 
 With the Bash `launch` array above, run this block on both H800 hosts. Use matching launch arguments and separate reports per node and mode.
 

@@ -163,7 +163,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False,
                    prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None,
                    worker_check=None, defer_completion=None, iteration_done=None, proxy=None, abort_event=None,
-                   hold_payload_until_save=(), on_phase=None, receiver_support="all"):
+                   hold_payload_until_save=(), on_phase=None, receiver_support="all", world_size=16):
         events, output = [], io.StringIO()
         saving = {epoch: threading.Event() for epoch in hold_payload_until_save}
 
@@ -220,7 +220,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     raise RuntimeError("injected RDMA receive failure")
                 return 0
             library.rdma_proxy_run_iteration_payload = wait_for_consumer
-            library.rdma_proxy_enable_rdma_return_receive_publication = Mock()
+            if world_size > 8:
+                library.rdma_proxy_enable_rdma_return_receive_publication = Mock()
         if backward:
             library.rdma_proxy_complete_forward = status("forward-done")
             library.rdma_proxy_begin_training_forward = status("begin-forward")
@@ -344,14 +345,14 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             agreed_forward = None
             uniform_iterations = False
             config = SimpleNamespace(num_tokens=8192)
-            _all = staticmethod(lambda value: [value] * 16)
+            _all = staticmethod(lambda value: [value] * world_size)
 
             @staticmethod
             def _setup_step(description, work, *, gather_status=False):
                 result = work()
                 if description == "finishing compute reservation" and receiver_support == "mixed":
                     return [result] * 15 + [True]  # An older worker with native publication only.
-                return [result] * 16 if gather_status else result
+                return [result] * world_size if gather_status else result
 
             def reserve_first_compute(self, enabled):
                 if first_reserved:
@@ -615,6 +616,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   down_gather_table_publish_ready=True, return_token_results=native_returns,
                                   intra_node_combine=native_returns, inter_node_combine=inter_combine,
                                   inter_node_combine_per_group=combine_per_group,
+                                  rdma_return_token_results=inter_combine and world_size > 8,
                                   trace_return_tail=trace_return_tail, prebind_combine_output=prebind_combine_output,
                                   return_token_timeout=2, down_output_reset=down_output_reset,
                                   check_return_token_results=need_counts, check_intra_node_combine=False,
@@ -840,7 +842,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             if inter_combine and not split_api:
                 stack.enter_context(self.assertRaisesRegex(RuntimeError, "requires a rebuilt native proxy"))
             if compute:
-                compute_options = dict(node_rank=0, local_gpu_index=0, world_size=16, num_experts=128,
+                compute_options = dict(node_rank=0, local_gpu_index=0, world_size=world_size, num_experts=128,
                     expert_gemm_dimension=4, activation="swiglu" if first_reserved else None,
                     expert_gemm_m_tile=128, expert_gemm_n_tile=128,
                     expert_gemm_k_tile=None, expert_gemm_cluster_m=2, expert_gemm_max_swizzle_size=1,
@@ -1153,7 +1155,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             return "warm-w1", "warm-w2"
 
         ep.bind_runtime = Mock(side_effect=setup)
-        w1, w2 = torch.randn(8, 8, 4).mT, torch.randn(8, 4, 4)
+        local = 128 // kwargs.get("world_size", 16)
+        w1, w2 = torch.randn(local, 8, 4).mT, torch.randn(local, 4, 4)
 
         def drive(engine, training, events):
             ep._engine = engine
@@ -1193,6 +1196,32 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 down_factory=lambda events: self.down_factory(events, wait_clear=wait_clear),
                 training_driver=drive, proxy=ep, native_training_control=native, combine_per_group=True, backward=backward,
                 prebind_combine_output=True, defer_completion=defer, **kwargs)
+
+    def test_single_node_deferred_caller_stack_without_rdma_publication(self):
+        for backward in (False, True):
+            def scenario(ep, forward, events):
+                self.assertEqual((ep.world_size, ep.local_experts), (8, 16))
+                output = ep._torch.empty(2, 4)
+                saved = []
+                for epoch in range(3):
+                    result = forward(epoch, out=output)
+                    if backward:
+                        result, ctx = result
+                        saved.append(ctx)
+                    self.assertIs(result, output)
+                if backward:
+                    gradients = ep._allocate_gradients()
+                    self.assertEqual(gradients[1].shape, (16, 4, 8))
+                    for ctx in reversed(saved):
+                        self.assertIs(ep.backward_pass(output, ctx, out=gradients), gradients)
+                self.assertIsNone(ep._engine)
+                self.assertIn(("close", True), events)
+
+            with self.subTest(backward=backward):
+                events, report = self.run_forward_session(scenario, world_size=8, backward=backward,
+                                                          caller_allocated_outputs=True)
+                self.assertIn("meon training_control=native_shm", report)
+                self.assertEqual([e[1] for e in events if e[0] == "retire"], [0, 1, 2])
 
     def test_input_staging_waits_after_agreement_before_metadata_submission(self):
         for native, backward in itertools.product((False, True), repeat=2):

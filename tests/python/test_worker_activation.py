@@ -778,8 +778,10 @@ class ActivationCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--num_nodes=1", result.stdout)
         self.assertNotIn("--inter-node-combine", result.stdout)
-        self.assertIn("requires --inter-node-combine and --rdma-return-token-results",
+        self.assertIn("requires --inter-node-combine and --intra-node-combine-publish-ready",
                       self.run_cli(*common, "--inter-node-combine-per-group", nodes=1).stderr)
+        grouped = self.run_cli(*common, "--inter-node-combine-per-group", "--intra-node-combine-publish-ready", nodes=1)
+        self.assertEqual(grouped.returncode, 0, grouped.stderr)
         for count in (1, 4, 40):
             tuned = self.run_cli(*common, f"--inter-node-combine-ctas={count}", nodes=1)
             self.assertEqual(tuned.returncode, 0, tuned.stderr)

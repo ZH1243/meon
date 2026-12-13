@@ -6,15 +6,17 @@ eight GPUs. Two nodes load the shared [metadata kernels](../../metadata/README.m
 and add GPUDirect RDMA. Both modes gather local rows by default. Match the
 options across ranks. `python3 benchmark.py --help` lists the complete CLI.
 
-To run this two-node metadata graph, receiver and RDMA transport inside meon
-with fresh routes and the real payload buffers, pass `--benchmark-metadata-exchange`
-to both runtime launchers. Add `--weighted-contributions` on both hosts for
+To run the metadata graph and receiver inside meon with fresh routes and the
+real payload buffers, pass `--benchmark-metadata-exchange` on all ranks.
+The [single-node H800 examples](../../docs/python-library.md#single-node-h800)
+use eight CUDA IPC records, the shared metadata kernels and local staging.
+Two-node runs add RDMA transport. Add `--weighted-contributions` on all ranks for
 normalized FP32 routing weights. The runtime reports exchange/staging and installation
 separately. [Runtime launch and weighted numerical check](../../docs/development.md#benchmark-metadata-backend)
 
-Meon's two-node embedding supports 64, 128 or 256 global experts and K of 4, 8 or 16. The standalone exchange driver uses the original 128/top-8 shape. A different shape selects the additive `rme2_create_with_geometry` entry point. Agree on it across all ranks before exporting IPC or RDMA buffers. Expert records contain one normalized offset per local expert and a final end offset. Four or eight local experts use a 64-byte header. Sixteen use a 96-byte header. Each index, weight or slot array has capacity `T*K`. The directory follows the expert header width and ends with the original 64-byte x3/x4 header. For nondefault shapes, bits 8–15 of the expert record version specify the local expert count and bits 16–23 specify K. The original 128/top-8 wire format and all existing ABI 15 entry points remain unchanged.
+Meon's one- and two-node embedding supports 64, 128 or 256 global experts and K of 4, 8 or 16. The standalone exchange driver uses the original 128/top-8 shape. The embedded single-node path and nondefault two-node shapes use `rme2_create_with_geometry`. The legacy single-node benchmark retains its index-only format. Agree on it across all ranks before exporting IPC or RDMA buffers. Expert records contain one normalized offset per local expert and a final end offset. Four or eight local experts use a 64-byte header. Sixteen use a 96-byte header and 32 use a 160-byte header. Each index, weight or slot array has capacity `T*K`. The directory follows the expert header width and, on two nodes, ends with the original 64-byte x3/x4 header. For nondefault shapes, bits 8–15 of the expert record version specify the local expert count and bits 16–23 specify K. The original 128/top-8 wire format and all existing ABI 15 entry points remain unchanged.
 
-In the default weighted mode the embedding passes the original top-8 weight tensor and an
+In the default two-node weighted mode the embedding passes the original top-8 weight tensor and an
 expert-major output tensor to `rme2_create_weighted`. The final metadata kernel
 places each weight at its expert row's position. The expert record uses version 3
 and carries a 64-byte header, its live int32 indices, then the same number of

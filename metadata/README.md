@@ -150,10 +150,11 @@ python metadata/benchmark_metadata_cute.py --device 0
 Defaults match the standalone benchmark: `T=20480`, 128 experts, top-k eight,
 two logical nodes, eight logical GPUs/node, seed 1234. `--local-gpu-id` selects
 mask ordering independently of `--device`. Select `--num-experts` from 64, 128
-and 256 and `--top-k` from 4, 8 and 16. `MetadataPlan(r, num_experts=...)`
-infers K from the width of R. Each token must have K **distinct** IDs in
+and 256 and `--top-k` from 4, 8 and 16. `MetadataPlan(r, num_experts=..., num_nodes=1)`
+selects eight local GPUs. Omitting `num_nodes` selects two nodes. The plan
+infers K from the width of R and uses 256 mask bins per node. Each token must have K **distinct** IDs in
 `[0,num_experts)`. The GPU `--check-suite` verifies packed weights and
-original slots for all nine shapes, including repeated use with changed routes.
+original slots for all nine shapes on both topologies, including repeated use with changed routes.
 Before every warmup and measured invocation, a CuTe GPU generator overwrites
 the same R allocation with fresh routes. Its runtime seed advances by one
 (with uint64 wraparound), without recompilation or recapture. It reproduces

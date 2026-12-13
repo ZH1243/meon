@@ -34,7 +34,6 @@
 --no-check-rdma-return-token-results
 --no-check-inter-node-combine
 --no-benchmark-metadata-validation
---trace-up-launch
 --up-gemm-bind-thread=submission
 --prepared-up-gemm
 --pooled-up-gemm

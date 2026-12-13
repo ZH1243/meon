@@ -8,12 +8,12 @@ struct alignas(64) Flag { uint64_t epoch; };
 struct alignas(64) Result { uint64_t epoch; int error; };
 constexpr int records = two::sources + 1; // 16 expert headers plus x3/x4 header
 constexpr int timeout_error = 1, record_error = 2;
-inline size_t flags_offset(int capacity, bool weighted = false, bool slots = false) {
-    const size_t bytes = two::words(capacity, weighted, slots) * sizeof(int32_t);
+inline size_t flags_offset(int capacity, bool weighted = false, bool slots = false, two::Geometry geometry = {}) {
+    const size_t bytes = two::words(capacity, weighted, slots, geometry) * sizeof(int32_t);
     return (bytes + 63) & ~size_t(63);
 }
-inline size_t allocation_bytes(int capacity, bool weighted = false, bool slots = false) {
-    return flags_offset(capacity, weighted, slots) + records * sizeof(Flag);
+inline size_t allocation_bytes(int capacity, bool weighted = false, bool slots = false, two::Geometry geometry = {}) {
+    return flags_offset(capacity, weighted, slots, geometry) + records * sizeof(Flag);
 }
 
 // Private mapped host memory, separate from the two-node RDMA wire arena.
@@ -26,14 +26,14 @@ struct SourceSnapshot {
     float* weights;
 };
 constexpr int snapshot_header_words = 8;
-inline size_t source_snapshot_bytes(int tokens, bool weighted = false) {
-    return (snapshot_header_words + size_t(tokens) * ((weighted ? 16 : 8) + two::nodes)) * sizeof(int32_t)
+inline size_t source_snapshot_bytes(int tokens, bool weighted = false, int top_k = 8) {
+    return (snapshot_header_words + size_t(tokens) * (top_k * (weighted ? 2 : 1) + two::nodes)) * sizeof(int32_t)
         + size_t(tokens) * two::nodes * sizeof(uint8_t);
 }
-inline SourceSnapshot source_snapshot(int32_t* base, int tokens, bool weighted = false) {
+inline SourceSnapshot source_snapshot(int32_t* base, int tokens, bool weighted = false, int top_k = 8) {
     auto* r = base + snapshot_header_words;
-    auto* after_r = r + size_t(tokens) * 8;
-    auto* x3 = weighted ? after_r + size_t(tokens) * 8 : after_r;
+    auto* after_r = r + size_t(tokens) * top_k;
+    auto* x3 = weighted ? after_r + size_t(tokens) * top_k : after_r;
     return {base, x3, reinterpret_cast<uint8_t*>(x3 + size_t(tokens) * two::nodes), r,
             weighted ? reinterpret_cast<float*>(after_r) : nullptr};
 }

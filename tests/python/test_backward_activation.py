@@ -102,7 +102,7 @@ class BackwardActivationTests(unittest.TestCase):
         raw = torch.full((16,), 511, dtype=torch.int16, device=device)
         codes = raw.view(getattr(torch, "uint16", torch.int16))
         down = Mock(routes=len(codes), packed_score_codes=codes)
-        model = Mock(send=raw, up=SimpleNamespace(output_storage=raw))
+        model = Mock(send=raw, up=SimpleNamespace(output_storage=raw), metadata=SimpleNamespace(top_k=16))
         model._workspace.return_value = (raw, raw)
         model.bind.return_value = (1, Mock())
         stream = Mock(wraps=torch.cuda.current_stream(device)) if device.type == "cuda" else Mock()
@@ -118,7 +118,8 @@ class BackwardActivationTests(unittest.TestCase):
             BackwardActivation.warmup(model, down)
             self.assertEqual([call[0] for call in order.mock_calls], ["decode", "sync"])
             nvtx.range.assert_called_once_with("meon/setup/score_decode_warmup")
-            scratch, = decode.call_args.args
+            scratch, k = decode.call_args.args
+            self.assertEqual(k, 16)
             self.assertEqual((scratch.dtype, scratch.device), (codes.dtype, codes.device))
             self.assertGreater(scratch.numel(), 1)
             self.assertNotEqual(scratch.data_ptr(), codes.data_ptr())

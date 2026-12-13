@@ -149,6 +149,9 @@ class _PreparationStats:
 class BenchmarkMetadataBackend:
     """One benchmark metadata worker, IPC arena and same-index QP per meon rank."""
 
+    # Older ABI-v1 libraries only accept this shape.
+    num_experts = 128
+    top_k = 8
     first_compute_supported = False
     first_compute_reserved = False
     uniform_iterations_supported = False
@@ -191,6 +194,13 @@ class BenchmarkMetadataBackend:
         self._bind(concurrent_compute=concurrent_compute)
         self._check(library.rdma_proxy_get_benchmark_routing_config(handle, C.byref(self.config)),
                     "querying benchmark metadata configuration")
+        query = getattr(library, "rdma_proxy_get_benchmark_routing_shape", None)
+        if query is not None:
+            query.argtypes = [C.c_void_p, C.POINTER(C.c_int32), C.POINTER(C.c_int32)]
+            query.restype = C.c_int
+            experts, k = C.c_int32(), C.c_int32()
+            self._check(query(handle, C.byref(experts), C.byref(k)), "querying benchmark routing shape")
+            self.num_experts, self.top_k = experts.value, k.value
 
     def _bind(self, *, concurrent_compute=False):
         install = getattr(self.library, "rdma_proxy_install_borrowed_benchmark_routing", None)
@@ -294,11 +304,14 @@ class BenchmarkMetadataBackend:
     def agree_backward_mode(self, enabled):
         """Join all application ranks before native initialization chooses its transport layout."""
         self._open_group(self.torch.distributed)
-        modes = self._all(enabled if isinstance(enabled, bool) else None)
+        mode = enabled if isinstance(enabled, bool) else None
+        if mode is not None and (self.num_experts, self.top_k) != (128, 8):
+            mode = (mode, self.num_experts, self.top_k)
+        modes = self._all(mode)
         if None in modes:
             raise ValueError("enable_backward must be a bool on every rank")
         if len(set(modes)) != 1:
-            raise ValueError(f"all ranks must agree on enable_backward, got {modes}")
+            raise ValueError(f"all ranks must agree on enable_backward, num_experts and top_k, got {modes}")
         self.score_slots = enabled
 
     def connect(self, peer_reuse):
@@ -321,6 +334,8 @@ class BenchmarkMetadataBackend:
             if source.shape != destination.shape or source.dtype != destination.dtype or source.shape[0] != c.num_tokens:
                 raise ValueError("local staging buffers disagree with the routed workload")
             shape = (c.num_tokens, c.router_seed, tuple(source.shape), str(source.dtype))
+            if (self.num_experts, self.top_k) != (128, 8):
+                shape += (self.num_experts, self.top_k)
             if self.caller_inputs:
                 shape += ("score_slots_v1" if self.score_slots else "caller_inputs",)
             return socket.gethostname(), shape + (("weighted",) if self.weighted else ())
@@ -342,11 +357,11 @@ class BenchmarkMetadataBackend:
             if self.weighted:
                 torch = self.torch
                 device = torch.device("cuda", self.local)
-                weights = (torch.empty((c.num_tokens, 8), device=device, dtype=torch.float32),
-                           torch.empty(c.num_tokens * 8, device=device, dtype=torch.float32))
-            slot_options = {}
+                weights = (torch.empty((c.num_tokens, self.top_k), device=device, dtype=torch.float32),
+                           torch.empty(c.num_tokens * self.top_k, device=device, dtype=torch.float32))
+            slot_options = dict(num_experts=self.num_experts, top_k=self.top_k)
             if self.score_slots:
-                slot_options["expert_slots"] = torch.empty(c.num_tokens * 8, device=device, dtype=torch.uint8)
+                slot_options["expert_slots"] = torch.empty(c.num_tokens * self.top_k, device=device, dtype=torch.uint8)
             self.session = proxy_cls(library_path, self.local, self.local, c.num_tokens, shm_name,
                                      c.completion_timeout_ms / 1000, False, -1, nodes=2, node=self.node,
                                      receiver_kernel=True, receiver_overlap_exchange=True,
@@ -443,7 +458,7 @@ class BenchmarkMetadataBackend:
         gpus = self.config.num_gpus_per_node
         sources = self.config.num_nodes * gpus
         arrays = [self.session.device_index_array(source) for source in range(sources)]
-        capacity = self.config.num_tokens * 8
+        capacity = self.config.num_tokens * self.top_k
         addresses = (C.c_size_t * sources)(*(array.address for array in arrays))
         if self.direct_weights:
             weights = [self.session.device_weight_array(source) for source in range(sources)]
@@ -573,8 +588,9 @@ class BenchmarkMetadataBackend:
         self.stream = torch.cuda.Stream(device=device)
         self.stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(self.stream):
-            self.r = torch.arange(8, device=device, dtype=torch.int32).expand(self.config.num_tokens, 8).clone()
-            self.plan = module.MetadataPlan(self.r, self.local,
+            self.r = torch.arange(self.top_k, device=device, dtype=torch.int32).expand(
+                self.config.num_tokens, self.top_k).clone()
+            self.plan = module.MetadataPlan(self.r, self.local, num_experts=self.num_experts,
                                             rdma_x3_x4_payload=self.session.enable_direct_x3_x4(),
                                             remote_output_node=1 - self.node, weights=self.session.weights,
                                             expert_slots=self.session.expert_slots)
@@ -585,13 +601,14 @@ class BenchmarkMetadataBackend:
                                                   node_rank=self.node)
             if self.caller_inputs:
                 if self.weighted:
-                    self.session.weights[0].fill_(1 / 8)
+                    self.session.weights[0].fill_(1 / self.top_k)
             else:
                 self.r_argument = from_dlpack(self.r)
                 self.cu_stream = cuda.CUstream(self.stream.cuda_stream)
                 self.seed_type = cutlass.Uint64
                 self.generator_weights = (from_dlpack(self.session.weights[0]),) if self.weighted else ()
-                self.generator = cute.compile(module.RouteGenerator(self.node, self.local), self.r_argument,
+                generator = module.RouteGenerator(self.node, self.local, self.num_experts, self.top_k)
+                self.generator = cute.compile(generator, self.r_argument,
                                               self.seed_type(self.config.router_seed), self.cu_stream, *self.generator_weights)
                 self._generate(0)
             self.plan.launch(self.stream)
@@ -634,7 +651,7 @@ class BenchmarkMetadataBackend:
                 raise RuntimeError("benchmark source snapshot is missing its node offsets")
             nodes = self.config.num_nodes
             host = BenchmarkHostRoute(C.sizeof(BenchmarkHostRoute), nodes + 1, offsets[nodes],
-                                      8 * self.config.num_tokens, offsets, source_x3, source_x4, r)
+                                      self.top_k * self.config.num_tokens, offsets, source_x3, source_x4, r)
             return record, host
         record.device_r, record.device_node_offsets = self.r.data_ptr(), self.plan.node_offsets.data_ptr()
         record.device_x3, record.device_x4 = self.plan.x3.data_ptr(), self.plan.x4.data_ptr()

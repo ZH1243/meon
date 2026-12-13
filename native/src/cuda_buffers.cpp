@@ -149,6 +149,11 @@ DeviceBufferAllocationRequest token_buffer_request(
     return request;
 }
 
+// Match the decoder and saved-forward fallback in meon/score_gradients.py.
+unsigned score_slot_bits(int top_k) {
+    return top_k > 8 ? 4 : 3;
+}
+
 std::size_t dynamic_indices_per_source(const ProxyConfig& config, std::size_t local_experts) {
     const auto fanout = std::min<std::size_t>(config.router_top_k, local_experts);
     if (!fanout || config.num_tokens > std::numeric_limits<std::size_t>::max() / fanout)
@@ -1261,8 +1266,8 @@ void CudaBuffers::reserve_threaded_cpu_scatter_locked(std::size_t address_column
         return;
     address_columns = std::max(address_columns, cpu_scatter_reserved_columns_);
     score_codes = score_codes || cpu_scatter_reserved_score_codes_;
-    if (score_codes && (config_.router_top_k < 1 || config_.router_top_k > 8 ||
-                        nvlink_recv_buffers_.size() > (1u << 13)))
+    if (score_codes && (config_.router_top_k < 1 || config_.router_top_k > 16 ||
+                        nvlink_recv_buffers_.size() > (1u << (16 - score_slot_bits(config_.router_top_k)))))
         throw std::runtime_error("source or slot count exceeds packed uint16 score code");
     const auto layout = scatter_slab_layout(dynamic_computation_route_capacity(), address_columns,
                                             config_.router_weighted_contributions_enabled, score_codes);
@@ -1623,7 +1628,7 @@ std::pair<std::size_t, std::size_t> CudaBuffers::pack_cpu_scatter_batch(const in
                 const auto slots = metadata.score_slots_view();
                 for (auto i = first; i < end; ++i) {
                     if (slots[i] >= config_.router_top_k) throw std::runtime_error("invalid original top-k slot");
-                    *score_cursor++ = static_cast<uint16_t>((j << 3) | slots[i]);
+                    *score_cursor++ = static_cast<uint16_t>((j << score_slot_bits(config_.router_top_k)) | slots[i]);
                 }
             }
         }

@@ -30,6 +30,7 @@ class TokenOrderCombine:
     compiled tuple. Dynamic routes retain all domains so they can grow later.
     """
 
+    score_columns = 8
     _pending = None
     _active = False
 
@@ -128,8 +129,11 @@ class TokenOrderCombine:
             kernel.lanes_per_group = lanes
             kernel.prefetch_peers = min(4, max(1, len(active)))
             if score_buffers is not None:
+                self.score_columns = score_buffers[0].shape[1]
+                if self.score_columns not in (4, 8, 16) or any(b.shape[1] != self.score_columns for b in score_buffers):
+                    raise ValueError("score inputs must agree on top_k (4, 8 or 16)")
                 self.score_buffers = tuple(from_dlpack(score_buffers[i]) for i in active)
-                prototype = torch.empty((num_tokens, 8), device=first.device, dtype=torch.float32)
+                prototype = torch.empty((num_tokens, self.score_columns), device=first.device, dtype=torch.float32)
                 self.score_compiled = cute.compile(kernel, *self.arguments, self.launch_stream,
                                                    self.score_buffers, (from_dlpack(prototype),))
             self.compiled = cute.compile(kernel, *self.arguments, self.launch_stream)
@@ -203,9 +207,9 @@ class TokenOrderCombine:
                 self.compiled(*arguments, stream)
             else:
                 from cutlass.cute.runtime import from_dlpack
-                if (scores.shape != (self.num_tokens, 8) or scores.dtype != self.torch.float32
+                if (scores.shape != (self.num_tokens, self.score_columns) or scores.dtype != self.torch.float32
                         or scores.device != self.inputs[0].device or not scores.is_contiguous()):
-                    raise ValueError("dScores requires a contiguous FP32 [tokens, 8] output on the combine device")
+                    raise ValueError(f"dScores requires a contiguous FP32 [tokens, {self.score_columns}] output on the combine device")
                 score_args = (from_dlpack(scores),)
                 self._pending = (output, arguments, scores, score_args)
                 self.score_compiled(*arguments, stream, self.score_buffers, score_args)

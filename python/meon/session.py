@@ -169,6 +169,7 @@ class Proxy:
         self._send = metadata.staging.source
         self.num_tokens, self.token_dimension = self._send.shape
         self.top_k = metadata.r.shape[1]
+        self.num_experts = getattr(metadata, "num_experts", 128)
         self.dtype = self._send.dtype
         self.local_experts = local_experts
         self.intermediate_size = intermediate_size
@@ -264,10 +265,10 @@ class Proxy:
             raise ValueError("out requires caller_allocated_outputs=True")
         if self._check_router_inputs:
             ordered = expert_ids.sort(dim=1).values
-            invalid = ((ordered[:, 0] < 0).any() | (ordered[:, -1] >= 128).any()
+            invalid = ((ordered[:, 0] < 0).any() | (ordered[:, -1] >= self.num_experts).any()
                        | (ordered[:, 1:] == ordered[:, :-1]).any())
             if invalid.item():
-                raise ValueError("every token must select eight distinct global expert IDs in [0, 128)")
+                raise ValueError(f"every token must select {self.top_k} distinct global expert IDs in [0, {self.num_experts})")
             if not (torch.isfinite(scores) & (scores >= 0)).all().item():
                 raise ValueError("scores must be finite and nonnegative")
         output = out if self.caller_allocated_outputs else torch.empty_like(self._send)
@@ -469,11 +470,13 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
 
     num_forward_calls limits successful forwards per rank. Omit it to inherit the
     configured budget. num_iterations is a compatibility alias.
+    Use the same num_experts (64, 128 or 256) and top_k (4, 8 or 16) on all
+    16 ranks. Each GPU owns num_experts // 16 consecutive experts.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
     Set caller_allocated_outputs=True to require out= on the explicit APIs.
     Use the default allocation mode for autograd.
     Set check_router_inputs=False to skip value checks only if every token has
-    eight distinct expert IDs in [0, 128) and finite, nonnegative scores.
+    top_k distinct expert IDs in [0, num_experts) and finite, nonnegative scores.
     Tensor shape, dtype and device checks remain enabled.
     With inter_node_combine_per_group=True and down_output_reset="end-of-iteration",
     defer_iteration_completion=True lets unchecked passes return after the local

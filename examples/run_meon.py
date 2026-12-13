@@ -78,10 +78,11 @@ def main():
                 if options.check and step == 1:
                     # Half the expert ranks produce zero rows but still consume all returns.
                     logits.view(ep.num_tokens, 16, e)[:, 1::2].fill_(-torch.inf)
-                selected, ids = logits.topk(8)
+                selected, ids = logits.topk(ep.top_k)
                 scores = selected.softmax(dim=-1)
                 if options.check:
-                    ids[:2] = torch.arange(8, device=ep.device)
+                    slots = torch.arange(ep.top_k, device=ep.device)
+                    ids[:2] = slots + (slots // e) * e
                     scores[:2, -1] = 0  # A zero forward contribution still has a score gradient.
                 output, ctx = ep.forward_pass(x, ids, scores, w1, w2)
                 grad_output = torch.randn_like(output)

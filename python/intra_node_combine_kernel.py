@@ -149,7 +149,7 @@ class RegisterIntraNodeKernel(_CombineKernel):
                                     peer_rows[peer] = rows[first_peer + peer, token]
                                 if cutlass.const_expr(score_inputs is not None):
                                     if column == 0:
-                                        for k in cutlass.range_constexpr(8):
+                                        for k in cutlass.range_constexpr(score_outputs[0].shape[1]):
                                             score = cutlass.Float32(0)
                                             for peer in cutlass.range_constexpr(domain_peers):
                                                 row = peer_rows[peer]

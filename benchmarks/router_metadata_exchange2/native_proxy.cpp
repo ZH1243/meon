@@ -59,6 +59,7 @@ void release(uint64_t* p, uint64_t value) { __atomic_store_n(p, value, __ATOMIC_
 }
 
 struct Rme2Proxy {
+    rme2::two::Geometry geometry;
     int rank, device, tokens, capacity, core;
     int nodes, node;
     std::unique_ptr<rme2::MetadataRdma> rdma;
@@ -131,8 +132,8 @@ struct Rme2Proxy {
     rme2::PayloadBatch payload_batch;
 
     Rme2Proxy(int r, int d, int t, const char* n, double seconds, bool v, int c, bool progressive, bool barrier,
-              int ns, int nd)
-        : rank(r), device(d), tokens(t), capacity(t * 8), core(c), nodes(ns), node(nd), timeout(seconds),
+              int ns, int nd, rme2::two::Geometry shape)
+        : geometry(shape), rank(r), device(d), tokens(t), capacity(t * shape.top_k), core(c), nodes(ns), node(nd), timeout(seconds),
           validate(v), per_source_readback(progressive), metadata_barrier(barrier), name(n) {}
 
     const rme2::receiver::SourceSnapshot& waited_source_snapshot(uint64_t iteration) const {
@@ -143,7 +144,7 @@ struct Rme2Proxy {
     }
 
     size_t words() const {
-        return nodes == 2 ? rme2::two::words(capacity, weighted(), expert_slots != nullptr) :
+        return nodes == 2 ? rme2::two::words(capacity, weighted(), expert_slots != nullptr, geometry) :
             size_t(rme2::gpus) * (rme2::header_words + size_t(capacity));
     }
     int32_t* payload(int32_t* arena, int source) const {
@@ -152,7 +153,7 @@ struct Rme2Proxy {
     void initialize() {
         check(cudaSetDevice(device), "select GPU");
         // Dedicated allocations: IPC does not expose a PyTorch allocator slab.
-        const size_t inbox_bytes = nodes == 2 ? rme2::receiver::allocation_bytes(capacity, weighted(), expert_slots != nullptr) : words() * 4;
+        const size_t inbox_bytes = nodes == 2 ? rme2::receiver::allocation_bytes(capacity, weighted(), expert_slots != nullptr, geometry) : words() * 4;
         check(cudaMalloc(reinterpret_cast<void**>(&inbox), inbox_bytes), "allocate IPC inbox");
         check(cudaMallocHost(reinterpret_cast<void**>(&pinned), words() * 4), "allocate pinned records");
         std::memset(pinned, 0, words() * 4); // prefault before timing
@@ -349,11 +350,11 @@ struct Rme2Proxy {
             }
             check(cudaEventElapsedTime(&elapsed, receiver_begin, receiver_end), "receiver timing");
             stats.receiver_gpu_ms = elapsed;
-            stats.receiver_copy_bytes = two::directory_words * sizeof(int32_t);
+            stats.receiver_copy_bytes = geometry.directory_size() * sizeof(int32_t);
         } else {
             wait_for_readback();
             start = Clock::now();
-            stats.header_bytes = two::directory_words * sizeof(int32_t);
+            stats.header_bytes = geometry.directory_size() * sizeof(int32_t);
             check(cudaMemcpyAsync(pinned, inbox, stats.header_bytes, cudaMemcpyDeviceToHost, read_stream),
                   "copy two-node directory");
             check(cudaEventRecord(read_done, read_stream), "record directory completion");
@@ -365,24 +366,24 @@ struct Rme2Proxy {
         for (int s = 0; s < 8; ++s) {
             const auto before = Clock::now();
             const int slot = node * 8 + s;
-            const int32_t* h = pinned + slot * two::header_words;
-            const int count = two::check_record(h, capacity, sequence, slot, node * 8 + rank, weighted(), expert_slots != nullptr);
-            auto* dst = pinned + two::record_offset(slot, capacity, weighted(), expert_slots != nullptr);
-            auto* src = inbox + two::record_offset(slot, capacity, weighted(), expert_slots != nullptr);
+            const int32_t* h = pinned + slot * geometry.expert_words();
+            const int count = two::check_record(h, capacity, sequence, slot, node * 8 + rank, weighted(), expert_slots != nullptr, geometry);
+            auto* dst = pinned + two::record_offset(slot, capacity, weighted(), expert_slots != nullptr, geometry);
+            auto* src = inbox + two::record_offset(slot, capacity, weighted(), expert_slots != nullptr, geometry);
             // The receiver owns all local host records, including their headers.
             // Never race its stores with even an identical CPU header write.
             const bool gpu_copy = receiver_kernel;
-            if (!gpu_copy) std::memcpy(dst, h, two::record_bytes(0));
+            if (!gpu_copy) std::memcpy(dst, h, geometry.expert_words() * sizeof(int32_t));
             const size_t index_bytes = size_t(count) * sizeof(int32_t);
             const size_t bytes = weighted() ? index_bytes * 2 + (expert_slots ? count : 0) : index_bytes;
             stats.payload_checks_ms += ms(before);
             if (bytes && !gpu_copy) {
                 const auto submit_start = Clock::now();
-                check(cudaMemcpyAsync(dst + two::header_words, src + two::header_words,
+                check(cudaMemcpyAsync(dst + geometry.expert_words(), src + geometry.expert_words(),
                                       bytes, cudaMemcpyDeviceToHost, read_stream), "copy local-node indices");
                 stats.payload_submit_ms += ms(submit_start);
             }
-            if (gpu_copy) stats.receiver_copy_bytes += two::record_bytes(count, weighted(), expert_slots != nullptr);
+            if (gpu_copy) stats.receiver_copy_bytes += two::record_bytes(count, weighted(), expert_slots != nullptr, geometry);
             else stats.payload_copy_bytes += bytes;
             stats.received_index_bytes += index_bytes;
             if (s != rank) stats.peer_received_index_bytes += index_bytes;
@@ -396,16 +397,16 @@ struct Rme2Proxy {
         const auto rdma_start = Clock::now();
         for (int s = 0; s < 8; ++s) {
             const auto before = Clock::now();
-            const int32_t* h = pinned + ((1 - node) * 8 + s) * two::header_words;
-            const int count = two::check_record(h, capacity, sequence, node * 8 + s, (1 - node) * 8 + rank, weighted(), expert_slots != nullptr);
+            const int32_t* h = pinned + ((1 - node) * 8 + s) * geometry.expert_words();
+            const int count = two::check_record(h, capacity, sequence, node * 8 + s, (1 - node) * 8 + rank, weighted(), expert_slots != nullptr, geometry);
             rdma->post(sequence, s, count);
-            stats.rdma_sent_bytes += two::record_bytes(count, weighted(), expert_slots != nullptr);
+            stats.rdma_sent_bytes += two::record_bytes(count, weighted(), expert_slots != nullptr, geometry);
             stats.rdma_sent_bytes += device_mirror_bytes(count);
             stats.rdma_post_ms += ms(before);
         }
         {
             const auto before = Clock::now();
-            const int32_t* h = pinned + two::sources * two::header_words;
+            const int32_t* h = pinned + two::sources * geometry.expert_words();
             const int count = two::check_x3_x4_header(h, tokens, sequence,
                                                       node * 8 + rank, (1 - node) * 8 + rank);
             rdma->post_x3_x4(sequence, count);
@@ -427,9 +428,9 @@ struct Rme2Proxy {
                 const auto before = Clock::now();
                 for (int s = 0; s < 8; ++s) {
                     const int slot = node * 8 + s;
-                    const int32_t* h = pinned + two::record_offset(slot, capacity, weighted(), expert_slots != nullptr);
-                    rme2::install(installed[slot], h + 6, h + two::header_words,
-                                  tokens, sequence, validate, two::epg);
+                    const int32_t* h = pinned + two::record_offset(slot, capacity, weighted(), expert_slots != nullptr, geometry);
+                    rme2::install(installed[slot], h + 6, h + geometry.expert_words(),
+                                  tokens, sequence, validate, geometry.local_experts(), geometry.top_k);
                 }
                 stats.install_ms += ms(before);
                 local_installed = true;
@@ -445,17 +446,17 @@ struct Rme2Proxy {
                     const int s = progress.receive_source(completion.wr_id, completion.imm_data);
                     const auto before = Clock::now();
                     if (s == two::x3_x4_tag) {
-                        const int32_t* h = pinned + two::x3_x4_offset(capacity, weighted(), expert_slots != nullptr);
+                        const int32_t* h = pinned + two::x3_x4_offset(capacity, weighted(), expert_slots != nullptr, geometry);
                         two::install_x3_x4(installed_x3_x4, h, tokens, sequence,
                                           (1 - node) * 8 + rank, node * 8 + rank,
                                           completion.byte_len, validate);
                         stats.x3_x4_received_bytes = size_t(installed_x3_x4.count) * 5;
                     } else {
                         const int slot = (1 - node) * 8 + s;
-                        const int32_t* h = pinned + two::record_offset(slot, capacity, weighted(), expert_slots != nullptr);
-                        two::check_received(h, capacity, sequence, slot, node * 8 + rank, completion.byte_len, weighted(), expert_slots != nullptr);
-                        rme2::install(installed[slot], h + 6, h + two::header_words,
-                                      tokens, sequence, validate, two::epg);
+                        const int32_t* h = pinned + two::record_offset(slot, capacity, weighted(), expert_slots != nullptr, geometry);
+                        two::check_received(h, capacity, sequence, slot, node * 8 + rank, completion.byte_len, weighted(), expert_slots != nullptr, geometry);
+                        rme2::install(installed[slot], h + 6, h + geometry.expert_words(),
+                                      tokens, sequence, validate, geometry.local_experts(), geometry.top_k);
                         stats.received_index_bytes += size_t(installed[slot].count) * 4;
                         stats.peer_received_index_bytes += size_t(installed[slot].count) * 4;
                         stats.rdma_received_bytes += device_mirror_bytes(installed[slot].count);
@@ -598,7 +599,7 @@ struct Rme2Proxy {
         if (nodes == 2)
             launch_exchange_two(peers, rank, node, capacity, sequence, local_offsets, local_values,
                                 local_node_offsets, local_x3, local_x4, direct_x3_x4_output,
-                                receiver_kernel, s, expert_weights, expert_slots);
+                                receiver_kernel, s, expert_weights, expert_slots, geometry);
         else
             launch_exchange(peers, rank, capacity, local_offsets, local_values, s);
         check(cudaGetLastError(), "launch metadata exchange");
@@ -617,7 +618,7 @@ struct Rme2Proxy {
             launch_receiver(inbox, mapped_pinned, rank, node, capacity, sequence,
                             receiver_timeout_cycles, mapped_receiver_results, receiver_stream,
                             {local_node_offsets, local_x3, local_x4, source_r, source_mapped, local_weights}, weighted(),
-                            direct_weights ? device_weight_slot(0, true) : nullptr, expert_slots != nullptr);
+                            direct_weights ? device_weight_slot(0, true) : nullptr, expert_slots != nullptr, geometry);
             check(cudaGetLastError(), "launch metadata receiver");
             check(cudaEventRecord(receiver_end, receiver_stream), "record receiver completion");
             // Device-side dependency: gather cannot contend with host stores,
@@ -810,7 +811,7 @@ static int device_route_slot(Rme2Proxy* p, int source, void** slot, int* capacit
             *slot = p->device_weight_slot(source % rme2::gpus, same_node);
         } else {
             *slot = same_node
-                ? p->inbox + rme2::two::record_offset(source, p->capacity, p->weighted(), p->expert_slots != nullptr) + rme2::two::header_words
+                ? p->inbox + rme2::two::record_offset(source, p->capacity, p->weighted(), p->expert_slots != nullptr, p->geometry) + p->geometry.expert_words()
                 : p->device_route_slots + rme2::two::remote_indices_offset(source % rme2::gpus, p->capacity);
         }
         *capacity = p->capacity;
@@ -876,7 +877,7 @@ extern "C" int rme2_enable_direct_x3_x4(Rme2Proxy* p, void** payload, uint64_t* 
                 "direct x3/x4 output requires connected two-node RDMA");
         require(p->sequence == 0 && !p->pending && !p->done && !p->capturing &&
                 !p->metadata_graph && !p->staging_graph, "configure direct output before capture/iterations");
-        *payload = p->inbox + rme2::two::x3_x4_offset(p->capacity, p->weighted(), p->expert_slots != nullptr) + rme2::two::header_words;
+        *payload = p->inbox + rme2::two::x3_x4_offset(p->capacity, p->weighted(), p->expert_slots != nullptr, p->geometry) + rme2::two::header_words;
         *bytes = uint64_t(p->tokens) * 5;
         p->direct_x3_x4_output = true;
     });
@@ -891,15 +892,15 @@ extern "C" int rme2_enable_source_snapshot(Rme2Proxy* p, const int32_t* device_r
                 "enable source snapshot once on a connected receiver before capture or submit");
         check(cudaSetDevice(p->device), "select source snapshot GPU");
         int32_t *host = nullptr, *mapped = nullptr;
-        check(cudaHostAlloc(reinterpret_cast<void**>(&host), rme2::receiver::source_snapshot_bytes(p->tokens, p->weighted()),
+        check(cudaHostAlloc(reinterpret_cast<void**>(&host), rme2::receiver::source_snapshot_bytes(p->tokens, p->weighted(), p->geometry.top_k),
                             cudaHostAllocMapped), "allocate mapped source snapshot");
         const auto status = cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped), host, 0);
         if (status != cudaSuccess) {
             cudaFreeHost(host);
             check(status, "map source snapshot");
         }
-        p->source_host = rme2::receiver::source_snapshot(host, p->tokens, p->weighted());
-        p->source_mapped = rme2::receiver::source_snapshot(mapped, p->tokens, p->weighted());
+        p->source_host = rme2::receiver::source_snapshot(host, p->tokens, p->weighted(), p->geometry.top_k);
+        p->source_mapped = rme2::receiver::source_snapshot(mapped, p->tokens, p->weighted(), p->geometry.top_k);
         p->source_r = device_r;
     });
 }
@@ -938,7 +939,8 @@ extern "C" int rme2_set_batch_payload_copy(Rme2Proxy* p, int enabled) {
 extern "C" const char* rme2_error() { return last_error.c_str(); }
 static int create_proxy(int rank, int device, int tokens, const char* name, double timeout,
                         int validate, int core, int per_source_readback, int metadata_barrier,
-                        int nodes, int node, Rme2Proxy** out, const WeightInputs* weights = nullptr) {
+                        int nodes, int node, Rme2Proxy** out, const WeightInputs* weights = nullptr,
+                        rme2::two::Geometry geometry = {}) {
     return api([&] {
         require(out != nullptr, "null output"); *out = nullptr;
         require(rank >= 0 && rank < 8 && device >= 0 && tokens > 0 && tokens <= 10000000 &&
@@ -948,17 +950,19 @@ static int create_proxy(int rank, int device, int tokens, const char* name, doub
         require(per_source_readback == 0 || per_source_readback == 1, "invalid readback mode");
         require(metadata_barrier == 0 || metadata_barrier == 1, "invalid metadata barrier mode");
         require((nodes == 1 || nodes == 2) && node >= 0 && node < nodes, "invalid node topology");
+        require(geometry.valid() && (nodes == 2 || (geometry.num_experts == 128 && geometry.top_k == 8)),
+                "unsupported metadata routing shape");
         require(nodes == 1 || !per_source_readback, "two-node mode requires all-senders readback");
         if (weights) {
             const auto original = reinterpret_cast<uintptr_t>(weights->original);
             const auto expert = reinterpret_cast<uintptr_t>(weights->expert);
             require(nodes == 2 && original && expert && original % alignof(float) == 0 &&
                     expert % alignof(float) == 0 &&
-                    std::max(original, expert) - std::min(original, expert) >= size_t(tokens) * 8 * sizeof(float),
+                    std::max(original, expert) - std::min(original, expert) >= size_t(tokens) * geometry.top_k * sizeof(float),
                     "weighted metadata requires two nodes and disjoint aligned original and expert weight arrays");
         }
         auto* p = new Rme2Proxy(rank, device, tokens, name, timeout, validate != 0, core,
-                              per_source_readback != 0, metadata_barrier != 0, nodes, node);
+                              per_source_readback != 0, metadata_barrier != 0, nodes, node, geometry);
         if (weights) {
             p->local_weights = weights->original;
             p->expert_weights = weights->expert;
@@ -988,6 +992,15 @@ extern "C" int rme2_create_with_score_slots(int rank, int device, int tokens, co
     return create_proxy(rank, device, tokens, name, timeout, validate, core, progressive, barrier,
                         nodes, node, out, &weights);
 }
+extern "C" int rme2_create_with_geometry(int rank, int device, int tokens, const char* name, double timeout,
+        int validate, int core, int progressive, int barrier, int nodes, int node,
+        int num_experts, int top_k, const float* local_weights, const float* expert_weights,
+        const uint8_t* slots, Rme2Proxy** out) {
+    const WeightInputs weights{local_weights, expert_weights, slots};
+    return create_proxy(rank, device, tokens, name, timeout, validate, core, progressive, barrier,
+                        nodes, node, out, (local_weights || expert_weights || slots) ? &weights : nullptr,
+                        {num_experts, top_k});
+}
 extern "C" int rme2_rdma_init(Rme2Proxy* p, const char* device, int port, int gid,
                               char* descriptor, int descriptor_capacity) {
     return api([&] {
@@ -1007,7 +1020,7 @@ extern "C" int rme2_rdma_init(Rme2Proxy* p, const char* device, int port, int gi
                                           reinterpret_cast<CUdeviceptr>(p->device_route_slots)) == CUDA_SUCCESS,
                     "enable GPUDirect SYNC_MEMOPS on GPU routing slots");
         p->rdma = std::make_unique<rme2::MetadataRdma>(p->node, p->rank, p->capacity,
-            device, port, gid, p->inbox, p->pinned, p->device_route_slots, p->weighted(), p->direct_weights, p->expert_slots != nullptr);
+            device, port, gid, p->inbox, p->pinned, p->device_route_slots, p->weighted(), p->direct_weights, p->expert_slots != nullptr, p->geometry);
         const auto data = p->rdma->descriptor();
         require(data.size() < size_t(descriptor_capacity), "RDMA descriptor exceeds output capacity");
         std::memcpy(descriptor, data.c_str(), data.size() + 1);
@@ -1278,7 +1291,7 @@ static int benchmark_route_views(Rme2Proxy* p, uint64_t iteration,
             p->local_forwarding.wait(lock, p->changed, p->stopping, p->failure);
         const auto& snapshot = p->waited_source_snapshot(iteration);
         rme2::collect_benchmark_route_views(iteration, p->tokens, p->installed, p->installed_x3_x4,
-                                           snapshot, sources, source_capacity, routing, host_route, score_slots);
+                                           snapshot, sources, source_capacity, routing, host_route, score_slots, p->geometry.top_k);
     });
 }
 extern "C" int rme2_benchmark_route_views(Rme2Proxy* p, uint64_t iteration,

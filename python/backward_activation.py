@@ -169,7 +169,7 @@ class BackwardActivation:
                 from meon.score_gradients import decode_packed_score_codes
                 with self.torch.cuda.nvtx.range("meon/setup/score_decode_warmup"):
                     # Use a nonempty scratch vector so the shift launches before any route exists.
-                    decode_packed_score_codes(codes.new_zeros((1024,)))
+                    decode_packed_score_codes(codes.new_zeros((1024,)), getattr(self.metadata, "top_k", 8))
             self.weight_grads.launch(self.up, down, self._pack_input(down.routes), self.dh, self.weighted_a)
             bind_input_gradient(down, self.dh, self.input_grad.weights)()
             down.reset_outputs(down._written_output_rows)

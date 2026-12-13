@@ -11,8 +11,8 @@ def iteration_seed(base, iteration):
     return (base + iteration) & ((1 << 64) - 1)
 
 
-def make_routes(tokens, seed=1234, pattern="affine"):
-    """CPU input setup, bit-identical to generate_r_kernel for 128 experts.
+def make_routes(tokens, seed=1234, pattern="affine", *, num_experts=128, top_k=8):
+    """CPU input setup, bit-identical to generate_r_kernel.
 
     Kept outside timing and independent of nvcc/PyTorch extensions. Additional
     patterns exercise sparse nodes, hot experts, and non-affine routing.
@@ -27,27 +27,31 @@ def make_routes(tokens, seed=1234, pattern="affine"):
         value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & mask64
         return value ^ (value >> 31)
 
+    if num_experts not in (64, 128, 256) or top_k not in (4, 8, 16):
+        raise ValueError("unsupported two-node routing shape")
+    local = num_experts // 16
     rng = random.Random(seed)
     result = []
     for token in range(tokens):
         if pattern == "affine":
             first = splitmix64(seed ^ token)
             second = splitmix64(first)
-            start = first % 128
-            stride = 1 + second % 127
-            while math.gcd(stride, 128) != 1:
+            start = first % num_experts
+            stride = 1 + second % (num_experts - 1)
+            while math.gcd(stride, num_experts) != 1:
                 stride += 1
-                if stride == 128:
+                if stride == num_experts:
                     stride = 1
-            row = [(start + route * stride) % 128 for route in range(8)]
+            row = [(start + route * stride) % num_experts for route in range(top_k)]
         elif pattern == "node0":
-            row = list(range(8))
+            row = list(range(top_k))
         elif pattern == "node1":
-            row = list(range(120, 128))
+            row = list(range(num_experts - top_k, num_experts))
         elif pattern == "spread":
-            row = [((token + route * 2) % 16) * 8 + token % 8 for route in range(8)]
+            step = 1 if top_k == 16 else 2
+            row = [((token + route * step) % 16) * local + token % local for route in range(top_k)]
         elif pattern == "random":
-            row = rng.sample(range(128), 8)
+            row = rng.sample(range(num_experts), top_k)
         else:
             raise ValueError(f"unknown pattern: {pattern}")
         result.append(row)
@@ -64,6 +68,39 @@ def run_check_suite(torch, MetadataPlan, device):
             raise AssertionError("parallel input chunk-prefix scan mismatch")
         if not torch.equal(plan.input_totals.cpu().to(torch.int64), inclusive[-1]):
             raise AssertionError("parallel input bin-total mismatch")
+
+    # Distinct token/slot weights identify the original assignment even
+    # when several experts on one GPU share a compact return row.
+    from run import cpu_node_mask_reference
+
+    for experts in (64, 128, 256):
+        for k in (4, 8, 16):
+            tokens, gpu = 257, 7
+            ids = torch.empty((tokens, k), dtype=torch.int32, device=device)
+            original = torch.arange(tokens * k, device=device, dtype=torch.float32).view_as(ids)
+            packed = torch.empty_like(original).flatten()
+            slots = torch.empty(tokens * k, device=device, dtype=torch.uint8)
+            for pattern in ("random", "node1", "spread"):
+                routes = make_routes(tokens, pattern=pattern, num_experts=experts, top_k=k)
+                ids.copy_(torch.tensor(routes, dtype=torch.int32))
+                if pattern == "random":
+                    plan = MetadataPlan(ids, gpu, num_experts=experts, weights=(original, packed), expert_slots=slots)
+                packed.fill_(-1)
+                slots.fill_(255)
+                plan.launch()
+                plan.check()
+                check_scan(plan)
+                _, token_lists, _ = cpu_node_mask_reference(ids, experts, experts // 16, 8, gpu)
+                assignments = [[] for _ in range(experts)]
+                for node, order in enumerate(token_lists):
+                    for token in order:
+                        for slot, expert in enumerate(routes[token]):
+                            if expert // (experts // 2) == node:
+                                assignments[expert].append(token * k + slot)
+                expected = [i for group in assignments for i in group]
+                if packed.tolist() != expected or slots.tolist() != [i % k for i in expected]:
+                    raise AssertionError(f"wrong packed weights or slots for {experts=}, {k=}, {pattern=}")
+            print(f"PASS {experts=}, {k=}, packed weights, original slots and changed routes")
 
     cases = [(n, 0, "affine") for n in (1, 31, 32, 33, 255, 256, 257)]
     cases += [(257, gpu, pattern) for gpu in (0, 7)
@@ -277,6 +314,8 @@ def main():
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--local-gpu-id", type=int, default=0)
     parser.add_argument("--tokens", type=int, default=20480)
+    parser.add_argument("--num-experts", type=int, choices=(64, 128, 256), default=128)
+    parser.add_argument("--top-k", type=int, choices=(4, 8, 16), default=8)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iters", type=int, default=200)
@@ -328,11 +367,12 @@ def main():
     properties = torch.cuda.get_device_properties(device)
     print(f"GPU: {properties.name}, SMs={properties.multi_processor_count}, "
           f"PyTorch={torch.__version__}, CUDA={torch.version.cuda}")
-    print(f"tokens={args.tokens}, top_k=8, experts=128, nodes=2, GPUs/node=8, "
+    print(f"tokens={args.tokens}, top_k={args.top_k}, experts={args.num_experts}, nodes=2, GPUs/node=8, "
           f"local_gpu_id={args.local_gpu_id}, seed={args.seed}")
-    r = torch.tensor(make_routes(args.tokens, args.seed), dtype=torch.int32, device=device)
+    shape = dict(num_experts=args.num_experts, top_k=args.top_k)
+    r = torch.tensor(make_routes(args.tokens, args.seed, **shape), dtype=torch.int32, device=device)
     start = time.perf_counter()
-    plan = MetadataPlan(r, args.local_gpu_id)
+    plan = MetadataPlan(r, args.local_gpu_id, num_experts=args.num_experts)
     staging = None
     if args.workload != "metadata":
         payload = torch.randint(0, 256, (args.tokens, args.token_dimension * 2),
@@ -353,7 +393,7 @@ def main():
 
     r_argument = from_dlpack(r)
     stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-    generator = cute.compile(RouteGenerator(), r_argument, cutlass.Uint64(args.seed), stream)
+    generator = cute.compile(RouteGenerator(**shape), r_argument, cutlass.Uint64(args.seed), stream)
 
     def update_r(seed):
         generator(r_argument, cutlass.Uint64(seed), stream)
@@ -372,7 +412,7 @@ def main():
     # including uint64 seed wraparound, before relying on it for measurements.
     for seed in (args.seed, iteration_seed(args.seed, 1), (1 << 64) - 1, 0):
         update_r(seed)
-        expected_r = torch.tensor(make_routes(args.tokens, seed), dtype=torch.int32)
+        expected_r = torch.tensor(make_routes(args.tokens, seed, **shape), dtype=torch.int32)
         if not torch.equal(r.cpu(), expected_r):
             raise AssertionError(f"CuTe route generator mismatch for seed={seed}")
     torch.cuda.synchronize(device)
@@ -402,11 +442,11 @@ def main():
 
         extension = load_extension()
         generated = torch.empty_like(r)
-        extension.generate_r_(generated, 128, args.seed)
+        extension.generate_r_(generated, args.num_experts, args.seed)
         if not torch.equal(generated, r):
             raise AssertionError("CPU synthetic generator differs from generate_r_kernel")
-        outputs = allocate_node_mask_outputs(r, 128, 8, 8)
-        extension.get_expert_token_idx_node_mask(r, 128, 8, 8, args.local_gpu_id,
+        outputs = allocate_node_mask_outputs(r, args.num_experts, args.num_experts // 16, 8)
+        extension.get_expert_token_idx_node_mask(r, args.num_experts, args.num_experts // 16, 8, args.local_gpu_id,
                                                 False, *outputs)
         expected = (plan.expert_token_indices, plan.expert_offsets,
                     plan.x3, plan.x4, plan.node_offsets)

@@ -10,7 +10,8 @@ import torch.distributed as dist
 
 from meon import initialize_proxy
 from run_forward import check_forward
-from run_meon2 import NUM_LAYERS, layer_route, make_parameters
+from run_meon2 import NUM_LAYERS, make_parameters
+from stack_routes import layer_route
 
 
 def allocate_buffers(ep):

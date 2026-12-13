@@ -83,7 +83,8 @@ RDMA_PROXY_C_API int rdma_proxy_reserve_threaded_cpu_scatter(
 /* Opt in before route zero to packed dS metadata for threaded scatter.
  * Supply RdmaProxyBenchmarkScoreRouting for each route. The threaded device
  * slab has an additional uint16_t[routes] at the next 16-byte boundary after
- * the FP32 weights. Word i is (source_index << 3) | original_topk_slot in
+ * the FP32 weights. Word i is (source_index << bits) | original_topk_slot
+ * (bits = 4 for top-16, 3 for top-4 and top-8) in
  * packed GEMM row order. source_index indexes source_pairs and output_bases.
  * The same scatter-ready event covers the whole slab. Retain the device slab
  * through the final backward reader before replacing the route or shutting down. */
@@ -372,6 +373,9 @@ typedef struct RdmaProxyBenchmarkConfig {
 RDMA_PROXY_C_API int rdma_proxy_benchmark_metadata_enabled(RdmaProxyHandle* handle, int32_t* enabled);
 RDMA_PROXY_C_API int rdma_proxy_get_benchmark_routing_config(
     RdmaProxyHandle* handle, RdmaProxyBenchmarkConfig* config);
+/* Query separately to preserve the original RdmaProxyBenchmarkConfig layout. */
+RDMA_PROXY_C_API int rdma_proxy_get_benchmark_routing_shape(
+    RdmaProxyHandle* handle, int32_t* num_experts, int32_t* top_k);
 /* All input pointers are borrowed only for this synchronous call. */
 RDMA_PROXY_C_API int rdma_proxy_install_benchmark_routing(
     RdmaProxyHandle* handle, uint64_t iteration, const RdmaProxyBenchmarkRouting* routing);

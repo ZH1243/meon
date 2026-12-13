@@ -149,9 +149,11 @@ python metadata/benchmark_metadata_cute.py --device 0
 
 Defaults match the standalone benchmark: `T=20480`, 128 experts, top-k eight,
 two logical nodes, eight logical GPUs/node, seed 1234. `--local-gpu-id` selects
-mask ordering independently of `--device`. This first implementation specializes
-to that topology; `--tokens`, `--seed`, and `--local-gpu-id` are configurable.
-Inputs must contain eight **distinct** expert IDs in `[0,128)` per token.
+mask ordering independently of `--device`. Select `--num-experts` from 64, 128
+and 256 and `--top-k` from 4, 8 and 16. `MetadataPlan(r, num_experts=...)`
+infers K from the width of R. Each token must have K **distinct** IDs in
+`[0,num_experts)`. The GPU `--check-suite` verifies packed weights and
+original slots for all nine shapes, including repeated use with changed routes.
 Before every warmup and measured invocation, a CuTe GPU generator overwrites
 the same R allocation with fresh routes. Its runtime seed advances by one
 (with uint64 wraparound), without recompilation or recapture. It reproduces
@@ -250,8 +252,8 @@ Caller-provided streams must wait for any producer that updates R.
 
 For weighted routes, pass `weights=(original, packed)` to `MetadataPlan`.
 Supply two disjoint, contiguous CUDA FP32 tensors on R's device. The source
-provides `original[T,8]` in token and top-8 slot order. The last metadata
-kernel writes `packed[T*8]` with the same expert offsets and positions as
+provides `original[T,K]` in token and top-k slot order. The last metadata
+kernel writes `packed[T*K]` with the same expert offsets and positions as
 `plan.expert_token_indices`. Order updates to the original weights with updates
 to R and drain readers of both packed outputs before reusing the plan.
 

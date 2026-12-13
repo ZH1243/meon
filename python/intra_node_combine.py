@@ -205,7 +205,8 @@ class IntraNodeCombine:
                      else torch.empty(shape, dtype=torch.int32, device=self.device))
         if getattr(exchange, "score_enabled", False):
             from meon.score_gradients import ScoreReturnStorage
-            self.score_storage = ScoreReturnStorage(torch, exchange.outputs[0], len(self.nodes), capacity, self.width)
+            self.score_storage = ScoreReturnStorage(torch, exchange.outputs[0], len(self.nodes), capacity, self.width,
+                                                    exchange.score_columns)
             self.output = self.score_storage.storage.view(-1)
             if self.output.numel() > 2**31 - 1:
                 raise ValueError("combined dX and dS storage exceeds int32 element-index range")

@@ -24,6 +24,34 @@ except ImportError:
 
 
 class ConfigurationTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("MEON_TEST_PROXY_LIBRARY"), "set MEON_TEST_PROXY_LIBRARY to a mock build")
+    def test_routing_shape_from_profile_through_native_proxy(self):
+        import rdma_proxy_worker as worker
+        from benchmark_metadata_backend import BenchmarkMetadataBackend
+
+        lib = worker.load_proxy_library(Path(os.environ["MEON_TEST_PROXY_LIBRARY"]).resolve())
+        for rank in range(16):
+            env = dict(RANK=str(rank), LOCAL_RANK=str(rank % 8), GROUP_RANK=str(rank // 8),
+                       LOCAL_WORLD_SIZE="8", WORLD_SIZE="16")
+            for backward in (False, True):
+                for experts in (64, 128, 256):
+                    for k in (4, 8, 16):
+                        with self.subTest(rank=rank, backward=backward, experts=experts, k=k), patch.dict(os.environ, env):
+                            argv = ["--inter-node-combine-per-group", "--down-output-reset=end-of-iteration",
+                                    "--defer-iteration-completion", f"--num_experts={experts}", f"--top_k={k}"]
+                            if backward:
+                                argv.append("--backward-dx-use-forward-w1")
+                            _, native, _ = resolve_config(argv, {"num_forward_calls": 15, "cpu_affinity": "none"},
+                                                          enable_backward=backward)
+                            native.append("--expert_gemm_device_capacity=9")
+                            handle = lib.rdma_proxy_create(len(native), worker.encode_proxy_argv(native))
+                            self.assertTrue(handle, worker.proxy_last_error(lib))
+                            try:
+                                backend = BenchmarkMetadataBackend(lib, handle, None, None, weighted=True)
+                                self.assertEqual((backend.num_experts, backend.top_k), (experts, k))
+                            finally:
+                                lib.rdma_proxy_destroy(handle)
+
     def test_launch_profiles_can_be_replaced_independently(self):
         env = dict(RANK="15", GROUP_RANK="1", LOCAL_RANK="7", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
         with TemporaryDirectory() as tmp, patch.dict(os.environ, env):
@@ -338,7 +366,7 @@ class SessionTests(unittest.TestCase):
     def start_session(self, **options):
         self.ep = meon.Proxy(torch, 0, None, **options)
         self.ep.device = torch.device("cpu")
-        self.w1, self.w2 = self.ep.bind_runtime(self.meta, 8, 3, 2)
+        self.w1, self.w2 = self.ep.bind_runtime(self.meta, getattr(self.meta, "num_experts", 128) // 16, 3, 2)
         if not self.ep.caller_allocated_outputs:
             self.assertEqual(self.w1.data_ptr(), self.ep.first_gradients[1].data_ptr())
         self.w1, self.w2 = torch.randn_like(self.w1), torch.randn_like(self.w2)
@@ -373,6 +401,32 @@ class SessionTests(unittest.TestCase):
         self.ep._engine = engine()
         self.ep._resume(None)
         self.addCleanup(self.ep.close)
+
+    def test_output_shapes_and_routing_bounds_across_workloads(self):
+        for experts in (64, 128, 256):
+            for k in (4, 8, 16):
+                with self.subTest(experts=experts, k=k):
+                    self.ep.close()
+                    self.meta.num_experts, self.meta.top_k = experts, k
+                    self.meta.r = torch.empty(3, k, dtype=torch.int32)
+                    scores = torch.rand(3, k)
+                    self.meta.session.weights = (torch.empty_like(scores),)
+                    self.start_session(caller_allocated_outputs=True)
+                    self.assertEqual((self.ep.num_experts, self.ep.local_experts, self.ep.top_k), (experts, experts // 16, k))
+                    ids = torch.arange(experts - k, experts).repeat(3, 1)
+                    dest = torch.empty_like(self.x)
+                    gradients = tuple(torch.empty_like(t) for t in (self.x, self.w1, self.w2, scores))
+                    with self.assertRaisesRegex(ValueError, "distinct"):
+                        self.ep.forward_pass(self.x, ids + 1, scores, self.w1, self.w2, out=dest)
+                    for _ in range(2):
+                        out, ctx = self.ep.forward_pass(self.x, ids, scores, self.w1, self.w2, out=dest)
+                        self.assertIs(out, dest)
+                        torch.testing.assert_close(self.meta.r, ids.int())
+                        with self.assertRaisesRegex(ValueError, "dscores"):
+                            self.ep.backward_pass(out, ctx, out=(*gradients[:3], torch.empty(3, k * 2)))
+                        result = self.ep.backward_pass(out, ctx, out=gradients)
+                        self.assertTrue(all(a is b for a, b in zip(result, gradients)))
+                        self.assertEqual(result[-1].shape, (3, k))
 
     def test_default_session_keeps_first_gradients_and_rejects_out(self):
         self.assertFalse(self.ep.caller_allocated_outputs)
@@ -741,6 +795,28 @@ class ScoreGradientTests(unittest.TestCase):
         storage.scores.fill_(123.)
         scatter_score_gradients(down, sources, slots, partials)
         return storage.scores
+
+    def test_score_width_and_slot_codes_include_the_last_slot(self):
+        from meon.score_gradients import ScoreReturnStorage, packed_score_slots, scatter_score_gradients
+
+        for k in (4, 8, 16):
+            storage = ScoreReturnStorage(torch, torch.empty(0, dtype=torch.bfloat16), 16, 3, 16, k)
+            self.assertEqual(storage.storage.stride(0), 3 * (16 + 2 * k))
+            bases = torch.tensor([b.data_ptr() for b in storage.payload])
+            down = SimpleNamespace(score_storage=storage, weights=storage.payload, score_bases=bases, combine_tile_n=8)
+            down.inputs = SimpleNamespace(scatter_row_addresses=(bases[[15, 15, 2]] + 16)[:, None])
+            stride = 16 if k == 16 else 8
+            partials = torch.tensor([[1., .5], [-1., .25], [4., 2.]])
+            for routes in (3, 0, 3):
+                down.routes = routes
+                down.packed_score_codes = torch.tensor([15 * stride + k - 1, 15 * stride, 2 * stride + k - 1],
+                                                       dtype=torch.int16)[:routes]
+                positions = packed_score_slots(SimpleNamespace(top_k=k), None, down)
+                scatter_score_gradients(down, *positions, partials[:routes])
+                expected = torch.zeros(16, 3, k)
+                if routes:
+                    expected[15, 1, -1], expected[15, 1, 0], expected[2, 1, -1] = 1.5, -.75, 6.
+                torch.testing.assert_close(storage.scores, expected, atol=0, rtol=0)
 
     def test_compact_score_row_has_independent_high_slots_and_zero_tails(self):
         table = torch.tensor([[0, 0, 0, 1, 0, 1], [1, 0, 1, 2, 1, 1]])

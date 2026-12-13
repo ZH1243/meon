@@ -10,8 +10,7 @@ from rdma_proxy_worker import local_route_positions
 class ScoreReturnStorage:
     """Each domain has one contiguous dX allocation followed by its FP32 score rows."""
 
-    def __init__(self, torch, like, domains, rows, width):
-        score_columns = 8
+    def __init__(self, torch, like, domains, rows, width, score_columns=8):
         self.row_elements = width + score_columns * 4 // like.element_size()
         self.storage = like.new_empty((domains, rows * self.row_elements))
         split = rows * width
@@ -19,21 +18,27 @@ class ScoreReturnStorage:
         self.scores = self.storage[:, split:].view(torch.float32).view(domains, rows, score_columns)
 
 
-def decode_packed_score_codes(codes):
+def score_slot_bits(top_k):
+    # Keep the original three-bit encoding through top-8.
+    return 4 if top_k > 8 else 3
+
+
+def decode_packed_score_codes(codes, top_k=8):
     """Decode forward scatter codes into source-buffer indices and original top-k slots."""
     words = codes.long()
     if not codes.numel():
         return words, words
     if codes.dtype == torch.int16:
         words.bitwise_and_(0xffff)  # Unsigned widening on older PyTorch.
-    return words >> 3, words & 7
+    bits = score_slot_bits(top_k)
+    return words >> bits, words & ((1 << bits) - 1)
 
 
 def packed_score_slots(metadata, up, down):
     """Return device indices in the same packed order as the forward scatter addresses."""
     codes = getattr(down, "packed_score_codes", None)
     if codes is not None:
-        return decode_packed_score_codes(codes)
+        return decode_packed_score_codes(codes, getattr(metadata, "top_k", 8))
 
     # Compatibility path for scatter implementations without forward score codes.
     device = up.work_table.device

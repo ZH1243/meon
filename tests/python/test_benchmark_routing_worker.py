@@ -76,6 +76,25 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "before the first"):
             buffers.bind_benchmark_index_arrays(arrays, 8, capacity)
 
+    def test_exchange_capacity_exceeds_local_expert_fanout(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires PyTorch")
+
+        # 64 experts, top-16. The native pooled gather binds just four
+        # entries per token while the registered exchange slots hold 16.
+        source = torch.empty(5 * 16, dtype=torch.int32)
+        weights = torch.empty_like(source, dtype=torch.float32)
+        buffers = worker.TorchDeviceBuffers(torch, 0, node_rank=0, local_gpu_index=0, num_gpus_per_node=8)
+        for kind, dtype, slot in ((worker.DEVICE_BUFFER_ROUTER_A_IDX, worker.DEVICE_BUFFER_INT32, source),
+                                  (worker.DEVICE_BUFFER_ROUTER_ROUTE_WEIGHTS, worker.DEVICE_BUFFER_FP32, weights)):
+            buffers.benchmark_index_views[kind] = {(-1, 1, 7): (slot, None)}
+            request = worker.DeviceBufferRequest(C.sizeof(worker.DeviceBufferRequest), 1, kind,
+                dtype, -1, 1, 7, 1, 20 * 4, (C.c_uint64 * 2)(20, 0))
+            self.assertEqual(buffers.callback(None, C.pointer(request)), slot.data_ptr())
+            self.assertEqual(buffers.tensors[kind, -1, 1, 7].shape, (20,))
+
     def test_shorthand_and_native_cli(self):
         environment = dict(LOCAL_RANK="0", LOCAL_WORLD_SIZE="1", RANK="0", WORLD_SIZE="1", GROUP_RANK="0")
         base = ["worker", "--dry-run", "--library=unused", "--cuda-device-map=0", "--rdma-device-map=unused"]

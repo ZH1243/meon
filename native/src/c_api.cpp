@@ -532,6 +532,19 @@ extern "C" int rdma_proxy_get_benchmark_routing_config(
     return 0;
 }
 
+extern "C" int rdma_proxy_get_benchmark_routing_shape(
+    RdmaProxyHandle* handle, int32_t* num_experts, int32_t* top_k) {
+    clear_error();
+    if (!handle || handle->shut_down || !handle->config.router_benchmark_metadata_enabled ||
+        !num_experts || !top_k) {
+        last_error = "invalid benchmark routing shape request";
+        return -1;
+    }
+    *num_experts = handle->config.router_num_experts;
+    *top_k = handle->config.router_top_k;
+    return 0;
+}
+
 template <typename Install>
 static int install_benchmark_routing(RdmaProxyHandle* handle, uint64_t iteration,
                                      const RdmaProxyBenchmarkRouting* routing, Install install) {

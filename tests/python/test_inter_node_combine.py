@@ -493,23 +493,24 @@ class KernelTests(unittest.TestCase):
             Path(__file__).resolve().parents[3] / "quack_for_communication_overlap")))
         domains = [[3, 1, 2], [1, 3]]
         dx = [torch.zeros((3, len(ids), 128), device="cuda", dtype=torch.bfloat16) for ids in domains]
-        scores = [torch.zeros((len(ids), 8), device="cuda") for ids in domains]
-        combine = TokenOrderCombine(dx, domains, 5, ctas=2, score_buffers=scores)
-        dense = torch.empty_like(combine.output)
-        combine.release_default_output()
-        output = scores[0].new_full((5, 8), float("nan"))
-        for iteration in range(2):
-            dense.fill_(float("nan"))
-            expected = torch.zeros_like(output)
-            for node, ids in enumerate(domains):
-                scores[node].zero_()
-                scores[node][:, node + iteration] = torch.arange(len(ids), device="cuda") + 1.003 + iteration
-                expected[ids] += scores[node]
-            ready = torch.cuda.Event()
-            ready.record()
-            combine.run(local_finished=ready, output=dense, scores=output)
-            self.assertTrue((dense == 0).all().item())
-            torch.testing.assert_close(output, expected, atol=0, rtol=0)
+        for k in (4, 8, 16):
+            scores = [torch.zeros((len(ids), k), device="cuda") for ids in domains]
+            combine = TokenOrderCombine(dx, domains, 5, ctas=2, score_buffers=scores)
+            dense = torch.empty_like(combine.output)
+            combine.release_default_output()
+            output = scores[0].new_full((5, k), float("nan"))
+            for iteration in range(2):
+                dense.fill_(float("nan"))
+                expected = torch.zeros_like(output)
+                for node, ids in enumerate(domains):
+                    scores[node].zero_()
+                    scores[node][:, k - 1 - node - iteration] = torch.arange(len(ids), device="cuda") + 1.003 + iteration
+                    expected[ids] += scores[node]
+                ready = torch.cuda.Event()
+                ready.record()
+                combine.run(local_finished=ready, output=dense, scores=output)
+                self.assertTrue((dense == 0).all().item())
+                torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
     def test_token_order_empty_domains_and_iteration_reuse(self):
         import torch

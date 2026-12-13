@@ -44,6 +44,17 @@ class MetadataContracts(unittest.TestCase):
                 expected = [groups[:i].count(group) for i, group in enumerate(groups)]
                 self.assertEqual(bitmap_positions(groups), expected)
 
+    def test_routing_shapes(self):
+        for experts in (64, 128, 256):
+            for k in (4, 8, 16):
+                for pattern in ("affine", "node0", "node1", "spread", "random"):
+                    routes = make_routes(257, pattern=pattern, num_experts=experts, top_k=k)
+                    self.assertTrue(all(len(row) == len(set(row)) == k for row in routes))
+                    self.assertTrue(all(0 <= expert < experts for row in routes for expert in row))
+                    if pattern in ("node0", "node1"):
+                        self.assertEqual({expert // (experts // 2) for row in routes for expert in row},
+                                         {int(pattern[-1])})
+
     def test_generator_contract(self):
         for pattern in ("affine", "node0", "node1", "spread", "random"):
             for row in make_routes(257, pattern=pattern):

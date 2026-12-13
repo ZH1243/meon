@@ -107,8 +107,17 @@ int main(int argc, char** argv) {
         assert(rejected_typo);
         args[3] = "--router_weighted_contributions_enabled=true";
         assert(rdma_proxy::load_config(4, const_cast<char**>(args)).router_weighted_contributions_enabled);
+        for (const auto experts : {64, 128, 256}) {
+            for (const auto k : {4, 8, 16}) {
+                const auto e_arg = "--num_experts=" + std::to_string(experts);
+                const auto k_arg = "--top_k=" + std::to_string(k);
+                const char* shape[] = {args[0], args[1], args[2], e_arg.c_str(), k_arg.c_str()};
+                const auto cfg = rdma_proxy::load_config(5, const_cast<char**>(shape));
+                assert(cfg.router_num_experts == experts && cfg.router_top_k == k);
+            }
+        }
         for (const auto unsupported : {"--router_dynamic_routing_enabled=false", "--num_gpus_per_node=4",
-                                       "--num_experts=256", "--top_k=4",
+                                       "--num_experts=192", "--top_k=12",
                                        "--num_tokens=10000001"}) {
             args[3] = unsupported;
             bool rejected = false;

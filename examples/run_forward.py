@@ -62,13 +62,14 @@ def main():
             w2 = torch.randn(e, h, d, **kw).mul_(1 / math.sqrt(h))
             for step in range(ep.num_forward_calls):
                 x = torch.randn(ep.num_tokens, d, **kw)
-                logits = torch.randn(ep.num_tokens, 128, device=ep.device, generator=generator)
+                logits = torch.randn(ep.num_tokens, ep.num_experts, device=ep.device, generator=generator)
                 if options.check and step == 1:
                     logits.view(ep.num_tokens, 16, e)[:, 1::2].fill_(-torch.inf)
-                selected, ids = logits.topk(8)
+                selected, ids = logits.topk(ep.top_k)
                 scores = selected.softmax(-1)
                 if options.check:
-                    ids[0] = torch.arange(8, device=ep.device) + (1 - rank // 8) * 64
+                    slots = torch.arange(ep.top_k, device=ep.device)
+                    ids[0] = slots + (slots // e) * e + (1 - rank // 8) * (ep.num_experts // 2)
                     scores[0, -1] = 0
                     if step == 2:
                         w1, w2 = w1.contiguous(), -w2

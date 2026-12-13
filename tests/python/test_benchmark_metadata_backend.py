@@ -42,6 +42,20 @@ class ProviderTests(unittest.TestCase):
                                            completion_timeout_ms=20_000)
         return p
 
+    def test_shape_agreement_and_capture_before_exchange(self):
+        for experts, k in ((64, 4), (64, 16), (256, 16)):
+            p = self.provider()
+            p.torch, p._open_group = MagicMock(), MagicMock()
+            p.num_experts, p.top_k = experts, k
+            p._all = lambda mode: [mode, (True, experts, 8)]
+            with self.assertRaisesRegex(ValueError, "num_experts and top_k"):
+                p.agree_backward_mode(True)
+            p._all = lambda mode: [mode] * 16
+            p.agree_backward_mode(True)
+            self.assertTrue(p.score_slots)
+            self.check_capture(True, True, True, True, True, num_experts=experts, top_k=k)
+            self.check_capture(True, num_experts=experts, top_k=k)
+
     def test_uint64_generation_seed_and_epoch(self):
         self.assertEqual(backend._generation_seed(21, 0, 0), 21)
         self.assertEqual(backend._generation_seed(21, 15, 0), (21 + 15 * 0x9e3779b97f4a7c15) % 2**64)
@@ -63,8 +77,9 @@ class ProviderTests(unittest.TestCase):
                                score_payload=True, score_exchange=True, reuse_after_agreement=True)
 
     def check_capture(self, weighted, caller_inputs=False, score_slots=False, score_payload=False, score_exchange=False,
-                      reuse_after_agreement=False):
+                      reuse_after_agreement=False, num_experts=128, top_k=8):
         p = self.provider()
+        p.num_experts, p.top_k = num_experts, top_k
         p.weighted = weighted
         p.caller_inputs = caller_inputs
         p.reuse_after_agreement = reuse_after_agreement
@@ -90,7 +105,7 @@ class ProviderTests(unittest.TestCase):
         with patch.dict(sys.modules, imports), patch.object(backend, "_load_module", return_value=cute_metadata):
             p._capture()
         cute_metadata.MetadataPlan.assert_called_once_with(
-            p.r, 3, rdma_x3_x4_payload=2**40, remote_output_node=0, weights=p.session.weights, expert_slots=p.session.expert_slots)
+            p.r, 3, num_experts=p.num_experts, rdma_x3_x4_payload=2**40, remote_output_node=0, weights=p.session.weights, expert_slots=p.session.expert_slots)
         score_views = score_slots and score_payload and score_exchange
         record_type = backend.BenchmarkScoreRouting if score_views else (
             backend.BenchmarkWeightedRouting if weighted else backend.BenchmarkRouting)
@@ -106,9 +121,9 @@ class ProviderTests(unittest.TestCase):
         p.session.capture_staging.assert_called_once_with(p.staging, p.stream)
         if caller_inputs:
             cute_metadata.RouteGenerator.assert_not_called()
-            p.session.weights[0].fill_.assert_called_once_with(1 / 8)
+            p.session.weights[0].fill_.assert_called_once_with(1 / top_k)
         else:
-            cute_metadata.RouteGenerator.assert_called_once_with(1, 3)
+            cute_metadata.RouteGenerator.assert_called_once_with(1, 3, p.num_experts, p.top_k)
             extra = (cutlass.cute.runtime.from_dlpack.return_value,) if weighted else ()
             p.generator.assert_called_once_with(p.r_argument, backend._generation_seed(0, 11, 0), p.cu_stream, *extra)
 

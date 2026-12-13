@@ -41,6 +41,29 @@ class NativeAbiTests(unittest.TestCase):
             finally:
                 proxy.close()
 
+    def test_extended_creation_passes_shape_and_borrows_all_buffers(self):
+        lib = MagicMock()
+        lib.rme2_abi_version.return_value = 15
+        lib.rme2_create_with_geometry.return_value = 0
+        for name in ("batch_payload_copy", "d2h_after_local_staging", "local_staging_after_d2h",
+                     "receiver_kernel", "receiver_overlap_exchange"):
+            getattr(lib, "rme2_set_" + name).return_value = 0
+
+        def buffer(address):
+            return SimpleNamespace(numel=lambda: 33 * 16, is_contiguous=lambda: True, data_ptr=lambda: address)
+
+        with patch("native.C.CDLL", return_value=lib):
+            proxy = Proxy("unused.so", 0, 0, 33, "/test", 120, True, -1, nodes=2, num_experts=256, top_k=16,
+                          weights=(buffer(4096), buffer(8192)), expert_slots=buffer(12288))
+            self.assertEqual(proxy.experts_per_gpu, 16)
+            self.assertEqual(lib.rme2_create_with_geometry.call_args.args[-6:-1], (256, 16, 4096, 8192, 12288))
+            lib.rme2_create.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "shapes differ"):
+                proxy.submit(1, SimpleNamespace(num_experts=256, top_k=8), None)
+            del lib.rme2_create_with_geometry
+            with self.assertRaisesRegex(RuntimeError, "rebuilding"):
+                Proxy("unused.so", 0, 0, 33, "/test", 120, True, -1, nodes=2, num_experts=64, top_k=4)
+
     def test_c_layouts_match_ctypes(self):
         result = subprocess.run([os.environ['RME2_ABI_BIN']], check=True, text=True, capture_output=True)
         layout = dict(line.split() for line in result.stdout.splitlines())
@@ -58,7 +81,8 @@ class NativeAbiTests(unittest.TestCase):
         proxy = Proxy.__new__(Proxy)
         proxy.handle, proxy.nodes, proxy.lib = 123, 2, MagicMock()
         proxy.lib.rme2_submit.return_value = proxy.lib.rme2_submit_with_local_forwarding.return_value = 0
-        plan = MagicMock()
+        proxy.num_experts, proxy.top_k = 128, 8
+        plan = MagicMock(num_experts=128, top_k=8)
         for pointer, address in zip((plan.expert_offsets, plan.expert_token_indices, plan.node_offsets,
                                      plan.x3, plan.x4), range(10, 15)):
             pointer.data_ptr.return_value = address
@@ -102,6 +126,7 @@ class NativeAbiTests(unittest.TestCase):
     def test_device_indices_preserve_address_capacity_and_session(self):
         proxy = Proxy.__new__(Proxy)
         proxy.handle, proxy.tokens = 123, 33
+        proxy.top_k = 8
         proxy.lib = SimpleNamespace()
         self.assertFalse(proxy.supports_device_indices())
         for pointer, elements, valid in ((4096, 264, True), (0, 264, False),

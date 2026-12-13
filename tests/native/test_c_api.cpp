@@ -349,6 +349,11 @@ int main(int argc, char** argv) {
             std::cerr << "incorrect effective benchmark configuration: " << rdma_proxy_last_error() << '\n';
             return 1;
         }
+        int32_t experts = 0, k = 0;
+        if (rdma_proxy_get_benchmark_routing_shape(provider.get(), &experts, &k) ||
+            experts != 128 || k != 8 ||
+            rdma_proxy_get_benchmark_routing_shape(provider.get(), &experts, nullptr) == 0 ||
+            rdma_proxy_get_benchmark_routing_shape(handle, &experts, &k) == 0) return 1;
         benchmark_config.struct_size = sizeof(benchmark_config) - 1;
         if (rdma_proxy_get_benchmark_routing_config(provider.get(), &benchmark_config) == 0) return 1;
     }

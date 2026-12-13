@@ -1,6 +1,6 @@
 # Use meon from a PyTorch process
 
-Each torchrun rank owns one GPU, one proxy and eight local experts. The training profile uses 16 ranks across two Hopper nodes, 128 global experts and top-8 SwiGLU routing. It defaults to five forward calls per rank with 8,192 tokens per call, model width 7,168 and expert intermediate width 2,048. [Base launcher settings](../config/two_node_torchrun.args) · [H800 overrides](../config/h800_training.args)
+Each torchrun rank owns one GPU, one proxy and a contiguous range of experts. The default training profile uses 16 ranks across two Hopper nodes, 128 global experts and top-8 SwiGLU routing. It defaults to five forward calls per rank with 8,192 tokens per call, model width 7,168 and expert intermediate width 2,048. [Base launcher settings](../config/two_node_torchrun.args) · [H800 overrides](../config/h800_training.args)
 
 ## Install on both hosts
 
@@ -51,6 +51,51 @@ with initialize_proxy(
 Each rank reads its own files before CUDA initialization. String and path-like arguments accept absolute paths or paths relative to the process working directory. For a bare filename missing there, Meon also checks its installed `config/` directory. A missing file raises `FileNotFoundError`. Use one argument per line, including a separate line for a value when the flag uses the two-argument form.
 
 The training file takes precedence over the base file. Worker arguments or a mapping in `config` apply next, followed by explicit worker keyword overrides. A path passed to `config` still selects the node JSON. Both modes read both profiles, and `enable_backward=False` still disables the backward pipeline after parsing the requested settings.
+
+### Expert count and top-k
+
+On two Hopper nodes with eight GPUs each, choose **64, 128 or 256 global experts** and **top-4, top-8 or top-16** independently. All nine combinations use `--benchmark-metadata-exchange`. The defaults remain 128 and 8. Rebuild both shared libraries and update Python on both hosts before changing the shape. The [installation command](#install-on-both-hosts) builds both libraries.
+
+Use the same values on all 16 ranks. A session fixes the routing shape at initialization. The application can change the selected experts and scores every forward. For example, to use four local experts per GPU with sixteen selected experts per token, run
+
+```python
+from meon import initialize_proxy
+
+with initialize_proxy(num_experts=64, top_k=16) as ep:
+    assert (ep.num_experts, ep.local_experts, ep.top_k) == (64, 4, 16)
+    # Build the router and per-rank weights with these dimensions.
+```
+
+The equivalent profile lines are `--num_experts=64` and `--top_k=16`. Both version-3 examples accept the same overrides. The version-2 examples retain their 128/top-8 routing for baseline comparisons.
+
+| Global experts | Experts per GPU | Global IDs on rank r |
+| ---: | ---: | --- |
+| 64 | 4 | 4r through 4r + 3 |
+| 128 | 8 | 8r through 8r + 7 |
+| 256 | 16 | 16r through 16r + 15 |
+
+For fixed token count and widths, doubling the expert count doubles the local parameter and weight-gradient sizes. Doubling top-k doubles the number of assignments, the initial saved-row target and the size of each score tensor. A token can select more experts than one GPU owns. Multiple assignments to the same GPU share a token row while retaining distinct score slots.
+
+To check every combination with the H800 scheduling settings, set `NODE_RANK`, `MASTER_ADDR` and `PEER_HOST` as in the [paired runs](#paired-correctness-and-profiling-commands). Run this Bash loop on both hosts. The small token count and model width limit memory for the dense reference.
+
+```bash
+launch=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
+        --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}")
+common=(--check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+        --grouped-gemm-output-dimension=2048 --inter-node-combine-per-group
+        --down-output-reset=end-of-iteration --defer-iteration-completion)
+train=(--backward-dx-use-forward-w1 --reserve-saved-forward-slots=3
+       --saved-for-backward-slot-capacity-factor=1.5 --up-gemm-workspace-capacity-factor=1.5)
+for experts in 64 128 256; do
+    for k in 4 8 16; do
+        shape=(--num_experts="$experts" --top_k="$k")
+        "${launch[@]}" examples/run_forward3.py "${common[@]}" "${shape[@]}" || exit 1
+        "${launch[@]}" examples/run_meon3.py "${common[@]}" "${shape[@]}" "${train[@]}" || exit 1
+    done
+done
+```
+
+For the full workload, use `--num_tokens=8192 --token_dimension=7168`. Run timing and memory comparisons separately without `--check` and with `--report-timings --report-peak-memory`.
 
 ### Forward-only execution
 
@@ -111,12 +156,12 @@ Worker checks for return copies, RDMA returns, intra-node combine, inter-node co
 
 ### Training
 
-With forward-packed score codes enabled, each rank runs the backward decoder once during initialization. It widens 1,024 scratch codes to int64, shifts right by three for the source index and masks the low three bits for the original top-k slot. The scratch tensor uses the same dtype and CUDA device as the forward codes. The existing backward warmup synchronizes the compute stream before the first route.
+With forward-packed score codes enabled, each rank runs the backward decoder once during initialization. It widens 1,024 scratch codes to int64, extracts the source index from the high bits and reads the original slot from the low three bits for top-4 and top-8 or the low four bits for top-16. The scratch tensor uses the same dtype and CUDA device as the forward codes. The existing backward warmup synchronizes the compute stream before the first route.
 
 ```python
 from meon import initialize_proxy, forward_pass, backward_pass
 
-# w1 and w2 are the application's parameters for this rank's eight experts.
+# w1 and w2 are the application's parameters for this rank's local experts.
 with initialize_proxy(num_forward_calls=5) as ep:
     for step in range(ep.num_forward_calls):
         x = next_token_batch()
@@ -183,18 +228,18 @@ In this mode, setup uses temporary dW1 and dW2 for backward warmup. It avoids pr
 
 ### Tensors on each rank
 
-Here `T` is the configured local token count, `D` the model width and `I` the intermediate width. Global expert `e` belongs to rank `e // 8`, at local index `e % 8`.
+Here `T` is the configured local token count, `D` the model width, `I` the intermediate width, `E = ep.local_experts` and `K = ep.top_k`. Global expert `e` belongs to rank `e // E`, at local index `e % E`.
 
 | Tensor | Shape | Meaning |
 | --- | --- | --- |
 | `x`, `output`, `grad_output`, `dx` | `[T, D]` | Model dtype on the local CUDA device, BF16 by default. Output and input gradients use the caller's original token order. |
-| `expert_ids` | `[T, 8]` | Int32 or int64. Each row contains eight distinct global IDs in the range 0 through 127. |
-| `scores`, `dscores` | `[T, 8]` | FP32. Supply finite, nonnegative scores. Meon uses each supplied value as is and returns its derivative in the original token and slot order, including for a zero score. |
-| `w1`, `dw1` | `[8, D, 2*I]` | Up projection, with all gate columns followed by all up columns. A transposed contiguous `[8, 2*I, D]` allocation supplies the native weight layout directly. |
-| `w2`, `dw2` | `[8, I, D]` | Down projection. Contiguous storage supplies the native weight layout directly. Both parameter gradients use the model dtype and include routes from all source ranks. |
+| `expert_ids` | `[T, K]` | Int32 or int64. Each row contains K distinct global IDs in `[0, ep.num_experts)`. |
+| `scores`, `dscores` | `[T, K]` | FP32. Supply finite, nonnegative scores. Meon uses each supplied value as is and returns its derivative in the original token and slot order, including for a zero score. |
+| `w1`, `dw1` | `[E, D, 2*I]` | Up projection, with all gate columns followed by all up columns. A transposed contiguous `[E, 2*I, D]` allocation supplies the native weight layout directly. |
+| `w2`, `dw2` | `[E, I, D]` | Down projection. Contiguous storage supplies the native weight layout directly. Both parameter gradients use the model dtype and include routes from all source ranks. |
 | `ctx.saved_h` | `[local assignments, 2*I]` | Optional owned copy before backward. Rows follow the local packed expert order. Columns interleave gate and up values. |
 
-Meon checks router values on every forward by default. If your router guarantees **eight distinct IDs from 0 through 127 per token and finite, nonnegative scores**, you can pass `initialize_proxy(check_router_inputs=False)` or add `--no-check-router-inputs` to the example command or `config/h800_training.args`. Use `--check-router-inputs` to restore checks. This applies to training, forward-only sessions and autograd. Invalid values can reach GPU routing unchecked and produce incorrect results or execution failures.
+Meon checks router values on every forward by default. If your router guarantees **K distinct IDs in `[0, ep.num_experts)` per token and finite, nonnegative scores**, you can pass `initialize_proxy(check_router_inputs=False)` or add `--no-check-router-inputs` to the example command or `config/h800_training.args`. Use `--check-router-inputs` to restore checks. This applies to training, forward-only sessions and autograd. Invalid values can reach GPU routing unchecked and produce incorrect results or execution failures.
 
 Disabling these checks skips the validation sort, comparisons, reductions and two `.item()` calls. Meon still checks tensor shape, layout, dtype and device and stages tokens, expert IDs and scores in original slot order. Native `--benchmark-metadata-validation` and the examples' `--check` remain independent. [H800 comparison](#compare-router-input-checks-on-h800)
 

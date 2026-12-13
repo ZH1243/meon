@@ -259,6 +259,10 @@ class TorchDeviceBuffers:
                 tensor = pool.narrow(0, row_base, shape[0])
             elif request.kind in self.benchmark_index_views:
                 tensor, _ = self.benchmark_index_views[request.kind][key[1:]]
+                # Exchange slots fit all T*K assignments. A destination can
+                # receive only T*min(K, local_experts) distinct assignments.
+                if len(shape) == 1 and shape[0] < tensor.numel():
+                    tensor = tensor.narrow(0, 0, shape[0])
             else:
                 tensor = self.torch.empty(
                     shape,
@@ -1366,7 +1370,8 @@ class DownProjectionRunner:
             self.score_storage = None
             if getattr(options, "score_returns", False):
                 from meon.score_gradients import ScoreReturnStorage
-                self.score_storage = (ScoreReturnStorage(torch, up.output, len(up.x_buffers), rows, output_dim)
+                self.score_storage = (ScoreReturnStorage(torch, up.output, len(up.x_buffers), rows, output_dim,
+                                                         options.score_columns)
                                       if previous is None else previous.score_storage)
             if previous is None:
                 if self.score_storage is not None:
@@ -2664,7 +2669,9 @@ def proxy_iterations(
 
         if benchmark_metadata is not None:
             benchmark_metadata.connect(getattr(down_options, "benchmark_peer_reuse", True))
+            num_experts = getattr(benchmark_metadata, "num_experts", num_experts)
         dynamic = benchmark_metadata is not None or dynamic_routing_enabled(library, handle, proxy_argv)
+        down_options.score_columns = getattr(benchmark_metadata, "top_k", 8)
         down_options.pack_score_codes = (delayed_backward and down_options.cpu_scatter_preparation
                                          and down_options.cpu_scatter_publication == "threaded"
                                          and getattr(benchmark_metadata, "has_score_slot_views", False))
@@ -2736,7 +2743,7 @@ def proxy_iterations(
             quack_root=quack_root,
             sm_count=up_sm_count,
             routing_extents=extents,
-            initial_assignment_rows=benchmark_metadata.config.num_tokens * 8 if first_reserved else None,
+            initial_assignment_rows=benchmark_metadata.config.num_tokens * down_options.score_columns if first_reserved else None,
             up_gemm_workspace_capacity_factor=up_gemm_workspace_capacity_factor,
             prepared_up_gemm=prepared_up_gemm,
             **({"weights": initial_weights[0]} if initial_weights is not None else {}),

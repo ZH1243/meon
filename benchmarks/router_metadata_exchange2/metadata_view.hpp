@@ -26,8 +26,8 @@ inline int check_header(const int32_t* header, int capacity, int count_experts =
     return offsets[count_experts];
 }
 inline void install(Installed& out, const int32_t* header, const int32_t* indices,
-                    int tokens, uint64_t iteration, bool validate, int count_experts = epg) {
-    int count = check_header(header, tokens * 8, count_experts);
+                    int tokens, uint64_t iteration, bool validate, int count_experts = epg, int top_k = 8) {
+    int count = check_header(header, tokens * top_k, count_experts);
     const auto* offsets = header + 1;
     if (validate) {
         for (int e = 0; e < count_experts; ++e) {

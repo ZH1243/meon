@@ -75,7 +75,7 @@ int rme2_set_local_staging_after_d2h(Rme2Proxy*, int enabled);
  * Never overwrite until all consumers/sends from the prior iteration finish. */
 int rme2_enable_direct_x3_x4(Rme2Proxy*, void** payload, uint64_t* bytes);
 /* Optional two-node receiver integration, after connect and before capture or
- * the first submission. device_r points to this GPU's contiguous int32[T,8]
+ * the first submission. device_r points to this GPU's contiguous int32[T,top_k]
  * route table; retain its address until disconnect/destroy and regenerate it
  * only between iterations. The receiver copies it and the submitted local
  * node_offsets/x3/x4 into reusable mapped host storage. */
@@ -99,6 +99,12 @@ int rme2_device_indices(Rme2Proxy*, int source, void** indices, int* capacity);
  * Same capacity, visibility and retirement contract as rme2_device_indices. */
 int rme2_device_weights(Rme2Proxy*, int source, void** weights, int* capacity);
 const char* rme2_error(void);
+/* Two-node variant. Supply both weight pointers or neither. Slots require
+ * weights. All three buffers contain tokens * top_k entries. */
+int rme2_create_with_geometry(int rank, int device, int tokens, const char* name, double timeout,
+        int validate, int core, int progressive, int barrier, int nodes, int node,
+        int num_experts, int top_k, const float* local_weights, const float* expert_weights,
+        const uint8_t* slots, Rme2Proxy** out);
 int rme2_create(int rank, int device, int tokens, const char* shm_name,
                 double timeout_seconds, int validate_indices, int cpu_core,
                 int per_source_readback, int metadata_barrier, int nodes, int node, Rme2Proxy** out);
@@ -197,7 +203,7 @@ int rme2_view(Rme2Proxy*, int source, const int32_t** offsets,
 int rme2_x3_x4_view(Rme2Proxy*, const int32_t** x3, const uint8_t** x4, int* count);
 /* This local source's outgoing route after a successful full or metadata wait for the given
  * 1-based iteration. node_offsets has 3 entries. x3/x4 each have
- * node_offsets[2] valid entries and R has T*8. All four are read-only and
+ * node_offsets[2] valid entries and R has T*top_k. All four are read-only and
  * borrowed through the next submit or destroy. */
 int rme2_source_snapshot_view(Rme2Proxy*, uint64_t iteration, const int32_t** node_offsets,
                               const int32_t** x3, const uint8_t** x4, const int32_t** r);
@@ -217,7 +223,7 @@ int rme2_benchmark_route_views(Rme2Proxy*, uint64_t iteration,
                                struct RdmaProxyBenchmarkSource* sources, int source_capacity,
                                struct RdmaProxyBenchmarkRouting* routing,
                                struct RdmaProxyBenchmarkHostRoute* host_route);
-/* Same handoff and lifetime, for rme2_create_with_score_slots only. Pass the
+/* Same handoff and lifetime, for proxies created with score slots. Pass the
  * routing base of a full-sized RdmaProxyBenchmarkScoreRouting to receive the
  * pinned uint8 slot views from the live v4 records. */
 int rme2_benchmark_score_route_views(Rme2Proxy*, uint64_t iteration,

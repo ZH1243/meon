@@ -11,7 +11,8 @@ import torch
 import torch.distributed as dist
 
 from meon import initialize_proxy
-from run_meon2 import NUM_LAYERS, check_stack, layer_route, make_parameters
+from run_meon2 import NUM_LAYERS, check_stack, make_parameters
+from stack_routes import layer_route
 
 
 class StackBuffers(NamedTuple):

@@ -44,7 +44,7 @@ class NetworkReturn:
             capacity = combine.dynamic_capacity if self.dynamic else rows.value
             if getattr(exchange, "score_enabled", False):
                 from meon.score_gradients import ScoreReturnStorage
-                backing = ScoreReturnStorage(torch, source, 1, capacity, combine.width)
+                backing = ScoreReturnStorage(torch, source, 1, capacity, combine.width, exchange.score_columns)
                 storage = backing.storage[0]
                 self.receive_scores[peer] = backing.scores[0]
             else:

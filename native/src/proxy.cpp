@@ -2072,8 +2072,8 @@ bool Proxy::return_notifications_complete(uint64_t iteration) const {
 void Proxy::enable_score_returns() {
     if (!initialized_ || iteration_prepared_ || return_copies_configured_ || rdma_returns_ ||
         !config_.router_dynamic_routing_enabled || !config_.router_backward_combine_enabled ||
-        config_.router_top_k != 8)
-        throw std::runtime_error("score returns require idle dynamic top-8 backward setup");
+        (config_.router_top_k != 4 && config_.router_top_k != 8 && config_.router_top_k != 16))
+        throw std::runtime_error("score returns require idle dynamic top-4/8/16 backward setup");
     score_row_bytes_ = config_.router_top_k * sizeof(float);
 }
 

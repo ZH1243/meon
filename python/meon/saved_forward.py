@@ -5,7 +5,7 @@ from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import replace
 
-from .score_gradients import packed_score_slots
+from .score_gradients import packed_score_slots, score_slot_bits
 
 
 _SavedReturnMaps = namedtuple("_SavedReturnMaps", "slab intra_counts outgoing_counts")
@@ -120,7 +120,7 @@ class SavedForward:
         codes = down.packed_score_codes
         if codes is None:
             source, topk_slot = packed_score_slots(metadata, up, down)
-            codes = (source << 3) | topk_slot
+            codes = (source << score_slot_bits(getattr(metadata, "top_k", 8))) | topk_slot
             self.codes = codes.to(up.torch.int16) if slot is None else snapshot(codes, "codes")
         else:
             self.codes = snapshot(codes[:rows], "codes")

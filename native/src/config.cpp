@@ -1064,10 +1064,12 @@ void validate_config(const ProxyConfig& config) {
                                  "with NVLink forwarding and local input staging");
     if (config.router_benchmark_metadata_enabled &&
         (!config.router_dynamic_routing_enabled || config.num_nodes != 2 ||
-         config.num_gpus_per_node != 8 || config.router_num_experts != 128 || config.router_top_k != 8 ||
+         config.num_gpus_per_node != 8 ||
+         (config.router_num_experts != 64 && config.router_num_experts != 128 && config.router_num_experts != 256) ||
+         (config.router_top_k != 4 && config.router_top_k != 8 && config.router_top_k != 16) ||
          config.num_tokens > 10000000)) {
         throw std::runtime_error("benchmark metadata exchange requires dynamic routing on two nodes of "
-                                 "eight GPUs, 128 experts, top-8 and at most 10000000 tokens");
+                                 "eight GPUs per node, 64/128/256 experts, top-4/8/16 and at most 10000000 tokens");
     }
     if (config.router_delayed_backward_enabled && !config.router_backward_dispatch_enabled)
         throw std::runtime_error("delayed backward requires backward dispatch");

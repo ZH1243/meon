@@ -36,8 +36,13 @@ class Proxy:
     def __init__(self, library, rank, device, tokens, shm_name, timeout, validate, core,
                  per_source_readback=False, metadata_barrier=False, batch_payload_copy=False,
                  nodes=1, node=0, d2h_after_local_staging=False, local_staging_after_d2h=False,
-                 receiver_kernel=False, receiver_overlap_exchange=False, weights=None, expert_slots=None):
-        self.experts_per_gpu = 128 // (nodes * 8)
+                 receiver_kernel=False, receiver_overlap_exchange=False, weights=None, expert_slots=None,
+                 num_experts=128, top_k=8):
+        extended = (num_experts, top_k) != (128, 8)
+        if num_experts not in (64, 128, 256) or top_k not in (4, 8, 16) or (extended and nodes != 2):
+            raise ValueError("unsupported metadata routing shape")
+        self.num_experts, self.top_k = num_experts, top_k
+        self.experts_per_gpu = num_experts // (nodes * 8)
         self.nodes = nodes
         self.tokens = tokens
         if expert_slots is not None and weights is None:
@@ -98,7 +103,18 @@ class Proxy:
             self.lib.rme2_device_weights.restype = C.c_int
         create = self.lib.rme2_create
         weight_addresses = ()
-        if weights is not None:
+        if extended:
+            create = getattr(self.lib, "rme2_create_with_geometry", None)
+            if create is None:
+                raise RuntimeError("custom routing requires rebuilding librouter_metadata_exchange2")
+            create.argtypes = [*self.lib.rme2_create.argtypes[:-1], C.c_int, C.c_int,
+                               C.c_void_p, C.c_void_p, C.c_void_p, C.POINTER(C.c_void_p)]
+            create.restype = C.c_int
+            buffers = (*(weights or (None, None)), expert_slots)
+            if any(w is not None and (w.numel() != tokens * top_k or not w.is_contiguous()) for w in buffers):
+                raise ValueError("routing buffers must contain tokens * top_k contiguous entries")
+            weight_addresses = (num_experts, top_k, *(w.data_ptr() if w is not None else None for w in buffers))
+        elif weights is not None:
             symbol = "rme2_create_with_score_slots" if expert_slots is not None else "rme2_create_weighted"
             create = getattr(self.lib, symbol, None)
             if create is None:
@@ -153,7 +169,7 @@ class Proxy:
     def _device_array(self, source, lookup, typestr, name):
         address, capacity = C.c_void_p(), C.c_int()
         self.check(lookup(self.handle, source, C.byref(address), C.byref(capacity)))
-        if not address.value or address.value % 4 or capacity.value != self.tokens * 8:
+        if not address.value or address.value % 4 or capacity.value != self.tokens * self.top_k:
             raise RuntimeError(f"invalid native GPU {name} buffer for source {source}")
         return DeviceIndexArray(self, address.value, capacity.value, typestr)
 
@@ -201,6 +217,9 @@ class Proxy:
         self.check(self.lib.rme2_staging_capture_end(self.handle))
 
     def submit(self, iteration, plan, stream, *, local_forwarding=()):
+        if self.nodes == 2 and (getattr(plan, "num_experts", 128), getattr(plan, "top_k", 8)) != (
+                self.num_experts, self.top_k):
+            raise ValueError("metadata plan and exchange routing shapes differ")
         route_pointers = ((plan.node_offsets.data_ptr(), plan.x3.data_ptr(), plan.x4.data_ptr())
                           if self.nodes == 2 else (None,) * 3)
         submit = self.lib.rme2_submit_with_local_forwarding if local_forwarding else self.lib.rme2_submit

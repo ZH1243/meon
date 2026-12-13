@@ -45,7 +45,7 @@ class DelayedBackwardTests(unittest.TestCase):
         import run_forward
 
         def run(mode):
-            ep = MagicMock(local_experts=8, token_dimension=4, intermediate_size=3, num_tokens=7, num_forward_calls=3,
+            ep = MagicMock(local_experts=8, num_experts=128, top_k=8, token_dimension=4, intermediate_size=3, num_tokens=7, num_forward_calls=3,
                            device=torch.device("cpu"), dtype=torch.float32)
             ep.forward_pass.return_value = (None, None)
             with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
@@ -443,6 +443,21 @@ class DelayedBackwardTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class CallerExampleTests(unittest.TestCase):
+    def test_routing_shapes_and_empty_odd_ranks(self):
+        from stack_routes import layer_route
+
+        for experts in (64, 128, 256):
+            for k in (4, 8, 16):
+                ep = SimpleNamespace(num_tokens=9, num_experts=experts, top_k=k, device="cpu")
+                for layer in range(3):
+                    ids, scores = layer_route(ep, 1 - layer, layer, True)
+                    self.assertEqual(ids.shape, (9, k))
+                    self.assertEqual(scores.shape, ids.shape)
+                    self.assertTrue((ids < experts).all() and (ids >= 0).all())
+                    self.assertTrue(((ids // (experts // 16)) % 2 == 0).all())
+                    self.assertTrue((ids.sort(dim=1).values.diff(dim=1) > 0).all())
+                    self.assertTrue((scores[:2, layer] == 0).all())
+
     def test_forward_sleep_only_between_consecutive_forwards(self):
         import run_forward3
         import run_meon3
@@ -457,7 +472,7 @@ class CallerExampleTests(unittest.TestCase):
                 args = [] if ms is None else [f"--forward-sleep-ms={ms}"]
                 with self.subTest(example=example.__name__, args=args):
                     events = []
-                    ep = MagicMock(local_experts=8, num_tokens=9, token_dimension=5, intermediate_size=3,
+                    ep = MagicMock(local_experts=8, num_experts=128, num_tokens=9, token_dimension=5, intermediate_size=3,
                                    top_k=8, dtype=torch.float32, device="cpu")
                     ep.__enter__.return_value = ep
 
@@ -517,7 +532,7 @@ class CallerExampleTests(unittest.TestCase):
         import run_forward
         import run_forward3 as example
 
-        ep = MagicMock(local_experts=128, num_tokens=9, token_dimension=5, intermediate_size=3,
+        ep = MagicMock(local_experts=128, num_experts=128, top_k=8, num_tokens=9, token_dimension=5, intermediate_size=3,
                        dtype=torch.float32, device="cpu")
         ep.__enter__.return_value = ep
         calls, references = [], []
@@ -558,10 +573,11 @@ class CallerExampleTests(unittest.TestCase):
         import run_meon2 as baseline
         import run_meon3 as example
 
-        def run(check, caller):
+        def run(check, caller, experts=128, k=8):
             torch.manual_seed(87)
-            ep = SimpleNamespace(local_experts=128, num_tokens=9, token_dimension=5, intermediate_size=3, top_k=8,
-                                 dtype=torch.float32, device="cpu")
+            # Simulate the whole expert bank in one CPU process.
+            ep = SimpleNamespace(local_experts=experts, num_experts=experts, num_tokens=9,
+                                 token_dimension=5, intermediate_size=3, top_k=k, dtype=torch.float32, device="cpu")
             parameters = baseline.make_parameters(ep, check)
             if caller:
                 buffers = example.allocate_buffers(ep, check)
@@ -612,6 +628,14 @@ class CallerExampleTests(unittest.TestCase):
             for check in (False, True):
                 with self.subTest(check=check):
                     torch.testing.assert_close(run(check, True), run(check, False), rtol=0, atol=0)
+            # Feed the same routes to the baseline schedule for the other
+            # shapes. Its independent dense checker still uses all results.
+            with patch.object(baseline, "layer_route", example.layer_route):
+                for experts, k in ((64, 16), (256, 4), (256, 16)):
+                    for check in (False, True):
+                        with self.subTest(experts=experts, k=k, check=check):
+                            actual = run(check, True, experts, k)
+                            torch.testing.assert_close(actual, run(check, False, experts, k), rtol=0, atol=0)
 
 
 @unittest.skipIf(torch is None, "requires PyTorch")

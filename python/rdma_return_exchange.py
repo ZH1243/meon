@@ -135,6 +135,7 @@ class ReturnExchange:
         self.check_enabled = options.check_return_token_results
         self.return_maps = None
         self.score_enabled = getattr(options, "score_returns", False)
+        self.score_columns = down.score_storage.scores.shape[-1] if self.score_enabled else 0
         self.score_bytes = down.score_storage.scores[0].numel() * 4 if self.score_enabled else 0
         self.received_scores = {}
         self.received = {}
@@ -169,6 +170,8 @@ class ReturnExchange:
                          os.environ.get("CUDA_VISIBLE_DEVICES")]
             if self.score_enabled:
                 signature.append("fp32_score_returns_v1")
+                if self.score_columns != 8:
+                    signature.append(self.score_columns)
             trace_startup(f"configuration exchange: waiting for {self.world} local ranks")
             self.wakeups = _CompletionWakeups(self.control)
             settings = self.control.gather("configuration", {
@@ -198,7 +201,7 @@ class ReturnExchange:
                     for source_node in nodes:
                         if self.score_enabled:
                             buf = ScoreReturnStorage(torch, self.outputs[0], 1, down.combine_rows,
-                                                     down.up.x_buffers[0].shape[1])
+                                                     down.up.x_buffers[0].shape[1], self.score_columns)
                             self.received[peer, source_node] = buf.payload.view_as(self.outputs[0])
                             self.received_scores[peer, source_node] = buf.scores[0]
                         else:

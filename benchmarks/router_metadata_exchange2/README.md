@@ -12,7 +12,9 @@ to both runtime launchers. Add `--weighted-contributions` on both hosts for
 normalized FP32 routing weights. The runtime reports exchange/staging and installation
 separately. [Runtime launch and weighted numerical check](../../docs/development.md#benchmark-metadata-backend)
 
-In weighted mode the embedding passes the original top-8 weight tensor and an
+Meon's two-node embedding supports 64, 128 or 256 global experts and K of 4, 8 or 16. The standalone exchange driver uses the original 128/top-8 shape. A different shape selects the additive `rme2_create_with_geometry` entry point. Agree on it across all ranks before exporting IPC or RDMA buffers. Expert records contain one normalized offset per local expert and a final end offset. Four or eight local experts use a 64-byte header. Sixteen use a 96-byte header. Each index, weight or slot array has capacity `T*K`. The directory follows the expert header width and ends with the original 64-byte x3/x4 header. For nondefault shapes, bits 8–15 of the expert record version specify the local expert count and bits 16–23 specify K. The original 128/top-8 wire format and all existing ABI 15 entry points remain unchanged.
+
+In the default weighted mode the embedding passes the original top-8 weight tensor and an
 expert-major output tensor to `rme2_create_weighted`. The final metadata kernel
 places each weight at its expert row's position. The expert record uses version 3
 and carries a 64-byte header, its live int32 indices, then the same number of
@@ -77,7 +79,7 @@ unused payload tails are untouched.
 
 When embedded in meon, the receiver can also copy this rank's own outgoing route.
 Extra blocks in the same launch write the node offsets, the valid x3 and x4
-prefixes for both nodes, and the full top-8 R into a process-local pinned buffer.
+prefixes for both nodes, and the full top-k R into a process-local pinned buffer.
 The CPU can read these arrays after a successful wait for the matching epoch.
 The optional ABI 15 entry point `rme2_benchmark_route_views` collects them with
 the 16 expert-list views in global-rank order and the remote same-index x3/x4.

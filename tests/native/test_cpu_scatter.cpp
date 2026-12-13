@@ -893,14 +893,15 @@ static void test_threaded_dynamic_reuse(bool reserve_at_startup, bool cuda, bool
     require(warmups == (reserve_at_startup ? 1u : 0u));
 }
 
-static void test_packed_score_codes() {
+static void test_packed_score_codes(uint8_t top_k) {
     // One mock expert GPU with 64 source buffers. Only sources 31 and 63
     // contribute. Two experts select the same compact row on each source.
     ProxyConfig c;
     c.mock_mode = c.router_routing_enabled = c.router_dynamic_routing_enabled = true;
     c.router_weighted_contributions_enabled = c.nvlink_forwarding_enabled = true;
     c.nvlink_forward_completion_notifications_enabled = true;
-    c.num_nodes = c.num_gpus_per_node = c.router_top_k = 8;
+    c.num_nodes = c.num_gpus_per_node = 8;
+    c.router_top_k = top_k;
     for (int node = 1; node < c.num_nodes; ++node) c.peers.push_back({node, "", 0});
     constexpr int sources = 64;
     c.router_num_experts = 2 * sources;
@@ -915,7 +916,8 @@ static void test_packed_score_codes() {
         pairs[2*s+1] = s%8;
         bases[s] = 0x1000 + s*0x100;
     }
-    uint8_t slots31[]{7,4}, slots63[]{1,7}, short_slot[]{2};
+    const auto last_slot = static_cast<uint8_t>(top_k - 1);
+    uint8_t slots31[]{last_slot, 0}, slots63[]{1, last_slot}, short_slot[]{2};
     const float weights[]{0.25f, 0.75f};
     alignas(16) std::array<uint8_t, 128> destination;
     destination.fill(0xa5);
@@ -929,15 +931,16 @@ static void test_packed_score_codes() {
         const bool shorter = epoch == 2, no_rows = epoch == 3, cancel = epoch == 4;
         const bool invalid_slot = epoch == 6;
         const unsigned routes = no_rows ? 0 : shorter ? 1 : 4;
-        slots31[1] = epoch % 2 ? 5 : 4;  // Consecutive equal-length routes differ.
-        if (invalid_slot) slots31[1] = 8;
+        slots31[1] = epoch % 2 ? top_k - 3 : top_k - 4;  // Consecutive equal-length routes differ.
+        if (invalid_slot) slots31[1] = top_k;
         std::vector<RouterExpertMetadata> tables(sources);
         for (int s = 0; s < sources; ++s) {
             auto& m = tables[s];
             m.source_node_rank = s/8;
             m.source_gpu_index = s%8;
             m.destination_node_rank = m.destination_gpu_index = m.first_global_expert = 0;
-            m.num_nodes = m.num_gpus_per_node = m.top_k = 8;
+            m.num_nodes = m.num_gpus_per_node = 8;
+            m.top_k = top_k;
             m.experts_per_gpu = 2;
             m.num_experts = c.router_num_experts;
             m.num_tokens = c.num_tokens;
@@ -993,8 +996,11 @@ static void test_packed_score_codes() {
             require(pub.n_groups_per_m_cluster == 2 && pub.table_rows == (shorter ? 2 : 4));
             require(pub.cpu_scatter_packed_rows == packed + routes && pub.cpu_scatter_copy_count == copies + 1);
             require(pub.cpu_scatter_copy_bytes == bytes + layout.total_bytes);
-            const uint16_t expected[]{255, 505, static_cast<uint16_t>(248 + slots31[1]), 511};
-            const uint16_t short_code = 506;  // source 63, slot 2
+            const auto code = [top_k](int source, int slot) {
+                return static_cast<uint16_t>(source * (top_k == 16 ? 16 : 8) + slot);
+            };
+            const uint16_t expected[]{code(31, last_slot), code(63, 1), code(31, slots31[1]), code(63, last_slot)};
+            const uint16_t short_code = code(63, 2);
             require(std::memcmp(destination.data() + layout.score_code_offset,
                                 shorter ? &short_code : expected, routes * sizeof(uint16_t)) == 0);
             require(std::equal(before.begin() + layout.total_bytes, before.end(),
@@ -1218,7 +1224,7 @@ int main(int argc, char** argv) {
     test_threaded_dynamic_reuse(true, cuda, true);
     test_down_wave_publication(cuda);
     if (!cuda) {
-        test_packed_score_codes();
+        for (auto top_k : {4, 8, 16}) test_packed_score_codes(top_k);
         test_async_scatter_lookup_retirement(false);
         test_async_scatter_lookup_retirement(true);
         test_down_wave_publication(false, true);

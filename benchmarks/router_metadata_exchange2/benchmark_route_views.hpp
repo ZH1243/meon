@@ -20,7 +20,7 @@ inline RdmaProxyBenchmarkLocalStaging local_staging_view(uint64_t epoch, int nod
 inline void collect_benchmark_route_views(uint64_t iteration, int tokens,
         const std::array<Installed, two::sources>& installed, const two::InstalledX3X4& remote,
         const receiver::SourceSnapshot& local, RdmaProxyBenchmarkSource* sources, int source_capacity,
-        RdmaProxyBenchmarkRouting* routing, RdmaProxyBenchmarkHostRoute* host_route, bool score_slots = false) {
+        RdmaProxyBenchmarkRouting* routing, RdmaProxyBenchmarkHostRoute* host_route, bool score_slots = false, int top_k = 8) {
     if (!sources || source_capacity < two::sources || !routing || routing->struct_size < sizeof(*routing) ||
         !host_route || host_route->struct_size < sizeof(*host_route))
         throw std::runtime_error("invalid benchmark route view outputs");
@@ -60,6 +60,6 @@ inline void collect_benchmark_route_views(uint64_t iteration, int tokens,
         }
     }
     *host_route = {sizeof(*host_route), two::nodes + 1, static_cast<uint64_t>(offsets[two::nodes]),
-                   static_cast<uint64_t>(tokens) * 8, offsets, local.x3, local.x4, local.r};
+                   static_cast<uint64_t>(tokens) * top_k, offsets, local.x3, local.x4, local.r};
 }
 } // namespace rme2

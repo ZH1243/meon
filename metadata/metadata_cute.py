@@ -1,7 +1,7 @@
 """Seven-kernel CuTe DSL routing metadata implementation for the two-node test.
 
-Contract: contiguous CUDA int32 R[T, 8], distinct expert IDs per row in [0,128).
-Topology: two nodes, eight GPUs/node, eight experts/GPU. All outputs match the
+Contract: contiguous CUDA int32 R[T, K], distinct expert IDs per row in [0,E).
+Topology: two nodes, eight GPUs/node, E/16 experts/GPU. All outputs match the
 CUDA C++ node-mask API, including stable ordering and the direct-input exception.
 This implementation uses bitmap ranks instead of CUB radix sorts. No QuACK
 checkout is needed. Compile/allocate once; launch repeatedly on the chosen stream.
@@ -27,11 +27,13 @@ def _splitmix64(value: cutlass.Uint64):
 class RouteGenerator:
     """GPU input generator; seed is a runtime scalar, not a JIT specialization.
 
-    Matches generate_r_kernel for 128 experts/top-k 8. A stride coprime to
-    128 is odd, so rounding an even candidate up replaces the GCD loop.
+    Matches generate_r_kernel. For power-of-two expert counts, rounding an
+    even stride up to the next odd number replaces the GCD loop.
     """
 
-    def __init__(self, node_rank=0, local_gpu_id=0):
+    def __init__(self, node_rank=0, local_gpu_id=0, num_experts=128, top_k=8):
+        self.num_experts = num_experts
+        self.top_k = top_k
         self.weight_salt = (node_rank << 32) ^ local_gpu_id ^ 0xD1B54A32D192ED03
 
     @cute.jit
@@ -49,22 +51,22 @@ class RouteGenerator:
         if token < r.shape[0]:
             first = _splitmix64(seed ^ cutlass.Uint64(token))
             second = _splitmix64(first)
-            start = cutlass.Int32(first % cutlass.Uint64(128))
-            stride = cutlass.Int32(second % cutlass.Uint64(127)) + 1
+            start = cutlass.Int32(first % cutlass.Uint64(self.num_experts))
+            stride = cutlass.Int32(second % cutlass.Uint64(self.num_experts - 1)) + 1
             if stride % 2 == 0:
                 stride += 1
-            for k in cutlass.range_constexpr(8):
-                r[token, k] = (start + k * stride) % 128
+            for k in cutlass.range_constexpr(self.top_k):
+                r[token, k] = (start + k * stride) % self.num_experts
             if cutlass.const_expr(weights is not None):
                 # Same draws and FP64 normalization as RouterRouting::generate_source_weights.
                 source_seed = _splitmix64(seed ^ cutlass.Uint64(self.weight_salt))
-                draws = cute.make_rmem_tensor((8,), cutlass.Int32)
+                draws = cute.make_rmem_tensor((self.top_k,), cutlass.Int32)
                 total = cutlass.Int32(0)
-                for k in cutlass.range_constexpr(8):
-                    bits = _splitmix64(source_seed ^ _splitmix64(cutlass.Uint64(token * 8 + k)))
+                for k in cutlass.range_constexpr(self.top_k):
+                    bits = _splitmix64(source_seed ^ _splitmix64(cutlass.Uint64(token * self.top_k + k)))
                     draws[k] = cutlass.Int32(bits >> 40) + 1
                     total += draws[k]
-                for k in cutlass.range_constexpr(8):
+                for k in cutlass.range_constexpr(self.top_k):
                     weights[token, k] = cutlass.Float32(cutlass.Float64(draws[k]) / cutlass.Float64(total))
 
 
@@ -112,7 +114,13 @@ def _bitmap_rank(bits: cute.Tensor, group: cutlass.Int32, thread: cutlass.Int32)
 
 
 class MetadataKernels:
-    def __init__(self, tokens, local_gpu_id, remote_output_node=-1):
+    def __init__(self, tokens, local_gpu_id, remote_output_node=-1, num_experts=128, top_k=8):
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.experts_per_node = num_experts // 2
+        self.experts_per_gpu = num_experts // 16
+        self.input_bins = num_experts + 2 * 256  # two 8-bit GPU masks
+        self.reordered_bins = self.experts_per_node + 8
         self.tokens = tokens
         self.chunks = (tokens + 255) // 256
         self.local_gpu_id = local_gpu_id
@@ -128,7 +136,7 @@ class MetadataKernels:
         self.count_input(r, masks, bits, counts).launch(
             grid=(self.chunks, 1, 1), block=(256, 1, 1), stream=stream)
         self.scan_input_chunks(counts, prefixes, input_totals).launch(
-            grid=(80, 1, 1), block=(256, 1, 1), stream=stream)
+            grid=(self.input_bins // 8, 1, 1), block=(256, 1, 1), stream=stream)
         self.build_input_offsets(input_totals, mask_offsets, expert_offsets, node_offsets).launch(
             grid=(1, 1, 1), block=(256, 1, 1), stream=stream)
         self.build_node_indices(masks, bits, prefixes, mask_offsets, x3, x4,
@@ -137,7 +145,7 @@ class MetadataKernels:
         self.count_reordered(r, x3, x4, node_offsets, reordered_bits, reordered_counts).launch(
             grid=(self.chunks, 2, 1), block=(256, 1, 1), stream=stream)
         self.scan_reordered(reordered_counts, reordered_prefixes).launch(
-            grid=(18, 1, 1), block=(256, 1, 1), stream=stream)
+            grid=(2 * self.reordered_bins // 8, 1, 1), block=(256, 1, 1), stream=stream)
         self.scatter_experts(r, x3, node_offsets, reordered_bits, reordered_prefixes,
                              expert_offsets, values, weights, expert_weights, expert_slots).launch(
             grid=(self.chunks, 2, 1), block=(256, 1, 1), stream=stream)
@@ -149,21 +157,21 @@ class MetadataKernels:
         chunk, _, _ = cute.arch.block_idx()
         smem = cutlass.utils.SmemAllocator()
         bitmap = smem.allocate_tensor(cutlass.Int32, cute.make_layout((4096,)))
-        histogram = smem.allocate_tensor(cutlass.Int32, cute.make_layout((128,)))
+        histogram = smem.allocate_tensor(cutlass.Int32, cute.make_layout((self.num_experts,)))
         for i in cutlass.range(thread, 4096, 256):
             bitmap[i] = 0
-        if thread < 128:
+        if thread < self.num_experts:
             histogram[thread] = 0
         cute.arch.sync_threads()
         token = chunk * 256 + thread
         mask0 = cutlass.Int32(0)
         mask1 = cutlass.Int32(0)
         if token < self.tokens:
-            for k in cutlass.range_constexpr(8):
+            for k in cutlass.range_constexpr(self.top_k):
                 expert = r[token, k]
                 cute.arch.atomic_add(histogram.iterator + expert, cutlass.Int32(1))
-                bit = cutlass.Int32(1) << ((self.local_gpu_id - (expert // 8) % 8 + 8) % 8)
-                if expert < 64:
+                bit = cutlass.Int32(1) << ((self.local_gpu_id - (expert // self.experts_per_gpu) % 8 + 8) % 8)
+                if expert < self.experts_per_node:
                     mask0 |= bit
                 else:
                     mask1 |= bit
@@ -177,18 +185,18 @@ class MetadataKernels:
         cute.arch.sync_threads()
         for i in cutlass.range(thread, 4096, 256):
             bits[chunk, i // 8, i % 8] = bitmap[i]
-        if thread < 128:
+        if thread < self.num_experts:
             counts[chunk, thread] = histogram[thread]
         for group in cutlass.range(thread, 512, 256):
             total = cutlass.Int32(0)
             for w in cutlass.range_constexpr(8):
                 total += cutlass.Int32(cute.arch.popc(cutlass.Uint32(bitmap[group * 8 + w])))
-            counts[chunk, 128 + group] = total
+            counts[chunk, self.num_experts + group] = total
 
     @cute.kernel
     def scan_input_chunks(self, counts: cute.Tensor, prefixes: cute.Tensor,
                           totals: cute.Tensor):
-        """One warp per bin: 80 CTAs cover all 640 expert/node-mask bins.
+        """One warp per expert or node-mask bin.
 
         Scan 32 chunks concurrently per step. Invalid lanes contribute zero
         but participate in every shuffle, including the final carry broadcast.
@@ -215,23 +223,23 @@ class MetadataKernels:
     @cute.kernel
     def build_input_offsets(self, totals: cute.Tensor, mask_offsets: cute.Tensor,
                             expert_offsets: cute.Tensor, node_offsets: cute.Tensor):
-        """Only scan 640 bin totals; chunk-prefix work is already complete."""
+        """Only scan bin totals; chunk-prefix work is already complete."""
         thread, _, _ = cute.arch.thread_idx()
         smem = cutlass.utils.SmemAllocator()
         sums = smem.allocate_tensor(cutlass.Int32, cute.make_layout((8,)))
         value = cutlass.Int32(0)
-        if thread < 128:
+        if thread < self.num_experts:
             value = totals[thread]
         prefix, _ = _block_scan(value, thread, sums)
         if thread == 0:
             expert_offsets[0] = 0
             node_offsets[0] = 0
-        if thread < 128:
+        if thread < self.num_experts:
             expert_offsets[thread + 1] = prefix
         node_base = cutlass.Int32(0)
         for node in cutlass.range_constexpr(2):
             mask = 255 - thread
-            value = totals[128 + node * 256 + mask]
+            value = totals[self.num_experts + node * 256 + mask]
             prefix, total = _block_scan(value, thread, sums)
             mask_offsets[node * 256 + mask] = node_base + prefix - value
             node_base += total
@@ -252,7 +260,7 @@ class MetadataKernels:
                 if mask != 0:
                     group = node * 256 + mask
                     rank = _bitmap_rank(bits[chunk, None, None], group, thread)
-                    dst = mask_offsets[group] + prefixes[chunk, 128 + group] + rank
+                    dst = mask_offsets[group] + prefixes[chunk, self.num_experts + group] + rank
                     x3[dst] = token
                     x4[dst] = cutlass.Uint8(mask)
                     if cutlass.const_expr(node == self.remote_output_node):
@@ -279,27 +287,27 @@ class MetadataKernels:
         thread, _, _ = cute.arch.thread_idx()
         chunk, node, _ = cute.arch.block_idx()
         smem = cutlass.utils.SmemAllocator()
-        bitmap = smem.allocate_tensor(cutlass.Int32, cute.make_layout((576,)))
-        for i in cutlass.range(thread, 576, 256):
+        bitmap = smem.allocate_tensor(cutlass.Int32, cute.make_layout((self.reordered_bins * 8,)))
+        for i in cutlass.range(thread, self.reordered_bins * 8, 256):
             bitmap[i] = 0
         cute.arch.sync_threads()
         position = node_offsets[node] + chunk * 256 + thread
         if position < node_offsets[node + 1]:
             token = x3[position]
             lane_bit = cutlass.Int32(cutlass.Uint32(1) << (thread % 32))
-            for k in cutlass.range_constexpr(8):
+            for k in cutlass.range_constexpr(self.top_k):
                 expert = r[token, k]
-                if expert // 64 == node:
-                    group = expert % 64
+                if expert // self.experts_per_node == node:
+                    group = expert % self.experts_per_node
                     cute.arch.atomic_or(bitmap.iterator + group * 8 + thread // 32, lane_bit)
             mask = cutlass.Int32(x4[position])
             for gpu in cutlass.range_constexpr(8):
                 if (mask & (1 << ((self.local_gpu_id - gpu + 8) % 8))) != 0:
-                    cute.arch.atomic_or(bitmap.iterator + (64 + gpu) * 8 + thread // 32, lane_bit)
+                    cute.arch.atomic_or(bitmap.iterator + (self.experts_per_node + gpu) * 8 + thread // 32, lane_bit)
         cute.arch.sync_threads()
-        for i in cutlass.range(thread, 576, 256):
+        for i in cutlass.range(thread, self.reordered_bins * 8, 256):
             bits[node, chunk, i // 8, i % 8] = bitmap[i]
-        if thread < 72:
+        if thread < self.reordered_bins:
             total = cutlass.Int32(0)
             for w in cutlass.range_constexpr(8):
                 total += cutlass.Int32(cute.arch.popc(cutlass.Uint32(bitmap[thread * 8 + w])))
@@ -309,10 +317,10 @@ class MetadataKernels:
     def scan_reordered(self, counts: cute.Tensor, prefixes: cute.Tensor):
         thread, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
-        # One warp per (node, expert/GPU) bin; 18 CTAs cover 144 bins.
+        # One warp per (node, expert/GPU) bin.
         group = block * 8 + thread // 32
-        node = group // 72
-        bin_id = group % 72
+        node = group // self.reordered_bins
+        bin_id = group % self.reordered_bins
         lane = thread % 32
         carry = cutlass.Int32(0)
         for first in cutlass.range(0, self.chunks, 32):
@@ -337,17 +345,17 @@ class MetadataKernels:
         absolute = node_offsets[node] + position
         if absolute < node_offsets[node + 1]:
             token = x3[absolute]
-            for k in cutlass.range_constexpr(8):
+            for k in cutlass.range_constexpr(self.top_k):
                 expert = r[token, k]
-                if expert // 64 == node:
-                    local_expert = expert % 64
-                    gpu = local_expert // 8
+                if expert // self.experts_per_node == node:
+                    local_expert = expert % self.experts_per_node
+                    gpu = local_expert // self.experts_per_gpu
                     rank = _bitmap_rank(bits[node, chunk, None, None], local_expert, thread)
                     dst = expert_offsets[expert] + prefixes[node, chunk, local_expert] + rank
                     index = position
                     if gpu != self.local_gpu_id:
-                        index = prefixes[node, chunk, 64 + gpu] + _bitmap_rank(
-                            bits[node, chunk, None, None], 64 + gpu, thread)
+                        index = prefixes[node, chunk, self.experts_per_node + gpu] + _bitmap_rank(
+                            bits[node, chunk, None, None], self.experts_per_node + gpu, thread)
                     values[dst] = index
                     if cutlass.const_expr(expert_slots is not None):
                         expert_slots[dst] = cutlass.Uint8(k)
@@ -516,17 +524,20 @@ class MetadataPlan:
     at least 5*T bytes on R's device, kept alive by the caller through all launches.
     With remote_output_node=0 or 1, kernel 4 also writes that node's compact slice
     there; the canonical outputs and seven-kernel sequence are preserved.
-    Optional weights=(original, packed) pairs FP32 [T,8] inputs with a disjoint
-    [T*8] output. Kernel 7 writes the original slot's weight for each expert row.
+    Optional weights=(original, packed) pairs FP32 [T,K] inputs with a disjoint
+    [T*K] output. Kernel 7 writes the original slot's weight for each expert row.
     """
 
     def __init__(self, r, local_gpu_id=0, *, rdma_x3_x4_payload=0, remote_output_node=-1,
-                 weights=None, expert_slots=None):
+                 weights=None, expert_slots=None, num_experts=128):
         import torch
 
         if (not r.is_cuda or r.dtype != torch.int32 or r.ndim != 2
-                or r.shape[1] != 8 or not r.is_contiguous()):
-            raise ValueError("R must be a contiguous CUDA int32 tensor of shape [T,8]")
+                or r.shape[1] not in (4, 8, 16) or not r.is_contiguous()):
+            raise ValueError("R must be a contiguous CUDA int32 tensor of shape [T,K] with K in (4, 8, 16)")
+        if num_experts not in (64, 128, 256):
+            raise ValueError("require 64, 128 or 256 experts")
+        self.num_experts, self.top_k = num_experts, r.shape[1]
         if not 1 <= r.shape[0] <= 10_000_000 or not 0 <= local_gpu_id < 8:
             raise ValueError("require 1 <= T <= 10000000 and 0 <= local_gpu_id < 8")
         if remote_output_node not in (-1, 0, 1) or bool(rdma_x3_x4_payload) != (remote_output_node >= 0):
@@ -535,39 +546,40 @@ class MetadataPlan:
             raise ValueError("RDMA payload must be a four-byte-aligned uint64 GPU address")
         routes = r.cpu()
         ordered = routes.sort(dim=1).values
-        if (ordered[:, 0] < 0).any() or (ordered[:, -1] >= 128).any():
-            raise ValueError("expert IDs must be in [0,128)")
+        if (ordered[:, 0] < 0).any() or (ordered[:, -1] >= num_experts).any():
+            raise ValueError(f"expert IDs must be in [0,{num_experts})")
         if (ordered[:, 1:] == ordered[:, :-1]).any():
-            raise ValueError("each token must select eight distinct experts")
+            raise ValueError("each token must select distinct experts")
         self.r = r
         self.local_gpu_id = local_gpu_id
         tokens = r.shape[0]
         chunks = (tokens + 255) // 256
+        kernels = MetadataKernels(tokens, local_gpu_id, remote_output_node, num_experts, self.top_k)
         # The exchange borrows these fixed addresses. The final scatter writes
         # exactly one expert-major weight alongside each live index.
         self.weights = weights
         if weights is not None:
             original, packed = weights
-            if (original.shape != r.shape or packed.shape != (tokens * 8,)
+            if (original.shape != r.shape or packed.shape != (tokens * self.top_k,)
                     or any(w.dtype != torch.float32 or w.device != r.device or not w.is_contiguous()
                            for w in weights)
-                    or abs(original.data_ptr() - packed.data_ptr()) < tokens * 8 * 4):
-                raise ValueError("weights require distinct contiguous CUDA FP32 [T,8] input and [T*8] output")
+                    or abs(original.data_ptr() - packed.data_ptr()) < tokens * self.top_k * 4):
+                raise ValueError("weights require distinct contiguous CUDA FP32 [T,K] input and [T*K] output")
 
         def allocate(shape, dtype=torch.int32):
             return torch.empty(shape, dtype=dtype, device=r.device)
 
-        if expert_slots is not None and (expert_slots.shape != (tokens * 8,) or expert_slots.device != r.device
+        if expert_slots is not None and (expert_slots.shape != (tokens * self.top_k,) or expert_slots.device != r.device
                                          or expert_slots.dtype != torch.uint8 or not expert_slots.is_contiguous()):
-            raise ValueError("expert slots require a contiguous CUDA uint8 [T*8] tensor")
+            raise ValueError("expert slots require a contiguous CUDA uint8 [T*K] tensor")
         self.slot_args = (from_dlpack(expert_slots),) if expert_slots is not None else ()
         self.buffers = (
             allocate((tokens, 2), torch.uint8), allocate((chunks, 512, 8)),
-            allocate((chunks, 640)), allocate((chunks, 640)), allocate((512,)),
-            allocate((129,)), allocate((tokens * 2,)), allocate((tokens * 2,), torch.uint8),
-            allocate((3,)), allocate((2, chunks, 72, 8)), allocate((2, chunks, 72)),
-            allocate((2, chunks, 72)), allocate((tokens * 8,)),
-            allocate((640,)),  # Bin totals between the two input-scan kernels.
+            allocate((chunks, kernels.input_bins)), allocate((chunks, kernels.input_bins)), allocate((512,)),
+            allocate((num_experts + 1,)), allocate((tokens * 2,)), allocate((tokens * 2,), torch.uint8),
+            allocate((3,)), allocate((2, chunks, kernels.reordered_bins, 8)), allocate((2, chunks, kernels.reordered_bins)),
+            allocate((2, chunks, kernels.reordered_bins)), allocate((tokens * self.top_k,)),
+            allocate((kernels.input_bins,)),  # Bin totals between the two input-scan kernels.
         )
         self.expert_offsets = self.buffers[5]
         self.x3, self.x4, self.node_offsets = self.buffers[6:9]
@@ -578,8 +590,7 @@ class MetadataPlan:
                               cutlass.Uint64(rdma_x3_x4_payload))
             self.arguments += tuple(from_dlpack(w) for w in weights) if weights is not None else (None, None)
             stream = cuda.CUstream(torch.cuda.current_stream(r.device).cuda_stream)
-            self.compiled = cute.compile(MetadataKernels(tokens, local_gpu_id, remote_output_node),
-                                         *self.arguments, stream, *self.slot_args)
+            self.compiled = cute.compile(kernels, *self.arguments, stream, *self.slot_args)
 
     def launch(self, stream=None):
         import torch
@@ -598,5 +609,5 @@ class MetadataPlan:
 
         torch.cuda.synchronize(self.r.device)
         check_node_mask_result(self.r, self.expert_token_indices, self.expert_offsets,
-                               self.x3, self.x4, self.node_offsets, 128, 8, 8,
+                               self.x3, self.x4, self.node_offsets, self.num_experts, self.num_experts // 16, 8,
                                self.local_gpu_id)

@@ -24,6 +24,60 @@ except ImportError:
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_persistent_profile_budget_and_statistics_options(self):
+        env = dict(RANK="0", LOCAL_RANK="0", GROUP_RANK="0", LOCAL_WORLD_SIZE="8", WORLD_SIZE="16")
+        with patch.dict(os.environ, env):
+            for backward in (False, True):
+                args, native, _ = resolve_config(["--num_iterations=42", "--num_forward_calls=2"],
+                                                 {"num_forward_calls": 8}, enable_backward=backward, persistent=True)
+                self.assertEqual(args.statistics_mode, "disabled")
+                self.assertIn("--statistics_mode=disabled", native)
+                self.assertIn("--persistent_return_group_columns=512", native)
+                self.assertEqual([v for v in native if v.startswith(("--num_forward_calls=", "--num_iterations="))],
+                                 ["--num_iterations=0"])
+            for persistent in (False, True):
+                for mode in ("disabled", "bounded", "full"):
+                    args, native, _ = resolve_config(None, {}, persistent=persistent, statistics_mode=mode,
+                                                     statistics_capacity=7)
+                    self.assertEqual(args.statistics_mode, mode)
+                    self.assertIn(f"--statistics_mode={mode}", native)
+                    self.assertIn("--statistics_capacity=7", native)
+                    if not persistent:
+                        self.assertIn("--num_iterations=5", native)
+            for key, value in (("persistent", 1), ("statistics_mode", "rolling"), ("statistics_mode", False),
+                               ("statistics_capacity", True), ("statistics_capacity", 0), ("statistics_capacity", -1),
+                               ("statistics_capacity", 1.5), ("statistics_capacity", 2**64)):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    meon.initialize_proxy(**{key: value})
+
+    @unittest.skipUnless(os.environ.get("MEON_TEST_PROXY_LIBRARY"), "set MEON_TEST_PROXY_LIBRARY to a mock build")
+    def test_native_persistent_ceiling_from_effective_hopper_geometry(self):
+        import rdma_proxy_worker as worker
+
+        lib = worker.load_proxy_library(Path(os.environ["MEON_TEST_PROXY_LIBRARY"]).resolve())
+        for world, rank in ((8, 7), (16, 0), (16, 15)):
+            env = dict(RANK=str(rank), LOCAL_RANK=str(rank % 8), GROUP_RANK=str(rank // 8),
+                       LOCAL_WORLD_SIZE="8", WORLD_SIZE=str(world))
+            for backward in (False, True):
+                for width, tile, swizzle, groups in ((7168, 128, 4, 14), (1024, 128, 4, 2),
+                                                     (1024, 64, 4, 4), (512, 128, 8, 1), (1152, 128, 4, 3)):
+                    with self.subTest(world=world, rank=rank, backward=backward, groups=groups), patch.dict(os.environ, env):
+                        options = dict(cpu_affinity="none", num_iterations=2, token_dimension=width,
+                                       down_tile_n=tile, down_max_swizzle_size=swizzle)
+                        _, native, _ = resolve_config(None, options, enable_backward=backward, persistent=True)
+                        handle = lib.rdma_proxy_create(len(native), worker.encode_proxy_argv(native))
+                        self.assertTrue(handle, worker.proxy_last_error(lib))
+                        try:
+                            budget = ctypes.c_uint64()
+                            self.assertEqual(lib.rdma_proxy_get_num_iterations(handle, ctypes.byref(budget)), 0)
+                            limit, stride = (1 << 30) - 1, groups * (2 if backward else 1)
+                            self.assertLess(budget.value * stride, limit)
+                            self.assertGreaterEqual((budget.value + 1) * stride, limit)
+                            if width == 7168:
+                                self.assertEqual(budget.value, 38347922 if backward else 76695844)
+                        finally:
+                            lib.rdma_proxy_destroy(handle)
+
     @unittest.skipUnless(os.environ.get("MEON_TEST_PROXY_LIBRARY"), "set MEON_TEST_PROXY_LIBRARY to a mock build")
     def test_routing_shape_from_profile_through_native_proxy(self):
         import rdma_proxy_worker as worker
@@ -407,7 +461,7 @@ class SessionTests(unittest.TestCase):
             result = None
             forwards, pending = 0, set()
             try:
-                while forwards < self.ep.num_iterations or pending:
+                while self.ep.persistent or forwards < self.ep.num_iterations or pending:
                     call = yield result
                     if call is self.ep.close_request:
                         return
@@ -701,6 +755,24 @@ class SessionTests(unittest.TestCase):
         torch.testing.assert_close(output, self.x + 1)
         torch.testing.assert_close(ctx.saved_h, self.x)
         self.ep.backward_pass(self.x, ctx)
+        self.assertEqual(self.closed, [True])
+
+    def test_persistent_autograd_at_the_forward_ceiling(self):
+        self.ep.close()
+        self.start_session(persistent=True)
+        self.assertEqual((self.ep.statistics_mode, self.ep.statistics_capacity), ("disabled", 1024))
+        x = self.x.requires_grad_()
+        for _ in range(2):
+            x = self.ep.moe(x, self.ids, self.s, self.w1, self.w2)
+        with self.assertRaisesRegex(ValueError, "budget exhausted"):
+            self.ep.moe(x, self.ids, self.s, self.w1, self.w2)
+        self.assertEqual(sorted(self.ep._contexts), [0, 1])
+        x.sum().backward()
+        torch.testing.assert_close(self.x.grad, torch.ones_like(self.x))
+        self.assertFalse(self.closed)
+        with self.assertRaisesRegex(RuntimeError, "budget exhausted.*closed"):
+            self.ep.backward_pass(None, None)
+        self.ep.close()
         self.assertEqual(self.closed, [True])
 
     def test_autograd_and_final_gradient_ownership(self):

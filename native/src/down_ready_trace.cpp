@@ -21,7 +21,7 @@ DownReadyTrace::~DownReadyTrace() {
     }
 }
 
-uintptr_t DownReadyTrace::configure(int device, int groups, int timeout_ms, bool mock) {
+uintptr_t DownReadyTrace::configure(int device, int groups, int timeout_ms, bool mock, bool collect_statistics) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (host_ || groups <= 0 || timeout_ms <= 0)
         throw std::runtime_error("down-ready trace requires one configuration and positive groups/timeout");
@@ -51,7 +51,8 @@ uintptr_t DownReadyTrace::configure(int device, int groups, int timeout_ms, bool
     device_ = device;
     groups_ = groups;
     timeout_ms_ = timeout_ms;
-    observations_.reserve(groups);
+    collect_statistics_ = collect_statistics;
+    if (collect_statistics_) observations_.reserve(groups);
     __atomic_store_n(host_, 0, __ATOMIC_RELEASE);
     return reinterpret_cast<uintptr_t>(device_pointer);
 }
@@ -80,8 +81,9 @@ void DownReadyTrace::poll() {
     if (ready < previous_ || ready > groups_)
         throw std::runtime_error("invalid down-ready prefix");
     if (ready > previous_) {
-        observations_.emplace_back(
-            ready, std::chrono::duration<double, std::micro>(now - start_).count());
+        if (collect_statistics_)
+            observations_.emplace_back(
+                ready, std::chrono::duration<double, std::micro>(now - start_).count());
         previous_ = ready;
     }
     const bool returned = !returns_ || returns_->poll(ready);

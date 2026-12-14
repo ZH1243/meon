@@ -71,14 +71,15 @@ def check_activation_gradient(torch, up, down, dh, weighted_a, *, batches=None):
 
 
 def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call, *, restore_maps=None,
-                         prepared_rows=None):
+                         prepared_rows=None, collect_statistics=True):
     if prepared_rows is None:
         native_rows = ctypes.c_uint64()
         native_call("prepare_backward", iteration, ctypes.byref(native_rows))
         prepared_rows = native_rows.value
     if rows != prepared_rows:
         raise RuntimeError(f"backward descriptor count mismatch: QuACK={rows}, proxy={prepared_rows}")
-    start = time.perf_counter_ns()
+    if collect_statistics:
+        start = time.perf_counter_ns()
     transport = coordinator.submit(native_call, "run_backward_payload", iteration)
     try:
         if launch is not None:
@@ -91,10 +92,12 @@ def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_ca
             transport.result()
         finally:
             stream.synchronize()
-    return (time.perf_counter_ns() - start) / 1e6
+    if collect_statistics:
+        return (time.perf_counter_ns() - start) / 1e6
 
 
 class BackwardActivation:
+    collect_statistics = True
     packed_x_storage = None
     saved_forward_pool = None
 
@@ -103,6 +106,7 @@ class BackwardActivation:
 
         self.torch = torch
         self.metadata = metadata
+        self.collect_statistics = getattr(metadata, "collect_statistics", True)
         self.up = up
         self.send = metadata.staging.source
         self.mod = dgated_mod("swiglu", has_scale=up.weight_storage is not None, has_reduce=outputs is not None)
@@ -123,11 +127,13 @@ class BackwardActivation:
         outputs = getattr(self, "_initial_outputs", None)
         if self.weight_grads is None:
             self.weight_grads = WeightGradients(self.torch, self.up.weights, down.weights,
-                                                outputs[1:3] if outputs is not None else None)
+                                                outputs[1:3] if outputs is not None else None,
+                                                collect_statistics=self.collect_statistics)
         if self.input_grad is None:
             self.input_grad = InputGradient(self.torch, self.up.weights, self.send,
                                             outputs[0] if outputs is not None else None,
                                             use_forward_w1=self.dx_use_forward_w1,
+                                            collect_statistics=self.collect_statistics,
                                             allocate_output=outputs is None)
         self._initial_outputs = None
 
@@ -279,7 +285,8 @@ class BackwardActivation:
                 restore_maps = partial(down.intra_node_combine.restore_return_maps, saved.return_maps)
             # Only a completed dispatch releases the registered send buffer for restoration.
             elapsed_ms = _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call,
-                                              restore_maps=restore_maps, prepared_rows=prepared_rows)
+                                              restore_maps=restore_maps, prepared_rows=prepared_rows,
+                                              collect_statistics=self.collect_statistics)
             try:
                 if grad_output is not None:
                     self.input_grad.output, self.weight_grads.dw1, self.weight_grads.dw2, ds = outputs
@@ -320,4 +327,5 @@ class BackwardActivation:
             else:
                 # iteration_done retired peer reads, including compact-buffer checks.
                 down.finish_iteration()
-            return (elapsed_ms, *self.weight_grads.elapsed_ms(), *dx_times)
+            if self.collect_statistics:
+                return (elapsed_ms, *self.weight_grads.elapsed_ms(), *dx_times)

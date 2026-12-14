@@ -25,6 +25,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace rdma_proxy {
@@ -246,6 +247,7 @@ private:
     };
 
     struct ForwardingIterationStats {
+        uint64_t iteration{UINT64_MAX};
         std::size_t batch_count{0};
         std::size_t bandwidth_sample_count{0};
         std::size_t total_bytes{0};
@@ -539,6 +541,21 @@ private:
     void forwarding_ready_loop();
     void record_out_of_order_forwarding_arrival(std::size_t peer_index, std::size_t chunk_index);
     void wait_for_forwarding_iteration(uint64_t iteration);
+    // All accesses to a live forwarding record hold forwarding_mutex_.
+    ForwardingIterationStats& forwarding_stats(uint64_t iteration);
+    void record_forwarding_batch(uint64_t iteration, std::size_t bytes, std::size_t padding,
+                                 double seconds, bool count_batch = true);
+    void record_availability(std::chrono::steady_clock::time_point start);
+    std::chrono::steady_clock::time_point statistics_time() const {
+        return config_.collect_statistics() ? std::chrono::steady_clock::now() :
+                                              std::chrono::steady_clock::time_point{};
+    }
+    template<class T>
+    void append_statistic(std::deque<T>& records, T record) {
+        if (config_.statistics_mode == StatisticsMode::Bounded && records.size() == config_.statistics_capacity)
+            records.pop_front();
+        records.push_back(std::move(record));
+    }
     void set_forwarding_error(const std::string& error);
     void check_forwarding_error() const;
     std::size_t verify_immediates(
@@ -687,9 +704,10 @@ private:
     std::chrono::steady_clock::time_point return_batch_wait_start_;
     std::mutex nvlink_forward_notification_log_mutex_;
     std::deque<std::string> nvlink_forward_notification_log_queue_;
-    std::vector<double> rdma_iteration_bandwidth_gbps_;
-    std::vector<std::string> metadata_exchange_reports_;
-    std::vector<std::string> rdma_bandwidth_reports_;
+    std::deque<double> rdma_iteration_bandwidth_gbps_;
+    std::deque<std::string> metadata_exchange_reports_;
+    std::deque<std::string> rdma_bandwidth_reports_;
+    std::string rdma_bandwidth_summary_;
     enum class PayloadState { Pending, ReadyForDone, ForwardDone, SavedRouteActive, BackwardVoting,
                               BackwardPrepared, BackwardDone, BackwardReturnsActive, BackwardReturnsDone, Failed };
     PayloadState payload_state_{PayloadState::Pending};

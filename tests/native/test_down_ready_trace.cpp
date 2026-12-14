@@ -17,7 +17,7 @@ template <typename F> void rejects(F action) {
     require(failed);
 }
 
-void gated_returns() {
+void gated_returns(bool collect_statistics) {
     std::array<unsigned char, 8> src{1, 2, 3, 4, 5, 6, 7, 8}, dst{};
     int64_t rows = 1;
     RdmaProxyReturnCopy copy{reinterpret_cast<uintptr_t>(src.data()),
@@ -25,7 +25,7 @@ void gated_returns() {
     int allowed = 0;
     std::vector<std::pair<uint64_t, int>> starts, completed;
     DownReadyTrace trace;
-    auto* flag = reinterpret_cast<int32_t*>(trace.configure(0, 2, 1000, true));
+    auto* flag = reinterpret_cast<int32_t*>(trace.configure(0, 2, 1000, true, collect_statistics));
     trace.configure_returns(
         &copy, 1, &rows, 1, 8, 4, 1, 1, true, 0, 1,
         [&](uint64_t iteration, int group) { completed.emplace_back(iteration, group); },
@@ -57,7 +57,7 @@ void gated_returns() {
         trace.poll();
         require(completed == std::vector<std::pair<uint64_t, int>>{{iteration, 0}, {iteration, 1}});
         require(trace.read(iteration, observations) && src == dst);
-        require(observations.size() == 1 && observations[0].first == 2);
+        require(collect_statistics ? observations.size() == 1 && observations[0].first == 2 : observations.empty());
     }
     trace.reset(11);
     trace.arm_returns(11);
@@ -92,7 +92,8 @@ void gated_returns() {
 
 int main() {
     try {
-        gated_returns();
+        gated_returns(true);
+        gated_returns(false);
         DownReadyTrace trace;
         auto* flag = reinterpret_cast<int32_t*>(trace.configure(0, 4, 1000, true));
         std::vector<std::pair<int32_t, double>> observations;

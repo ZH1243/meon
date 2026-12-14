@@ -10,6 +10,8 @@ The three-layer example shares one proxy across all six forward and backward cal
 
 Training frameworks can pass `caller_allocated_outputs=True` to `initialize_proxy` and supply reusable tensors through `out=` on the explicit APIs. The three-layer examples share two dense buffers across calls and steps. [Ownership and layouts](docs/python-library.md#caller-allocated-outputs) · [Forward only](examples/run_forward3.py) · [Training with immediate SGD](examples/run_meon3.py) · [Paired H800 checks](docs/python-library.md#compare-caller-allocated-outputs-on-h800)
 
+If the step count is unknown, open a [persistent session](docs/python-library.md#persistent-sessions) with `initialize_proxy(persistent=True)`. Close it collectively after the optimizer finishes submitting work. Internal statistics default to disabled. A rolling window and full history are optional. [Forward v4](examples/run_forward4.py) · [Training v4](examples/run_meon4.py) · [Compare v3 and v4 on H800](docs/python-library.md#compare-persistent-and-finite-sessions-on-h800)
+
 ## First run on a Mac or Linux CPU
 
 From this checkout, with CMake 3.18+ and a C++17 compiler:

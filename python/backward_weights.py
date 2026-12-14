@@ -2,21 +2,22 @@
 
 
 class WeightGradients:
-    def __init__(self, torch, w1, w2, outputs=None):
+    def __init__(self, torch, w1, w2, outputs=None, *, collect_statistics=True):
         from quack.gemm_interface import gemm
 
         self.gemm = gemm
         self.nvtx = torch.cuda.nvtx
         self.dw1, self.dw2 = outputs if outputs is not None else (torch.empty_like(w1), torch.empty_like(w2))
-        self.start = torch.cuda.Event(enable_timing=True)
-        self.down_done = torch.cuda.Event(enable_timing=True)
-        self.up_done = torch.cuda.Event(enable_timing=True)
+        self.start = torch.cuda.Event(enable_timing=True) if collect_statistics else None
+        self.down_done = torch.cuda.Event(enable_timing=True) if collect_statistics else None
+        self.up_done = torch.cuda.Event(enable_timing=True) if collect_statistics else None
 
     def launch(self, up, down, packed_x, dh, weighted_a):
         """Run on the current compute stream after dispatch and activation backward have joined."""
         # Rows of the forward down GEMM become the reduction dimension of both GEMMs.
         offsets = down.inputs.cu_seqlens_m if down.routes else None
-        self.start.record()
+        if self.start is not None:
+            self.start.record()
         with self.nvtx.range("meon/backward/down_weight_grad"):
             if offsets is not None:
                 indices = up.pooled_a_idx[:down.routes]
@@ -25,7 +26,8 @@ class WeightGradients:
                           A_idx=indices, tuned=False)
             else:
                 self.dw2.zero_()
-        self.down_done.record()
+        if self.down_done is not None:
+            self.down_done.record()
         with self.nvtx.range("meon/backward/up_weight_grad"):
             if offsets is not None:
                 # dH interleaves gate/up pairs. W1 stores all gates followed by all up channels.
@@ -33,7 +35,8 @@ class WeightGradients:
                           concat_layout=("out",), tuned=False)
             else:
                 self.dw1.zero_()
-        self.up_done.record()
+        if self.up_done is not None:
+            self.up_done.record()
 
     def elapsed_ms(self):
         return self.start.elapsed_time(self.down_done), self.down_done.elapsed_time(self.up_done)

@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "protocol.hpp"
 
 #include <cassert>
 #include <fstream>
@@ -16,6 +17,29 @@ int main(int argc, char** argv) {
     assert(config.num_gpus_per_node == 8);
     assert(config.num_tokens == 5000);
     assert(config.token_dimension == 128);
+    assert(config.statistics_mode == rdma_proxy::StatisticsMode::Full && config.statistics_capacity == 1024);
+    {
+        const char* args[] = {"proxy", "--config", argv[1], "--num_iterations=0",
+                              "--persistent_return_group_columns=512", "--statistics_mode=bounded",
+                              "--statistics_capacity=3", "--token_dimension=7168", "--num_forward_calls=1"};
+        const auto json_width = rdma_proxy::load_config(7, const_cast<char**>(args));
+        assert(json_width.num_iterations == rdma_proxy::kReturnSequenceLimit - 1);
+        assert(json_width.statistics_mode == rdma_proxy::StatisticsMode::Bounded);
+        assert(json_width.statistics_capacity == 3);
+        assert(rdma_proxy::load_config(9, const_cast<char**>(args)).num_iterations == 76695844);
+        args[7] = "--token_dimension=1152";  // Nine tiles in three groups.
+        assert(rdma_proxy::load_config(9, const_cast<char**>(args)).num_iterations ==
+               (rdma_proxy::kReturnSequenceLimit - 1) / 3);
+        for (const char* invalid : {"--statistics_capacity=0", "--statistics_capacity=-1",
+                                    "--statistics_mode=unknown", "--persistent_return_group_columns=0",
+                                    "--token_dimension=1099511627776"}) {
+            args[7] = invalid;
+            bool rejected = false;
+            try { rdma_proxy::load_config(8, const_cast<char**>(args)); }
+            catch (const std::runtime_error&) { rejected = true; }
+            assert(rejected);
+        }
+    }
     assert(config.tokens_per_chunk == 32);
     assert(config.num_qps_per_peer == 10);
     assert(config.rdma_device_name2.empty());

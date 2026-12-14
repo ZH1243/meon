@@ -383,9 +383,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 test.assertEqual(concurrent_compute, compute)
                 test.assertEqual(weighted, weighted_routes)
 
-            def agree_backward_mode(self, enabled):
+            def agree_backward_mode(self, enabled, *, persistent=False):
                 test.assertNotIn(("init",), events)
                 test.assertIs(enabled, backward)
+                test.assertEqual(persistent, bool(proxy and proxy.persistent))
                 events.append(("mode", enabled))
 
             def connect(self, peer_reuse):
@@ -662,12 +663,14 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     # in their mock argument histories.
                     controller.run = lambda *a, **kw: BackwardActivation.run(controller, *a, **kw)
                     controller.torch = torch
+                    controller.collect_statistics = proxy.statistics_mode != "disabled"
                     torch.index_select = proxy._torch.index_select
                     controller.score_partials = proxy._torch.empty(2, 1)
                     controller.bind.return_value = (0, None)
                     stage = InputGradient.__new__(InputGradient)
                     stage.torch, stage.weights = torch, None
-                    stage.start, stage.gemm_done = Mock(), Mock()
+                    stage.start = Mock() if controller.collect_statistics else None
+                    stage.gemm_done = Mock()
                     controller.input_grad = stage
                     def weights(*args):
                         controller.weight_grads.dw1.fill_(11)
@@ -850,7 +853,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     up_gemm_bind_thread=up_gemm_bind_thread,
                     up_gemm_workspace_capacity_factor=up_gemm_workspace_capacity_factor)
                 if training_driver:
-                    training = proxy or Mock(close_request=object(), enable_backward=backward,
+                    training = proxy or Mock(close_request=object(), enable_backward=backward, persistent=False,
+                                             _legacy_statistics=True, statistics_mode="full",
                                              caller_allocated_outputs=False)
                     training.bind_runtime.return_value = ("warm-w1", "warm-w2")
                     with contextlib.closing(worker.proxy_iterations(
@@ -1134,7 +1138,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertEqual(ballots, [])
 
     def run_forward_session(self, scenario, *, defer=True, wait_clear=None, backward=False, native=True,
-                            caller_allocated_outputs=False, **kwargs):
+                            caller_allocated_outputs=False, persistent=False, statistics_mode=None,
+                            statistics_capacity=1024, **kwargs):
         """Use real admission, staging and owned CPU tensors with the worker's mock transports."""
         try:
             import torch
@@ -1142,7 +1147,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             self.skipTest("requires PyTorch")
         from meon import Proxy
 
-        ep = Proxy(torch, 0, None, enable_backward=backward, caller_allocated_outputs=caller_allocated_outputs)
+        ep = Proxy(torch, 0, None, enable_backward=backward, caller_allocated_outputs=caller_allocated_outputs,
+                   persistent=persistent, statistics_mode=statistics_mode, statistics_capacity=statistics_capacity)
         ep.device = torch.device("cpu")
         bind = ep.bind_runtime
 
@@ -1196,6 +1202,196 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 down_factory=lambda events: self.down_factory(events, wait_clear=wait_clear),
                 training_driver=drive, proxy=ep, native_training_control=native, combine_per_group=True, backward=backward,
                 prebind_combine_output=True, defer_completion=defer, **kwargs)
+
+    def test_persistent_exhaustion_preserves_reverse_backward_and_votes_close_once(self):
+        from meon.control import CLOSE
+
+        # The native test double supplies a three-call ceiling, including an
+        # empty middle route. Both topologies use the production worker loop.
+        for world, backward, native, deferred in itertools.product((8, 16), (False, True), (False, True), (False, True)):
+            def scenario(ep, forward, events):
+                self.assertEqual(ep.num_forward_calls, 3)
+                output, gradients = ep._torch.empty(2, 4), ep._allocate_gradients() if backward else None
+                saved = []
+                with ep:
+                    for i in range(3):
+                        returned = forward(i, out=output)
+                        if backward:
+                            returned, ctx = returned
+                            saved.append(ctx)
+                        self.assertIs(returned, output)
+                    if backward:
+                        with self.assertRaisesRegex(ValueError, "budget exhausted"):
+                            forward(3, out=output)
+                        self.assertEqual(list(ep._contexts), [0, 1, 2])
+                        for ctx in reversed(saved):
+                            self.assertIs(ep.backward_pass(output, ctx, out=gradients), gradients)
+                        self.assertEqual([e[1] for e in events if e[0] == "gradient-dispatch"], [2, 1, 0])
+                    self.assertIsNotNone(ep._engine)
+                    self.assertEqual(ep._pending_completion is not None, deferred)
+                    self.assertNotIn(("shutdown",), events)
+                    with self.assertRaisesRegex(RuntimeError, "budget exhausted.*closed"):
+                        if world == 8:
+                            forward(3, out=output)
+                        else:
+                            ep.backward_pass(output, saved[0] if saved else None)
+                    self.assertIsNone(ep._engine)
+                    self.assertTrue(all(ctx._saved is None for ctx in saved))
+                ep.close()
+                self.assertNotIn(("stage", 3), events)
+                self.assertEqual([e[1] for e in events if e[0] == "retire"], [0, 1, 2])
+                if native:
+                    votes = [e for e in events if e[0] == "call-vote"]
+                    self.assertEqual(len(votes), 8 if backward else 4)
+                    self.assertEqual(votes[-1][1:3], (CLOSE, 6 if backward else 3))
+                self.assertNotIn(("finish",), events)
+                for event in (("shutdown",), ("close", True), ("destroy",)):
+                    self.assertEqual(events.count(event), 1)
+
+            with self.subTest(world=world, backward=backward, native=native, deferred=deferred):
+                self.run_forward_session(scenario, backward=backward, native=native, world_size=world,
+                                         persistent=True, caller_allocated_outputs=True, defer=deferred)
+
+    def test_persistent_close_joins_final_deferred_work_and_reports_late_failure(self):
+        for backward, failure in itertools.product((False, True), repeat=2):
+            entered, updated = threading.Event(), threading.Event()
+
+            def hold(phase, generation):
+                if phase == "iteration-done" and generation == 2:
+                    entered.set()
+                    self.assertTrue(updated.wait(5), "final call blocked before caller work")
+                    if failure:
+                        raise RuntimeError("late retirement failure")
+
+            def scenario(ep, forward, events):
+                forward(0, save_for_backward=False)
+                forward(1, save_for_backward=False)
+                result = forward(2)
+                if backward:
+                    output, ctx = result
+                    slot = ctx._saved.slot
+                    grads = ep.backward_pass(output, ctx)
+                    self.assertTrue(slot.in_use)
+                    self.assertTrue((grads[1] == 11).all())
+                    grads[1].zero_()  # The caller can use the final gradients before retirement.
+                self.assertTrue(entered.wait(5))
+                self.assertNotIn(("shutdown",), events)
+                updated.set()
+                if failure:
+                    direction = "backward" if backward else "forward"
+                    with self.assertRaisesRegex(RuntimeError, f"{direction} 2.*late retirement failure"):
+                        ep.close()
+                else:
+                    ep.close()
+                if backward:
+                    self.assertFalse(slot.in_use)
+                ep.close()
+                self.assertEqual(events.count(("destroy",)), 1)
+                self.assertIn(("close", not failure), events)
+                self.assertNotIn(("finish",), events)
+
+            with self.subTest(backward=backward, failure=failure):
+                try:
+                    self.run_forward_session(scenario, backward=backward, persistent=True, on_phase=hold)
+                finally:
+                    updated.set()
+
+    def test_persistent_early_close_discards_contexts_and_releases_once(self):
+        for calls in (0, 1):
+            def scenario(ep, forward, events):
+                with ep:
+                    if calls:
+                        _, ctx = forward(0)
+                        slot = ctx._saved.slot
+                        self.assertTrue(slot.in_use)
+                if calls:
+                    self.assertFalse(slot.in_use)
+                ep.close()
+                for event in (("shutdown",), ("close", True), ("destroy",)):
+                    self.assertEqual(events.count(event), 1)
+                self.assertNotIn(("finish",), events)
+
+            self.run_forward_session(scenario, backward=True, persistent=True)
+
+    def test_persistent_statistics_retention_and_nvtx_are_independent(self):
+        for mode, ids in ((None, []), ("disabled", []), ("bounded", [1, 2]), ("full", [0, 1, 2])):
+            def scenario(ep, forward, events):
+                with ep:
+                    for i in range(3):
+                        forward(i)
+
+            with self.subTest(mode=mode):
+                events, report = self.run_forward_session(scenario, persistent=True, statistics_mode=mode,
+                                                          statistics_capacity=2, trace_up_launch=True)
+                self.assertEqual(events.count(("range-start", "meon/up/up_call")), 3)
+                self.assertEqual(events.count(("range-end", "meon/up/format_metadata_stats")), 3)
+                self.assertIn(("range-start", "meon/control/join_pending"), events)
+                self.assertEqual(events.count(("range-start", "meon/control/close")), 1)
+                self.assertLess(events.index(("destroy",)), events.index(("range-end", "meon/control/close")))
+                self.assertEqual(bool([e for e in events if e[0] == "read-stats"]), bool(ids))
+                if not ids:
+                    self.assertNotIn("GroupedGEMM effective throughput", report)
+                    self.assertFalse(any(e[0] == "up_end" for e in events))
+                for i in range(3):
+                    for label in (f"pipeline iteration {i}:", f"down iteration {i}:",
+                                  f"up_launch_timing node=0 gpu=0 iteration={i} ",
+                                  f"benchmark_metadata node=0 gpu=0 iteration={i} "):
+                        self.assertEqual(label in report, i in ids, label)
+
+    def test_finite_statistics_without_tracing_keep_automatic_finish(self):
+        def scenario(ep, forward, events):
+            for i in range(3):
+                forward(i)
+            self.assertIsNone(ep._engine)
+            ep.close()
+
+        for mode, ids in ((None, []), ("disabled", []), ("bounded", [2]), ("full", [0, 1, 2])):
+            with self.subTest(mode=mode):
+                events, report = self.run_forward_session(scenario, statistics_mode=mode, statistics_capacity=1)
+                self.assertEqual(events.count(("finish",)), 1)
+                self.assertEqual(events.count(("shutdown",)), 1)
+                self.assertEqual([i for i in range(3) if f"pipeline iteration {i}:" in report], ids)
+                self.assertNotIn("up_launch_timing node=", report)
+
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
+    def test_persistent_exhaustion_and_peer_close_across_gloo(self):
+        import torch.distributed as dist
+
+        dist.init_process_group("gloo")
+        self.addCleanup(dist.destroy_process_group)
+        rank = dist.get_rank()
+
+        def votes(value):
+            result = [None] * dist.get_world_size()
+            dist.all_gather_object(result, value)
+            return result
+
+        def scenario(ep, forward, events):
+            ep._metadata._all, ep._metadata.rank = votes, rank
+            output, ctx = forward(0)
+            forward(1, save_for_backward=False)
+            forward(2, save_for_backward=False)
+            with self.assertRaisesRegex(RuntimeError, "different meon calls"):
+                if rank:
+                    forward(3)
+                else:
+                    ep.backward_pass(output, ctx)
+            self.assertIn(0, ep._contexts)
+            self.assertNotIn(("gradient-dispatch", 0), events)
+            if not rank:
+                self.assertIn(("resolve-receivers", 0, 0), events)
+            ep.backward_pass(output, ctx)
+            if rank:
+                ep.close()
+            else:
+                with self.assertRaisesRegex(RuntimeError, "budget exhausted.*closed"):
+                    forward(3)
+            ep.close()
+            self.assertIsNone(ep._engine)
+            self.assertEqual(events.count(("destroy",)), 1)
+            self.assertNotIn(("stage", 3), events)
+
+        self.run_forward_session(scenario, backward=True, persistent=True, native=False)
 
     def test_single_node_deferred_caller_stack_without_rdma_publication(self):
         for backward in (False, True):

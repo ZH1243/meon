@@ -153,10 +153,11 @@ void DynamicChunkDistributor::record_first_forward_post() {
         mark_iteration("rdma/first_forward_post", *trace_iteration_);
 }
 
-QPWorker::QPWorker(RdmaQueuePair& qp, int poll_batch_size, int max_in_flight_chunks)
+QPWorker::QPWorker(RdmaQueuePair& qp, int poll_batch_size, int max_in_flight_chunks, bool collect_statistics)
     : qp_(qp),
       poll_batch_size_(poll_batch_size),
-      max_in_flight_chunks_(std::max(1, max_in_flight_chunks)) {}
+      max_in_flight_chunks_(std::max(1, max_in_flight_chunks)),
+      collect_statistics_(collect_statistics) {}
 
 QPWorker::~QPWorker() {
     stop();
@@ -400,7 +401,7 @@ void QPWorker::cq_loop() {
                         completion_cv_.notify_all();
                     } else if (is_marker_wr_id(c.wr_id)) {
                         send_marker_completions_.fetch_add(1);
-                        {
+                        if (collect_statistics_) {
                             std::lock_guard<std::mutex> lock(stats_mutex_);
                             latest_send_marker_time_ = std::chrono::steady_clock::now();
                         }
@@ -413,7 +414,7 @@ void QPWorker::cq_loop() {
                             std::lock_guard<std::mutex> lock(completion_mutex_);
                             send_completions_.fetch_add(1);
                         }
-                        {
+                        if (collect_statistics_) {
                             std::lock_guard<std::mutex> lock(stats_mutex_);
                             latest_send_completion_time_ = std::chrono::steady_clock::now();
                         }
@@ -429,7 +430,7 @@ void QPWorker::cq_loop() {
                             complete_return_marker(return_recv_markers_, return_recv_trace_label_);
                     } else if (is_marker_immediate(c.imm_data)) {
                         recv_marker_completions_.fetch_add(1);
-                        {
+                        if (collect_statistics_) {
                             std::lock_guard<std::mutex> lock(stats_mutex_);
                             latest_recv_marker_time_ = std::chrono::steady_clock::now();
                         }
@@ -440,7 +441,7 @@ void QPWorker::cq_loop() {
                         bool valid_chunk = false;
                         {
                             std::lock_guard<std::mutex> lock(stats_mutex_);
-                            latest_recv_completion_time_ = std::chrono::steady_clock::now();
+                            if (collect_statistics_) latest_recv_completion_time_ = std::chrono::steady_clock::now();
                             if (chunk_index < immediate_counts_.size()) {
                                 ++immediate_counts_[chunk_index];
                                 valid_chunk = true;

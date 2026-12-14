@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "protocol.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -254,6 +255,22 @@ T number_as(const Json::Object& object, const std::string& key, T fallback = {})
     return static_cast<T>(get_number(object, key, static_cast<double>(fallback)));
 }
 
+StatisticsMode parse_statistics_mode(const std::string& value) {
+    if (value == "disabled") return StatisticsMode::Disabled;
+    if (value == "bounded") return StatisticsMode::Bounded;
+    if (value == "full") return StatisticsMode::Full;
+    throw std::runtime_error("statistics_mode must be disabled, bounded or full");
+}
+
+std::size_t positive_size(const std::string& key, const std::string& value) {
+    std::size_t size = 0;
+    const auto end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, size);
+    if (result.ec != std::errc{} || result.ptr != end || !size)
+        throw std::runtime_error(key + " must be a positive integer");
+    return size;
+}
+
 void apply_arg(ProxyConfig& config, const std::string& key, const std::string& value) {
     if (key == "node_rank") config.node_rank = std::stoi(value);
     else if (key == "num_nodes") config.num_nodes = std::stoi(value);
@@ -364,6 +381,9 @@ void apply_arg(ProxyConfig& config, const std::string& key, const std::string& v
     else if (key == "num_forward_calls" || key == "num_iterations") {
         config.num_iterations = static_cast<std::size_t>(std::stoull(value));
     }
+    else if (key == "persistent_return_group_columns") config.persistent_return_group_columns = positive_size(key, value);
+    else if (key == "statistics_mode") config.statistics_mode = parse_statistics_mode(value);
+    else if (key == "statistics_capacity") config.statistics_capacity = positive_size(key, value);
     else if (key == "completion_timeout_ms") config.completion_timeout_ms = static_cast<uint64_t>(std::stoull(value));
     else if (key == "dtype") config.dtype = dtype_from_string(value);
     else if (key == "mock_mode") config.mock_mode = (value == "1" || value == "true" || value == "yes");
@@ -771,6 +791,12 @@ static ProxyConfig parse_config_file(const std::string& path) {
     config.cq_depth = number_as<int>(object, "cq_depth", config.cq_depth);
     config.num_iterations = number_as<std::size_t>(
         object, "num_forward_calls", number_as<std::size_t>(object, "num_iterations", config.num_iterations));
+    config.statistics_mode = parse_statistics_mode(get_string(object, "statistics_mode", "full"));
+    const auto capacity = get_number(object, "statistics_capacity", config.statistics_capacity);
+    if (!(capacity >= 1 && capacity < static_cast<double>(std::numeric_limits<std::size_t>::max())) ||
+        capacity != std::floor(capacity))
+        throw std::runtime_error("statistics_capacity must be a positive integer");
+    config.statistics_capacity = static_cast<std::size_t>(capacity);
     config.completion_timeout_ms = number_as<uint64_t>(
         object, "completion_timeout_ms", config.completion_timeout_ms);
     config.dtype = dtype_from_string(get_string(object, "dtype", to_string(config.dtype)));
@@ -998,11 +1024,21 @@ ProxyConfig load_config(int argc, char** argv) {
             apply_arg(config, arg.substr(0, eq), arg.substr(eq + 1));
         }
     }
+    if (config.persistent_return_group_columns && config.token_dimension) {
+        // Same ceil division as configure_rdma_returns, including a short
+        // final group. Divide in stages to avoid overflowing the product.
+        const auto groups = 1 + (config.token_dimension - 1) / config.persistent_return_group_columns;
+        const auto passes = config.router_backward_combine_enabled ? 2 : 1;
+        config.num_iterations = (kReturnSequenceLimit - 1) / groups / passes;
+        if (!config.num_iterations)
+            throw std::runtime_error("persistent workload exceeds the RDMA return sequence budget");
+    }
     validate_config(config);
     return config;
 }
 
 void validate_config(const ProxyConfig& config) {
+    if (!config.statistics_capacity) throw std::runtime_error("statistics_capacity must be a positive integer");
     // Validate this even when the scheduler is disabled, so misspelled or
     // unsupported architectures never silently survive a CLI/JSON load.
     if (config.expert_gemm_device_capacity != 9 &&

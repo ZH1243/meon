@@ -51,7 +51,16 @@ def _profile_args(directory, default, selected):
     return path.read_text().splitlines()
 
 
-def resolve_config(config, overrides, *, enable_backward=True, base_args_file=None, training_args_file=None):
+def resolve_config(config, overrides, *, enable_backward=True, base_args_file=None, training_args_file=None,
+                   persistent=False, statistics_mode=None, statistics_capacity=1024):
+    if not isinstance(persistent, bool):
+        raise ValueError("persistent must be a bool")
+    if statistics_mode is None and persistent:
+        statistics_mode = "disabled"
+    if statistics_mode is not None and statistics_mode not in ("disabled", "bounded", "full"):
+        raise ValueError("statistics_mode must be disabled, bounded or full")
+    if type(statistics_capacity) is not int or not 0 < statistics_capacity <= sys.maxsize:
+        raise ValueError("statistics_capacity must be a positive integer within the platform size limit")
     root = Path(__file__).resolve().parents[2]
     data = data_root() / "config"
     local_size = worker.environment_integer("LOCAL_WORLD_SIZE")
@@ -89,6 +98,9 @@ def resolve_config(config, overrides, *, enable_backward=True, base_args_file=No
         if os.environ.get(env) and not (single and env == "PEER_HOST"):
             argv.append(f"--{name}={os.environ[env]}")
     parser = worker.worker_parser(_LibraryParser)
+    # Python owns the timing events on the concurrent path. Pass one policy
+    # through to the native argument builder, including the finite default.
+    parser.set_defaults(statistics_mode=statistics_mode, statistics_capacity=statistics_capacity)
     if isinstance(config, Mapping):
         _apply_options(argv, config, parser)
     elif isinstance(config, (str, os.PathLike)):
@@ -98,6 +110,10 @@ def resolve_config(config, overrides, *, enable_backward=True, base_args_file=No
     elif config is not None:
         raise TypeError("config must be an option mapping, worker argument sequence, or node JSON path")
     _apply_options(argv, overrides, parser)
+    if persistent:
+        # Replace both profile aliases. A pre-persistent library ignores new
+        # native keys but rejects zero for dynamic routing before opening peers.
+        argv.append("--num_forward_calls=0")
     if enable_backward is False:
         # benchmark_backward controls native dispatch. Override the other native
         # backward switches too, including values inherited from a node JSON.
@@ -112,4 +128,8 @@ def resolve_config(config, overrides, *, enable_backward=True, base_args_file=No
                          "first-iteration compute and threaded CPU scatter")
     if enable_backward is True and not args.benchmark_backward:
         raise ValueError("enable_backward=True requires the benchmark backward pipeline")
+    if persistent:
+        # Native config resolves token_dimension (including JSON-only values)
+        # and returns the effective ceiling via rdma_proxy_get_num_iterations.
+        native_args.append(f"--persistent_return_group_columns={args.down_tile_n * args.down_max_swizzle_size}")
     return args, native_args, rank

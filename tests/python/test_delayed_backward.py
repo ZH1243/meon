@@ -1,6 +1,7 @@
 """Delayed route ownership and the three-layer example's independent reference."""
 
 from contextlib import ExitStack, nullcontext
+import ctypes
 from dataclasses import dataclass
 from datetime import timedelta
 import os
@@ -468,6 +469,56 @@ class DelayedBackwardTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class CallerExampleTests(unittest.TestCase):
+    def test_persistent_example_timings_include_close_and_last_update(self):
+        import run_forward4
+        import run_meon4
+
+        for example in (run_forward4, run_meon4):
+            with self.subTest(example=example.__name__), ExitStack() as stack:
+                now = 0
+                closed = False
+
+                def advance(*args, **kwargs):
+                    nonlocal now
+                    self.assertFalse(closed)
+                    now += 1
+                    return kwargs["out"], None
+
+                def close(*args):
+                    nonlocal closed, now
+                    closed = True
+                    now += 10
+
+                def synchronize():
+                    nonlocal now
+                    if closed:
+                        now += 100
+
+                ep = MagicMock(local_experts=8, num_experts=128, world_size=16, num_tokens=9,
+                               token_dimension=5, intermediate_size=3, top_k=8, dtype=torch.float32, device="cpu")
+                ep.__enter__.return_value = ep
+                ep.__exit__.side_effect = close
+                ep.forward_pass = advance
+                ep.backward_pass = lambda *args, **kwargs: advance(*args, **kwargs)[0]
+                argv = [example.__file__, "--num_iterations=1", "--report-timings", "--report-peak-memory"]
+                stack.enter_context(patch.dict(os.environ, RANK="1", LOCAL_RANK="1"))
+                stack.enter_context(patch.object(sys, "argv", argv))
+                stack.enter_context(patch.object(example, "initialize_proxy", return_value=ep))
+                stack.enter_context(patch.object(example.time, "perf_counter_ns", lambda: now * 1_000_000))
+                stack.enter_context(patch.object(example.dist, "barrier"))
+                stack.enter_context(patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()))
+                stack.enter_context(patch.multiple(torch.cuda, set_device=Mock(), reset_peak_memory_stats=Mock(),
+                                                   current_stream=lambda *_: SimpleNamespace(synchronize=synchronize),
+                                                   max_memory_allocated=lambda: 1, max_memory_reserved=lambda: 2))
+                report = stack.enter_context(patch("builtins.print"))
+                example.main()
+                if example is run_forward4:
+                    timing = "meon_forward_timing rank=1 end_to_end_ms=13.0000 return_ms=1.0000,1.0000,1.0000"
+                else:
+                    timing = "meon_training_timing rank=1 end_to_end_ms=116.0000"
+                report.assert_has_calls([call(timing, flush=True),
+                                         call("rank=1 peak_allocated_bytes=1 peak_reserved_bytes=2", flush=True)])
+
     def test_routing_shapes_and_empty_odd_ranks(self):
         from stack_routes import layer_route
 
@@ -486,14 +537,18 @@ class CallerExampleTests(unittest.TestCase):
 
     def test_forward_sleep_only_between_consecutive_forwards(self):
         import run_forward3
+        import run_forward4
         import run_meon3
+        import run_meon4
 
         worker_args = ["--inter-node-combine-per-group", "--down-output-reset=end-of-iteration",
                        "--defer-iteration-completion", "--trace-up-launch"]
         pause = 0.00025  # time.sleep takes seconds
         forwards = ["F", pause, "F", pause, "F"]
         for example, schedule in ((run_forward3, forwards + [pause] + forwards),
-                                  (run_meon3, (forwards + ["B"] * 3) * 2)):
+                                  (run_forward4, forwards + [pause] + forwards),
+                                  (run_meon3, (forwards + ["B"] * 3) * 2),
+                                  (run_meon4, (forwards + ["B"] * 3) * 2)):
             for ms in (None, 0, 0.25):
                 args = [] if ms is None else [f"--forward-sleep-ms={ms}"]
                 with self.subTest(example=example.__name__, args=args):
@@ -517,14 +572,21 @@ class CallerExampleTests(unittest.TestCase):
                             patch.object(sys, "argv", argv), patch.object(example.time, "sleep", events.append), \
                             patch.object(example, "initialize_proxy", return_value=ep) as initialize:
                         example.main()
-                    self.assertEqual(initialize.call_args.args[0], worker_args)
+                    init_args = (dict(persistent=True, statistics_mode="disabled") if example in (run_forward4, run_meon4)
+                                 else dict(num_forward_calls=6))
+                    if example in (run_forward3, run_forward4):
+                        init_args["enable_backward"] = False
+                    initialize.assert_called_once_with(worker_args, caller_allocated_outputs=True, **init_args)
+                    ep.__exit__.assert_called_once_with(None, None, None)
                     self.assertEqual(events, schedule if ms else [event for event in schedule if event != pause])
 
     def test_forward_sleep_rejects_invalid_durations_before_setup(self):
         import run_forward3
         import run_meon3
+        import run_forward4
+        import run_meon4
 
-        for example in (run_forward3, run_meon3):
+        for example in (run_forward3, run_meon3, run_forward4, run_meon4):
             for value in ("-1", "nan", "inf"):
                 argv = [example.__file__, f"--forward-sleep-ms={value}"]
                 with self.subTest(example=example.__name__, value=value), patch.object(sys, "argv", argv), \
@@ -561,9 +623,15 @@ class CallerExampleTests(unittest.TestCase):
         self.assertEqual(sum(t.numel() * t.element_size() for t in unique.values()), 1568.25 * 2**20)
         self.assertEqual(local.gradients[0][1].shape, (16, 7168, 4096))
 
-    def test_forward3_reuses_two_addresses_and_keeps_independent_reference(self):
+    def test_forward3_and_4_reuse_two_addresses_and_keep_independent_reference(self):
+        import run_forward3
+        import run_forward4
+
+        torch.testing.assert_close(self._run_checked_forward(run_forward3), self._run_checked_forward(run_forward4),
+                                   rtol=0, atol=0)
+
+    def _run_checked_forward(self, example):
         import run_forward
-        import run_forward3 as example
 
         ep = MagicMock(local_experts=128, num_experts=128, world_size=16, top_k=8, num_tokens=9, token_dimension=5, intermediate_size=3,
                        dtype=torch.float32, device="cpu")
@@ -586,7 +654,7 @@ class CallerExampleTests(unittest.TestCase):
             return expected
 
         ep.forward_pass = forward
-        argv = ["run_forward3.py", "--num_iterations=2", "--check", "--inter-node-combine-per-group",
+        argv = [example.__file__, "--num_iterations=2", "--check", "--inter-node-combine-per-group",
                 "--down-output-reset=end-of-iteration", "--defer-iteration-completion"]
         with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
                 patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), patch.object(sys, "argv", argv), \
@@ -595,18 +663,19 @@ class CallerExampleTests(unittest.TestCase):
                 patch.object(example.dist, "get_rank", return_value=0), patch.object(example.dist, "all_reduce"), \
                 patch.object(run_forward, "gather", lambda x: x.clone()), patch.object(example, "check_forward", check):
             example.main()
-        initialize.assert_called_once_with(argv[3:], enable_backward=False, caller_allocated_outputs=True,
-                                           num_forward_calls=6)
+        self.assertEqual(initialize.call_args.args, (argv[3:],))
         a, b = calls[0]
         self.assertNotEqual(a, b)
         self.assertEqual(calls, [(a, b), (b, a), (a, b)] * 2)
         self.assertEqual(len(references), 6)
+        return references
 
-    def test_training3_immediate_and_checked_updates_match_training2(self):
+    def test_training3_and_4_immediate_and_checked_updates_match_training2(self):
         import run_meon2 as baseline
-        import run_meon3 as example
+        import run_meon3
+        import run_meon4
 
-        def run(check, caller, experts=128, k=8):
+        def run(check, caller, experts=128, k=8, example=run_meon3):
             torch.manual_seed(87)
             # Simulate the whole expert bank in one CPU process.
             ep = SimpleNamespace(local_experts=experts, num_experts=experts, world_size=16, num_tokens=9,
@@ -660,15 +729,18 @@ class CallerExampleTests(unittest.TestCase):
                 patch.object(baseline.dist, "get_rank", return_value=0), patch.object(baseline.dist, "all_reduce"):
             for check in (False, True):
                 with self.subTest(check=check):
-                    torch.testing.assert_close(run(check, True), run(check, False), rtol=0, atol=0)
+                    actual = run(check, True)
+                    torch.testing.assert_close(actual, run(check, False), rtol=0, atol=0)
+                    torch.testing.assert_close(run(check, True, example=run_meon4), actual, rtol=0, atol=0)
             # Feed the same routes to the baseline schedule for the other
             # shapes. Its independent dense checker still uses all results.
-            with patch.object(baseline, "layer_route", example.layer_route):
+            with patch.object(baseline, "layer_route", run_meon3.layer_route):
                 for experts, k in ((64, 16), (256, 4), (256, 16)):
                     for check in (False, True):
                         with self.subTest(experts=experts, k=k, check=check):
                             actual = run(check, True, experts, k)
                             torch.testing.assert_close(actual, run(check, False, experts, k), rtol=0, atol=0)
+                            torch.testing.assert_close(actual, run(check, True, experts, k, run_meon4), rtol=0, atol=0)
 
 
 @unittest.skipIf(torch is None, "requires PyTorch")
@@ -720,9 +792,22 @@ class SavedBufferTests(unittest.TestCase):
         from meon import initialize_proxy
         from meon import session
 
+        native = (session.worker.load_proxy_library(Path(os.environ["MEON_TEST_PROXY_LIBRARY"]))
+                  if options.get("persistent") else None)
+
         def engine(library, argv, device, *, training, down_options, **kwargs):
             training.device = torch.device("cpu")
             budget, = [int(arg.split("=")[1]) for arg in argv if arg.startswith("--num_iterations=")]
+            if training.persistent:
+                # Resolve the same effective H800 profile as the worker without opening devices.
+                handle = library.rdma_proxy_create(len(argv), session.worker.encode_proxy_argv(argv))
+                self.assertTrue(handle, session.worker.proxy_last_error(library))
+                try:
+                    value = ctypes.c_uint64()
+                    self.assertEqual(library.rdma_proxy_get_num_iterations(handle, ctypes.byref(value)), 0)
+                    budget = value.value
+                finally:
+                    library.rdma_proxy_destroy(handle)
             self.warmup = training.bind_runtime(self.meta, 1, 2, budget)
             self.validate = down_options.check_projections
             self.capture.saved_forward_pool = training.reserve_saved_forwards(self.down, down_options, None)
@@ -740,7 +825,8 @@ class SavedBufferTests(unittest.TestCase):
         env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
         with patch.dict(os.environ, env), \
                 patch.object(session.worker, "import_torch_for_proxy", return_value=torch), \
-                patch.object(session.worker, "load_proxy_library"), patch.object(session.worker, "proxy_iterations", engine), \
+                patch.object(session.worker, "load_proxy_library", return_value=native), \
+                patch.object(session.worker, "proxy_iterations", engine), \
                 patch.object(DownWaveGeometry, "for_options", return_value=DownWaveGeometry(0, 2, 1, 1, 2)):
             if slots is not None:
                 options["reserve_saved_forward_slots"] = slots
@@ -1047,8 +1133,24 @@ class SavedBufferTests(unittest.TestCase):
         import run_meon3
 
         pool = self.start_proxy(3, 0.125, caller_allocated_outputs=True, num_forward_calls=6)
+        self._check_buffer_reuse(run_meon3, pool)
+
+    @unittest.skipUnless(os.environ.get("MEON_TEST_PROXY_LIBRARY"), "set MEON_TEST_PROXY_LIBRARY to a mock build")
+    def test_persistent_reuse_past_profile_budget_with_native_settings(self):
+        import run_meon4
+
+        pool = self.start_proxy(3, 0.125, caller_allocated_outputs=True, persistent=True, cpu_affinity="none")
+        with self.ep:
+            self.assertTrue(self.ep.persistent)
+            self.assertEqual(self.ep.statistics_mode, "disabled")
+            self.assertEqual(self.ep.num_forward_calls, 38347922)
+            self._check_buffer_reuse(run_meon4, pool)
+            self.assertEqual(self.ep._iteration, 6)
+        self.assertIsNone(self.ep._engine)
+
+    def _check_buffer_reuse(self, example, pool):
         self.assertIsNone(self.ep.first_gradients)
-        buffers = run_meon3.allocate_buffers(self.ep, check=False)
+        buffers = example.allocate_buffers(self.ep, check=False)
         slots = [self.pointers(slot) for slot in pool.slots]
         for counts in ((5, 7, 3), (4, 0, 6)):
             value, entries = buffers.x.normal_(), []

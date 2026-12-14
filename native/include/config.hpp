@@ -18,6 +18,8 @@ enum class NvlinkForwardNotificationFlagUpdateMode {
     kStreamWrite,
 };
 
+enum class StatisticsMode { Disabled, Bounded, Full };
+
 struct PeerAddress {
     int node_rank{-1};
     std::string host;
@@ -78,6 +80,11 @@ struct ProxyConfig {
     int recv_queue_depth{128};
     int cq_depth{256};
     std::size_t num_iterations{1};
+    // Python supplies the maximum down-return group width for persistent sessions.
+    std::size_t persistent_return_group_columns{0};
+    StatisticsMode statistics_mode{StatisticsMode::Full};
+    std::size_t statistics_capacity{1024};
+    bool collect_statistics() const { return statistics_mode != StatisticsMode::Disabled; }
     uint64_t completion_timeout_ms{30000};
 
     DataType dtype{DataType::kBF16};

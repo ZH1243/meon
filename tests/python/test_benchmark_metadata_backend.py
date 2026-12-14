@@ -42,6 +42,15 @@ class ProviderTests(unittest.TestCase):
                                            completion_timeout_ms=20_000)
         return p
 
+    def test_persistent_and_finite_ranks_reject_each_other_at_setup(self):
+        for persistent in (False, True):
+            p = self.provider()
+            p.torch, p._open_group = MagicMock(), MagicMock()
+            p._all = MagicMock(side_effect=lambda mode: [mode, True if persistent else ("persistent", True)])
+            with self.assertRaisesRegex(ValueError, "persistent"):
+                p.agree_backward_mode(True, persistent=persistent)
+            p._all.assert_called_once()
+
     def test_shape_agreement_and_capture_before_exchange(self):
         for experts, k in ((64, 4), (64, 16), (256, 16)):
             p = self.provider()
@@ -252,6 +261,18 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(p.session.submit.call_count, 3)
         self.assertEqual(p.retire_routing.call_count, 3)
         self.assertEqual(p.session.wait_stats.call_count, 2)
+        p.collect_statistics = False
+        p._last_stats = {}
+        with patch.object(backend.time, "perf_counter_ns", side_effect=AssertionError("timed metadata")), \
+                patch.object(backend, "_PreparationStats", side_effect=AssertionError("retained metadata")):
+            for i in (3, 4):
+                p.agreed_forward = i
+                self.assertEqual(p.prepare(i, split_staging_wait=i == 4)[1], 0)
+                self.assertFalse(p._last_stats)
+                p.retire_completed(i)
+        self.assertFalse(p.last_stats)
+        self.assertEqual(p.session.wait_stats.call_count, 4)
+        self.assertEqual(p.retire_routing.call_count, 5)
 
     def test_compute_reservation_accepts_publication_votes_and_propagates_oom(self):
         p = self.provider()

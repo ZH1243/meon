@@ -31,7 +31,8 @@ def bind_input_gradient(down, dh, weights):
 
 
 class InputGradient:
-    def __init__(self, torch, w1, source, output=None, *, use_forward_w1=False, allocate_output=True):
+    def __init__(self, torch, w1, source, output=None, *, use_forward_w1=False, allocate_output=True,
+                 collect_statistics=True):
         self.torch = torch
         if use_forward_w1:
             # Only the packed path owns weights between launches.
@@ -43,8 +44,8 @@ class InputGradient:
             self.weights = w1.new_empty((experts, channels, hidden))
             self.refresh_weights(w1)
         self.output = torch.empty_like(source) if output is None and allocate_output else output
-        self.start = torch.cuda.Event(enable_timing=True)
-        self.gemm_done = torch.cuda.Event(enable_timing=True)
+        self.start = torch.cuda.Event(enable_timing=True) if collect_statistics else None
+        self.gemm_done = torch.cuda.Event(enable_timing=collect_statistics)
 
     def refresh_weights(self, w1):
         """Refresh the fixed-address backward layout, including in-place optimizer updates."""
@@ -80,7 +81,8 @@ class InputGradient:
             # The map restore is ordered on the combine stream. This event
             # orders the compute stream's slot resets before the consumer.
             combine.mapping_ready.record(stream)
-            self.start.record(stream)
+            if self.start is not None:
+                self.start.record(stream)
             with self.torch.cuda.nvtx.range("meon/backward/up_act_grad"):
                 launch()
             self.gemm_done.record(stream)
@@ -104,7 +106,8 @@ class InputGradient:
             scores = None
             defer_completion(iteration, down, finish_returns)
             return
-        return self.start.elapsed_time(self.gemm_done), self.start.elapsed_time(inter.end)
+        if self.start is not None:
+            return self.start.elapsed_time(self.gemm_done), self.start.elapsed_time(inter.end)
 
 
 def check_input_gradient(torch, metadata, up, dh, output, batches, source_orders, *, column_chunk=128):

@@ -21,6 +21,36 @@ from up_launch_timing import UpLaunchTiming
 
 
 class DynamicRoutingTests(unittest.TestCase):
+    def test_up_launch_history_limit_and_clock_free_nvtx(self):
+        entries = 0
+
+        @contextmanager
+        def nvtx_range(label):
+            nonlocal entries
+            self.assertEqual(label, "meon/up/up_call")
+            entries += 1
+            yield
+
+        for capacity in (0, 3, None):
+            trace = UpLaunchTiming(SimpleNamespace(range=nvtx_range), capacity=capacity)
+            launch = trace.timed("up_call", lambda: 42)
+            entries = 0
+            count = 10_000
+            with patch("up_launch_timing.perf_counter_ns", side_effect=AssertionError) if capacity == 0 else nullcontext():
+                for i in range(count):
+                    self.assertEqual(launch(), 42)
+                    trace.finish_iteration((i, 1))
+            self.assertEqual(entries, count)
+            self.assertFalse(trace.marks)
+            self.assertEqual(len(trace.iterations), count if capacity is None else capacity)
+            if capacity is not None:
+                with redirect_stdout(io.StringIO()) as output:
+                    trace.report(0, 0)
+                lines = output.getvalue().splitlines()
+                self.assertEqual(len(lines), capacity)
+                for i, line in enumerate(lines, count - capacity):
+                    self.assertIn(f"iteration={i} source_index_rows={i} ", line)
+
     def test_prepare_then_query_active_extents(self):
         events = []
 

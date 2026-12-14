@@ -123,6 +123,7 @@ class Proxy:
 
     @_accept_saved_forward_aliases
     def __init__(self, torch, device, warmup_weights, *, enable_backward=True, caller_allocated_outputs=False,
+                 persistent=False, statistics_mode=None, statistics_capacity=1024,
                  check_router_inputs=True,
                  reserve_saved_forward_slots=0, saved_for_backward_slot_capacity_factor=1.5):
         self._torch = torch
@@ -130,6 +131,10 @@ class Proxy:
         self._warmup_weights = warmup_weights
         self._enable_backward = enable_backward
         self._caller_allocated_outputs = caller_allocated_outputs
+        self._persistent = persistent
+        self._statistics_mode = statistics_mode or ("disabled" if persistent else "full")
+        self._statistics_capacity = statistics_capacity
+        self._legacy_statistics = not persistent and statistics_mode is None
         self._check_router_inputs = check_router_inputs
         self._reserve_saved_forward_slots = reserve_saved_forward_slots
         self._saved_for_backward_slot_capacity_factor = saved_for_backward_slot_capacity_factor
@@ -152,6 +157,19 @@ class Proxy:
     def caller_allocated_outputs(self):
         """Whether every explicit call requires an out destination."""
         return self._caller_allocated_outputs
+
+    @property
+    def persistent(self):
+        """Keep the session open through the last successful operation."""
+        return self._persistent
+
+    @property
+    def statistics_mode(self):
+        return self._statistics_mode
+
+    @property
+    def statistics_capacity(self):
+        return self._statistics_capacity
 
     @property
     def num_forward_calls(self):
@@ -315,11 +333,18 @@ class Proxy:
                 self._abort()
                 raise
             self._release_pending()
+        # Use the ordinary close vote, including when peers ask for different
+        # operations or explicitly close. No input or receiver can be staged.
+        exhausted = (self.persistent and phase != "close" and self._iteration >= self.num_forward_calls
+                     and not self._contexts)
+        if exhausted:
+            phase = "close"
         result = error = None
         try:
             with staging or nullcontext():
                 try:
-                    result = prepare()
+                    if not exhausted:
+                        result = prepare()
                 except Exception as exc:
                     error = f"rank {self._metadata.rank}: {exc}"
                 close, votes = self._control.call_votes(phase, self._operation, error)
@@ -336,6 +361,9 @@ class Proxy:
             # Every rank is still at a joined boundary. An application exception
             # on one rank can close cleanly while its peers enter their next call.
             self._resume(self.close_request)
+            if exhausted:
+                raise RuntimeError(f"persistent forward budget exhausted ({self.num_forward_calls} calls), "
+                                   "proxy closed collectively")
             if phase != "close":
                 raise RuntimeError(f"a peer closed the proxy before {phase}")
             return None
@@ -391,6 +419,8 @@ class Proxy:
             if not can_backward:
                 raise ValueError("moe requires autograd enabled and a differentiable input on every rank")
             if self._iteration >= self.num_forward_calls:
+                if self.persistent:
+                    raise RuntimeError("persistent forward budget exhausted, finish outstanding backwards or close")
                 raise RuntimeError("all configured forwards have completed")
             if reuse_after_agreement:
                 self._metadata.check_forward_ready(self._iteration)
@@ -454,7 +484,7 @@ class Proxy:
         with self._lock:
             if self._engine is None:
                 return
-            with self._torch.cuda.device(self.device):
+            with self._torch.cuda.device(self.device), self._control.scope("meon/control/close"):
                 self._agree("close", lambda: None)
 
     def __enter__(self):
@@ -466,11 +496,17 @@ class Proxy:
 
 @_accept_saved_forward_aliases
 def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=True, warmup_weights=None,
-                     caller_allocated_outputs=False, base_args_file=None, training_args_file=None, **options):
+                     caller_allocated_outputs=False, persistent=False, statistics_mode=None, statistics_capacity=1024,
+                     base_args_file=None, training_args_file=None, **options):
     """Collectively initialize the H800 profile for training or forward-only execution.
 
     num_forward_calls limits successful forwards per rank. Omit it to inherit the
     configured budget. num_iterations is a compatibility alias.
+    persistent=True replaces any budget with the safe return-sequence ceiling.
+    Close collectively with close() or a context manager after the final call.
+    Statistics modes are disabled (persistent default), bounded (last
+    statistics_capacity records) and full. Finite sessions retain their
+    existing reporting policy when statistics_mode is omitted.
     Use the same num_experts (64, 128 or 256) and top_k (4, 8 or 16) on all
     8 or 16 ranks. Each GPU owns num_experts // WORLD_SIZE consecutive experts.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
@@ -492,11 +528,14 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     if num_forward_calls is not None:
         options["num_forward_calls"] = num_forward_calls
     args, native_args, rank = resolve_config(config, options, enable_backward=enable_backward,
+                                             persistent=persistent, statistics_mode=statistics_mode,
+                                             statistics_capacity=statistics_capacity,
                                              base_args_file=base_args_file, training_args_file=training_args_file)
     device = int(rank["cuda_device_id"])
     torch = worker.import_torch_for_proxy(device)
     library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)
     proxy = Proxy(torch, device, warmup_weights, enable_backward=enable_backward,
+                  persistent=persistent, statistics_mode=args.statistics_mode, statistics_capacity=statistics_capacity,
                   caller_allocated_outputs=caller_allocated_outputs,
                   check_router_inputs=args.check_router_inputs,
                   reserve_saved_forward_slots=args.reserve_saved_forward_slots,

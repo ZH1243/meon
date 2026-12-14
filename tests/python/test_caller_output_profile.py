@@ -30,7 +30,11 @@ class CallerOutputProfileTests(unittest.TestCase):
             db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, 101, 2, 2)", (pid + 1,))
             if rank == 1:
                 mark("forward/step", 110, 200)
+                mark("forward/layer3", 130, 145)
+                mark("control/close", 201, 220)
                 continue
+            if rank == 3:
+                mark("control/close", 100, 110)
             for t in (20, 50, 80):
                 mark("backward_pass", t, t + 10)
                 mark("control/deferred_backward", t + 9, t + 17, thread=2)
@@ -42,8 +46,8 @@ class CallerOutputProfileTests(unittest.TestCase):
                 db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, ?, ?)", (pid, i, start, start + 4))
         sql = Path(__file__).resolve().parents[2] / "scripts/caller_output_profile.sql"
         self.assertEqual(db.execute(sql.read_text()).fetchall(), [
-            (1, 1, 1, 0, 100e-6, None, None, None, 200e-6),
-            (1, 2, 0, 0, 90e-6, None, None, None, 200e-6),
-            (2, 1, 1, 1, 100e-6, 6, 24e-6, 24e-6, 124e-6),
-            (3, 1, 1, 1, 100e-6, 6, 24e-6, 9e-6, 100e-6),
+            (1, 1, 1, 0, 100e-6, None, None, None, 220e-6, 9e-6, None, 19e-6),
+            (1, 2, 0, 0, 90e-6, None, None, None, 220e-6, 15e-6, None, 19e-6),
+            (2, 1, 1, 1, 100e-6, 6, 24e-6, 24e-6, 124e-6, 9e-6, 10e-6, None),
+            (3, 1, 1, 1, 100e-6, 6, 24e-6, 9e-6, 110e-6, 9e-6, 10e-6, 10e-6),
         ])

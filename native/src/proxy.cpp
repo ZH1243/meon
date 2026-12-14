@@ -556,6 +556,7 @@ void Proxy::initialize() {
     rdma_iteration_bandwidth_gbps_.clear();
     metadata_exchange_reports_.clear();
     rdma_bandwidth_reports_.clear();
+    rdma_bandwidth_summary_.clear();
     initialize_local_iteration_sync();
     if (!config_.router_dynamic_routing_enabled) router_routing_.initialize();
     cuda_buffers_.initialize();
@@ -1528,7 +1529,7 @@ void Proxy::commit_backward_receivers(uint64_t epoch) {
     // for a rejected call, which can retry with a different route at this epoch.
     if (forwarding_rounds_) forwarding_round_requested_.store(epoch + 1, std::memory_order_release);
     if (config_.router_local_input_early_ready_enabled)
-        backward_transfer_->start = std::chrono::steady_clock::now();
+        backward_transfer_->start = statistics_time();
     payload_state_ = PayloadState::BackwardPrepared;
 }
 
@@ -1874,7 +1875,7 @@ uintptr_t Proxy::configure_down_ready_trace(int groups) {
         (groups <= 0 || static_cast<std::size_t>(groups) > config_.nvlink_forward_notification_queue_depth))
         throw std::runtime_error("return notification queue depth must hold all column groups of one iteration");
     const auto address = down_ready_trace_.configure(
-        config_.cuda_device_id, groups, config_.completion_timeout_ms, config_.mock_mode);
+        config_.cuda_device_id, groups, config_.completion_timeout_ms, config_.mock_mode, config_.collect_statistics());
     if (config_.nvlink_return_completion_notifications_enabled) {
         return_group_progress_.configure(config_.num_gpus_per_node, config_.local_gpu_index, groups,
             config_.nvlink_return_ready_gpu_publication_enabled, config_.cuda_device_id, config_.mock_mode);
@@ -2230,7 +2231,11 @@ void Proxy::shutdown() {
     local_router_input_early_ready_tokens_ = 0;
     rdma_qp_calibration_complete_ = false;
     calibration_barrier_sequence_ = 0;
+    // Persistent sessions end at a voted boundary, usually well before
+    // finish_run's configured count. Summarize only after transport cleanup.
+    const bool summarize = initialized_ && config_.persistent_return_group_columns && rdma_bandwidth_summary_.empty();
     initialized_ = false;
+    if (summarize) report_rdma_bandwidth_summary();
     // The Python worker prints its iteration results before shutting down.
     // Clear after reporting so the destructor's second shutdown is silent.
     for (const auto& report : metadata_exchange_reports_) {
@@ -2241,6 +2246,10 @@ void Proxy::shutdown() {
         RDMA_PROXY_LOG_INFO(report);
     }
     rdma_bandwidth_reports_.clear();
+    if (!rdma_bandwidth_summary_.empty()) {
+        if (config_.rdma_bandwidth_summary_dir.empty()) RDMA_PROXY_LOG_INFO(rdma_bandwidth_summary_);
+        rdma_bandwidth_summary_.clear();
+    }
     if (routing_error) std::rethrow_exception(routing_error);
     check_forwarding_error();
     cuda_buffers_.check_down_metadata_error();
@@ -2309,7 +2318,7 @@ void Proxy::setup_peer(PeerGpuBuffers& buffers) {
         auto worker = std::make_unique<QPWorker>(
             *peer.qps[q],
             config_.completion_poll_batch_size,
-            config_.max_in_flight_chunks_per_qp);
+            config_.max_in_flight_chunks_per_qp, config_.collect_statistics());
         worker->configure_expected_chunks(peer.receive_chunks.size());
         if (config_.nvlink_forward_out_of_order_chunks_enabled) {
             const auto peer_index = peers_.size();
@@ -2389,7 +2398,7 @@ void Proxy::recreate_peer_qps(PeerState& peer) {
     for (std::size_t q = 0; q < peer.qps.size(); ++q) {
         peer.qps[q]->connect(remote.qps[q]);
         auto worker = std::make_unique<QPWorker>(*peer.qps[q], config_.completion_poll_batch_size,
-                                               config_.max_in_flight_chunks_per_qp);
+                                               config_.max_in_flight_chunks_per_qp, config_.collect_statistics());
         worker->configure_expected_chunks(peer.receive_chunks.size());
         worker->post_initial_receives(config_.recv_queue_depth);
         worker->start();
@@ -2537,7 +2546,7 @@ void Proxy::calibrate_rdma_qps() {
 
 RouterX3Metadata Proxy::exchange_router_receive_metadata(
     const PeerAddress& peer_addr) {
-    const auto exchange_start = std::chrono::steady_clock::now();
+    const auto exchange_start = statistics_time();
     RouterX3Metadata local;
     local.source_node_rank = config_.node_rank;
     local.destination_node_rank = peer_addr.node_rank;
@@ -2575,15 +2584,15 @@ RouterX3Metadata Proxy::exchange_router_receive_metadata(
         remote.tokens_per_chunk != config_.tokens_per_chunk) {
         throw std::runtime_error("router x3/x4 TCP metadata tensor/chunk configuration mismatch");
     }
-    const double exchange_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - exchange_start).count();
-    if (!config_.mock_mode) {
+    if (!config_.mock_mode && config_.collect_statistics()) {
+        const double exchange_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - exchange_start).count();
         std::ostringstream report;
         report << "router metadata exchange: node=" << config_.node_rank
                << " gpu=" << config_.local_gpu_index
                << " phase=x3_x4 peer_node=" << peer_addr.node_rank
                << " elapsed_ms=" << std::fixed << std::setprecision(4) << exchange_ms;
-        metadata_exchange_reports_.push_back(report.str());
+        append_statistic(metadata_exchange_reports_, report.str());
     }
     RDMA_PROXY_LOG_INFO(
         "received router x3/x4 metadata peer=", peer_addr.node_rank,
@@ -2595,7 +2604,7 @@ RouterX3Metadata Proxy::exchange_router_receive_metadata(
 
 void Proxy::exchange_router_expert_metadata_all_to_all() {
     if (!config_.router_routing_enabled || !config_.nvlink_forwarding_enabled) return;
-    const auto exchange_start = std::chrono::steady_clock::now();
+    const auto exchange_start = statistics_time();
 
     const auto maximum_index_count = config_.num_tokens *
         static_cast<std::size_t>(config_.router_top_k);
@@ -2743,6 +2752,7 @@ void Proxy::exchange_router_expert_metadata_all_to_all() {
             " indices=", remote.expert_token_indices.size());
         install(std::move(remote));
     }
+    if (!config_.collect_statistics()) return;
     const double exchange_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - exchange_start).count();
     std::ostringstream report;
@@ -2750,7 +2760,7 @@ void Proxy::exchange_router_expert_metadata_all_to_all() {
            << " gpu=" << config_.local_gpu_index
            << " phase=expert_all_to_all peers=" << total_gpus - 1
            << " elapsed_ms=" << std::fixed << std::setprecision(4) << exchange_ms;
-    metadata_exchange_reports_.push_back(report.str());
+    append_statistic(metadata_exchange_reports_, report.str());
 }
 
 void Proxy::synchronize_peer_ready(const PeerAddress& peer_addr, PeerState& peer) const {
@@ -3524,7 +3534,7 @@ void Proxy::enqueue_forward_completion_notifications(
         }
         cpu_relax();
     }
-    if (config_.nvlink_forward_log_batches) {
+    if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
         RDMA_PROXY_LOG_INFO("nvlink_forward_notifications_enqueued local_rank=", config_.node_rank,
                             " src_gpu=", config_.local_gpu_index,
                             " count=", count);
@@ -3772,7 +3782,7 @@ void Proxy::collect_forwarding_round_notification(const NvlinkForwardNotificatio
         if (notification.num_tokens)
             state.collector->add_data(notification.iteration, phase, source, round, notification);
         uint64_t now = 0;
-        if (config_.nvlink_forward_notification_scheduling_diagnostics)
+        if (config_.collect_statistics() && config_.nvlink_forward_notification_scheduling_diagnostics)
             now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
         state.collector->complete_batch(notification.iteration, phase, source, round, now);
@@ -3790,7 +3800,7 @@ void Proxy::collect_forwarding_round_notification(const NvlinkForwardNotificatio
             cuda_buffers_.publish_backward_gather(route_iteration(ready.iteration));
         else
             cuda_buffers_.schedule_router_notification_completions(route_iteration(ready.iteration));
-        if (config_.nvlink_forward_notification_scheduling_diagnostics) {
+        if (config_.collect_statistics() && config_.nvlink_forward_notification_scheduling_diagnostics) {
             const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
             const auto delay = ready.first_completion_ns ? now - ready.first_completion_ns : 0;
@@ -3834,7 +3844,7 @@ void Proxy::publish_forward_completion_notification(
             atomic_thread_fence_release();
             atomic_store_u64(&queue->head, head + 1);
             nvlink_forward_notifications_sent_.fetch_add(1);
-            if (config_.nvlink_forward_log_batches) {
+            if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
                 RDMA_PROXY_LOG_INFO("nvlink_forward_notification_sent iteration=", entry.iteration,
                                     " local_rank=", config_.node_rank,
                                     " src_gpu=", entry.source_gpu,
@@ -3871,7 +3881,7 @@ void Proxy::mark_forward_notification_senders_done() {
     for (const auto& dst : forwarding_notification_destinations_) {
         auto* queue = nvlink_forward_notification_queue_for_source(dst.header, config_.local_gpu_index);
         atomic_store_u64(&queue->sender_done, 1);
-        if (config_.nvlink_forward_log_batches) {
+        if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
             RDMA_PROXY_LOG_INFO("nvlink_forward_notification_sender_done local_rank=", config_.node_rank,
                                 " src_gpu=", config_.local_gpu_index,
                                 " dst_gpu=", dst.gpu_index);
@@ -4172,14 +4182,14 @@ std::string Proxy::format_nvlink_forward_notification_log(
 void Proxy::enqueue_nvlink_forward_notification_log(
     const NvlinkForwardNotification& notification,
     uint64_t dequeue_timestamp_ns) {
-    if (!config_.nvlink_forward_notification_log_enabled) return;
+    if (!config_.collect_statistics() || !config_.nvlink_forward_notification_log_enabled) return;
     std::lock_guard<std::mutex> lock(nvlink_forward_notification_log_mutex_);
-    nvlink_forward_notification_log_queue_.push_back(
-        format_nvlink_forward_notification_log(notification, dequeue_timestamp_ns));
+    append_statistic(nvlink_forward_notification_log_queue_,
+                     format_nvlink_forward_notification_log(notification, dequeue_timestamp_ns));
 }
 
 void Proxy::flush_nvlink_forward_notification_log_queue() {
-    if (!config_.nvlink_forward_notification_log_enabled) return;
+    if (!config_.collect_statistics() || !config_.nvlink_forward_notification_log_enabled) return;
 
     std::deque<std::string> messages;
     {
@@ -4254,10 +4264,12 @@ void Proxy::drain_nvlink_forward_notification_queue(NvlinkForwardNotificationQue
         }
         atomic_store_u64(&queue->tail, tail + 1);
         down_ready_trace_.poll();
-        const auto dequeue_timestamp_ns = unix_epoch_nanoseconds_now();
+        const auto dequeue_timestamp_ns = config_.collect_statistics() &&
+            (config_.nvlink_forward_notification_log_enabled || config_.nvlink_forward_log_batches) ?
+            unix_epoch_nanoseconds_now() : 0;
         nvlink_forward_notifications_received_.fetch_add(1);
         enqueue_nvlink_forward_notification_log(notification, dequeue_timestamp_ns);
-        if (config_.nvlink_forward_log_batches) {
+        if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
             RDMA_PROXY_LOG_INFO("nvlink_forward_notification_received iteration=", notification.iteration,
                                 " dequeue_timestamp_ns=", dequeue_timestamp_ns,
                                 " local_rank=", config_.node_rank,
@@ -4349,7 +4361,7 @@ Proxy::ForwardTransfer Proxy::prepare_forward_transfer(uint64_t iteration, bool 
     auto transfer = build_transfer(iteration);
     synchronize_iteration_start(iteration, early);
     if (config_.router_local_input_early_ready_enabled)
-        transfer.start = std::chrono::steady_clock::now();
+        transfer.start = statistics_time();
     if (early) {
         // The split benchmark route has exactly one same-index peer. The QPs
         // own their descriptors from here, even if Python has not released staging.
@@ -4368,7 +4380,8 @@ Proxy::ForwardTransfer Proxy::build_transfer(uint64_t iteration) {
     transfer.dispatchers.resize(peers_.size());
     for (const auto& peer : peers_) {
         transfer.chunks.push_back(make_chunks(peer.peer_rank));
-        for (const auto& chunk : transfer.chunks.back()) transfer.total_bytes += chunk.length_bytes;
+        if (config_.collect_statistics())
+            for (const auto& chunk : transfer.chunks.back()) transfer.total_bytes += chunk.length_bytes;
     }
     fill_iteration_send_buffers(iteration);
     for (const auto& peer : peers_)
@@ -4389,10 +4402,6 @@ void Proxy::run_iteration(uint64_t iteration) {
         synchronize_local_iteration_phase("iteration_start", iteration);
     }
     if (config_.router_dynamic_routing_enabled) dynamic_payload_active_.store(true);
-    if (prepared_forwarding_ && !config_.nvlink_forward_submit_epilogue_enabled) {
-        std::lock_guard<std::mutex> lock(forwarding_mutex_);
-        forwarding_iteration_stats_.resize(static_cast<std::size_t>(iteration) + 1);
-    }
     if (config_.router_local_input_early_ready_enabled && !local_input_requested)
         request_local_router_input_ready(iteration);
     enqueue_empty_forwarding_phases(iteration);
@@ -4403,7 +4412,7 @@ void Proxy::run_iteration(uint64_t iteration) {
 
     // Retain the existing timing boundary when early readiness is disabled.
     if (!config_.router_local_input_early_ready_enabled)
-        transfer.start = std::chrono::steady_clock::now();
+        transfer.start = statistics_time();
     auto& dispatchers = transfer.dispatchers;
     const auto& baselines = transfer.baselines;
     const auto enqueue = [&](std::size_t i) {
@@ -4457,8 +4466,7 @@ void Proxy::run_iteration(uint64_t iteration) {
     // All peer QPs have completed their send/receive markers. Exclude the
     // remaining NVLink forwarding tail from RDMA throughput, but still drain
     // forwarding before validation or any next-iteration buffer reuse.
-    const auto end = std::chrono::steady_clock::now();
-    const auto seconds = std::chrono::duration<double>(end - transfer.start).count();
+    const auto end = statistics_time();
     wait_for_forwarding_iteration(iteration);
 
     std::vector<IterationAssignment> assignments;
@@ -4474,9 +4482,11 @@ void Proxy::run_iteration(uint64_t iteration) {
     }
     const auto validation_errors = validate_received_data(iteration);
 
-    report_iteration(
-        iteration, transfer.start, seconds, transfer.total_bytes, baselines, assignments,
-        verification_errors, validation_errors);
+    if (config_.collect_statistics()) {
+        const auto seconds = std::chrono::duration<double>(end - transfer.start).count();
+        report_iteration(iteration, transfer.start, seconds, transfer.total_bytes, baselines, assignments,
+                         verification_errors, validation_errors);
+    }
     if (verification_errors != 0) {
         RDMA_PROXY_LOG_WARN("iteration=", iteration,
                             " observed ", verification_errors,
@@ -5960,7 +5970,7 @@ Proxy::ForwardingBatchCompletion Proxy::issue_forwarding_batch(
     };
     std::lock_guard<std::mutex> stream_lock(forwarding_stream_mutex_);
     const auto token_bytes = config_.token_dimension * dtype_size(config_.dtype);
-    const auto batch_timing_start = std::chrono::steady_clock::now();
+    const auto batch_timing_start = statistics_time();
     std::size_t batch_bytes = 0;
     std::vector<NvlinkForwardNotification> completed_notifications;
     ForwardingBatchCompletion completion;
@@ -6069,7 +6079,7 @@ Proxy::ForwardingBatchCompletion Proxy::issue_forwarding_batch(
             copy.bytes = bytes;
             batch_bytes += bytes;
 
-            if (config_.nvlink_forward_log_batches) {
+            if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
                 RDMA_PROXY_LOG_INFO("nvlink_forward_round_robin iteration=", iteration,
                                     " local_rank=", config_.node_rank,
                                     " src_gpu=", config_.local_gpu_index,
@@ -6182,7 +6192,7 @@ Proxy::ForwardingBatchCompletion Proxy::issue_forwarding_batch(
             }
 
             if (copies.empty()) {
-                if (config_.nvlink_forward_log_batches) {
+                if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
                     RDMA_PROXY_LOG_INFO("nvlink_forward_route_empty iteration=", iteration,
                                         " local_rank=", config_.node_rank,
                                         " src_gpu=", config_.local_gpu_index,
@@ -6196,7 +6206,7 @@ Proxy::ForwardingBatchCompletion Proxy::issue_forwarding_batch(
 
             const auto bytes = routed_tokens * token_bytes;
             batch_bytes += bytes;
-            if (config_.nvlink_forward_log_batches) {
+            if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
                 RDMA_PROXY_LOG_INFO("nvlink_forward iteration=", iteration,
                                     " local_rank=", config_.node_rank,
                                     " src_gpu=", config_.local_gpu_index,
@@ -6271,28 +6281,17 @@ Proxy::ForwardingBatchCompletion Proxy::issue_forwarding_batch(
             flush_gpudirect_rdma_writes(
                 config_.cuda_device_id, config_.mock_mode);
         }
-        const auto batch_timing_end = std::chrono::steady_clock::now();
+        const auto batch_timing_end = statistics_time();
         enqueue_forward_completion_notifications(std::move(completed_notifications));
+        if (!config_.collect_statistics()) return completion;
         const auto batch_seconds = std::chrono::duration<double>(batch_timing_end - batch_timing_start).count();
-        const double batch_gbytes_per_sec = batch_seconds > 0.0 ?
-            static_cast<double>(batch_bytes) / batch_seconds / 1.0e9 : 0.0;
-        const double batch_gbits_per_sec = batch_gbytes_per_sec * 8.0;
         {
             std::lock_guard<std::mutex> lock(forwarding_mutex_);
-            if (forwarding_iteration_stats_.size() <= iteration) {
-                forwarding_iteration_stats_.resize(static_cast<std::size_t>(iteration) + 1);
-            }
-            auto& stats = forwarding_iteration_stats_[static_cast<std::size_t>(iteration)];
-            ++stats.batch_count;
-            stats.total_bytes += batch_bytes;
-            if (batch_bytes > 0) {
-                ++stats.bandwidth_sample_count;
-                stats.total_seconds += batch_seconds;
-                stats.sum_batch_bandwidth_gbytes_per_sec += batch_gbytes_per_sec;
-                stats.sum_batch_bandwidth_gbits_per_sec += batch_gbits_per_sec;
-            }
+            record_forwarding_batch(iteration, batch_bytes, 0, batch_seconds);
         }
         if (config_.nvlink_forward_log_batches) {
+            const double batch_gbytes_per_sec = batch_seconds > 0.0 ? batch_bytes / batch_seconds / 1.0e9 : 0.0;
+            const double batch_gbits_per_sec = batch_gbytes_per_sec * 8.0;
             RDMA_PROXY_LOG_INFO("nvlink_forward_batch_complete iteration=", iteration,
                                 " local_rank=", config_.node_rank,
                                 " local_gpu=", config_.local_gpu_index,
@@ -6329,7 +6328,7 @@ void Proxy::issue_local_router_forwarding_batch(
     }
 
     const auto token_bytes = config_.token_dimension * dtype_size(config_.dtype);
-    const auto batch_timing_start = std::chrono::steady_clock::now();
+    const auto batch_timing_start = statistics_time();
     std::size_t batch_bytes = 0;
     std::vector<NvlinkForwardNotification> completed_notifications;
 
@@ -6440,27 +6439,14 @@ void Proxy::issue_local_router_forwarding_batch(
     // Completion notifications are enabled only with synchronized batches, so
     // their publication proves both the staging read and peer copies complete.
     synchronize_cuda_stream(forwarding_stream_, config_.mock_mode);
-    const auto batch_timing_end = std::chrono::steady_clock::now();
+    const auto batch_timing_end = statistics_time();
     enqueue_forward_completion_notifications(std::move(completed_notifications));
 
-    const auto batch_seconds =
-        std::chrono::duration<double>(batch_timing_end - batch_timing_start).count();
-    const double batch_gbytes_per_sec = batch_seconds > 0.0 ?
-        static_cast<double>(batch_bytes) / batch_seconds / 1.0e9 : 0.0;
+    if (!config_.collect_statistics()) return;
+    const auto batch_seconds = std::chrono::duration<double>(batch_timing_end - batch_timing_start).count();
+    const auto padding_bytes = padding ? std::accumulate(padding->begin(), padding->end(), uint64_t{0}) : 0;
     std::lock_guard<std::mutex> stats_lock(forwarding_mutex_);
-    if (forwarding_iteration_stats_.size() <= iteration) {
-        forwarding_iteration_stats_.resize(static_cast<std::size_t>(iteration) + 1);
-    }
-    auto& stats = forwarding_iteration_stats_[static_cast<std::size_t>(iteration)];
-    ++stats.batch_count;
-    stats.total_bytes += batch_bytes;
-    if (padding) stats.padding_bytes += std::accumulate(padding->begin(), padding->end(), uint64_t{0});
-    if (batch_bytes != 0) {
-        ++stats.bandwidth_sample_count;
-        stats.total_seconds += batch_seconds;
-        stats.sum_batch_bandwidth_gbytes_per_sec += batch_gbytes_per_sec;
-        stats.sum_batch_bandwidth_gbits_per_sec += batch_gbytes_per_sec * 8.0;
-    }
+    record_forwarding_batch(iteration, batch_bytes, padding_bytes, batch_seconds);
 }
 
 void Proxy::request_local_router_input_ready(uint64_t iteration) {
@@ -7163,7 +7149,7 @@ void Proxy::prepared_forwarding_loop() {
         ScopedPreparedRange barrier(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/local_batch_barrier");
         synchronize_prepared_forwarding_batch(*batch, ++round);
         barrier.end();
-        const auto start = std::chrono::steady_clock::now();
+        const auto start = statistics_time();
         {
             ScopedPreparedRange stream_acquire(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/stream_lock");
             std::lock_guard<std::mutex> stream_lock(forwarding_stream_mutex_);
@@ -7183,7 +7169,7 @@ void Proxy::prepared_forwarding_loop() {
         }
         ScopedPreparedRange completion(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/completion_bookkeeping");
         const auto seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - start).count();
+            statistics_time() - start).count();
         completion.end();
         ScopedPreparedRange notifications(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/notification_handoff");
         enqueue_prepared_notifications(batch->notifications.data(), batch->notification_count);
@@ -7193,23 +7179,13 @@ void Proxy::prepared_forwarding_loop() {
             ScopedPreparedRange stats_lock(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/stats_lock");
             std::lock_guard<std::mutex> lock(forwarding_mutex_);
             stats_lock.end();
-            auto& stats = forwarding_iteration_stats_.at(batch->iteration);
-            ++stats.batch_count;
-            stats.total_bytes += batch->bytes;
-            stats.padding_bytes += batch->padding_bytes;
-            if (batch->bytes != 0) {
-                ++stats.bandwidth_sample_count;
-                stats.total_seconds += seconds;
-                const auto gbps = seconds > 0 ? batch->bytes / seconds / 1.0e9 : 0.0;
-                stats.sum_batch_bandwidth_gbytes_per_sec += gbps;
-                stats.sum_batch_bandwidth_gbits_per_sec += gbps * 8.0;
-            }
+            record_forwarding_batch(batch->iteration, batch->bytes, batch->padding_bytes, seconds);
             // These remain COMPLETED chunks, never preparation progress.
             forwarding_next_chunk_by_peer_[batch->peer_index] += batch->chunk_count;
         }
         ScopedPreparedRange logging(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/batch_counter_and_log");
-        forwarding_batches_issued_.fetch_add(1);
-        if (config_.nvlink_forward_log_batches) {
+        if (config_.collect_statistics()) forwarding_batches_issued_.fetch_add(1);
+        if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
             RDMA_PROXY_LOG_INFO("nvlink_forward_prepared_batch_complete iteration=", batch->iteration,
                 " peer_rank=", peers_[batch->peer_index].peer_rank,
                 " batch=", batch->batch_index, " chunks=", batch->chunk_count,
@@ -7317,7 +7293,7 @@ void Proxy::submit_forwarding_loop() {
         }
         barrier.end();
         if (cancelled()) return;
-        const auto start = std::chrono::steady_clock::now();
+        const auto start = statistics_time();
         {
             ScopedPreparedRange stream_acquire(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/stream_lock");
             std::lock_guard<std::mutex> stream_lock(forwarding_stream_mutex_);
@@ -7351,8 +7327,8 @@ void Proxy::submit_forwarding_loop() {
                 sync.end();
             }
         }
-        batch->copy_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - start).count();
+        if (config_.collect_statistics())
+            batch->copy_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         // This is the last access to the slot by X: Y can immediately retire it.
         ScopedPreparedRange signal(config_.nvlink_forward_prepared_nvtx_enabled,
                                    "nvlink_submit_epilogue/copy_done_publish");
@@ -7389,26 +7365,15 @@ void Proxy::epilogue_forwarding_loop() {
             ScopedPreparedRange stats_lock(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/stats_lock");
             std::lock_guard<std::mutex> lock(forwarding_mutex_);
             stats_lock.end();
-            if (forwarding_iteration_stats_.size() <= batch->iteration)
-                forwarding_iteration_stats_.resize(static_cast<std::size_t>(batch->iteration) + 1);
-            auto& stats = forwarding_iteration_stats_.at(batch->iteration);
-            if (!batch->local_source || batch->chunk_count != 0) ++stats.batch_count;
-            stats.total_bytes += batch->bytes;
-            stats.padding_bytes += batch->padding_bytes;
-            if (batch->bytes != 0) {
-                ++stats.bandwidth_sample_count;
-                stats.total_seconds += seconds;
-                const auto gbps = seconds > 0 ? batch->bytes / seconds / 1.0e9 : 0.0;
-                stats.sum_batch_bandwidth_gbytes_per_sec += gbps;
-                stats.sum_batch_bandwidth_gbits_per_sec += gbps * 8.0;
-            }
+            record_forwarding_batch(batch->iteration, batch->bytes, batch->padding_bytes, seconds,
+                                    !batch->local_source || batch->chunk_count != 0);
             // These remain COMPLETED chunks, never preparation progress.
             if (!batch->local_source)
                 forwarding_next_chunk_by_peer_[batch->peer_index] += batch->chunk_count;
         }
         ScopedPreparedRange logging(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/batch_counter_and_log");
-        forwarding_batches_issued_.fetch_add(1);
-        if (config_.nvlink_forward_log_batches) {
+        if (config_.collect_statistics()) forwarding_batches_issued_.fetch_add(1);
+        if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
             RDMA_PROXY_LOG_INFO("nvlink_forward_prepared_batch_complete iteration=", batch->iteration,
                 " peer_rank=", batch->local_source ? config_.node_rank : peers_[batch->peer_index].peer_rank,
                 " batch=", batch->batch_index, " chunks=", batch->chunk_count,
@@ -7484,7 +7449,7 @@ void Proxy::ping_pong2_forwarding_loop(int lane) {
         ScopedPreparedRange barrier(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/local_batch_barrier");
         synchronize_prepared_forwarding_batch(*batch, 2 * (batch->lane_round - 1) + lane + 1, lane);
         barrier.end();
-        const auto start = std::chrono::steady_clock::now();
+        const auto start = statistics_time();
         std::chrono::steady_clock::time_point copy_end;
         {
             ScopedPreparedRange stream_acquire(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/stream_lock");
@@ -7497,7 +7462,7 @@ void Proxy::ping_pong2_forwarding_loop(int lane) {
             submit.end();
             ScopedPreparedRange sync(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/stream_sync");
             synchronize_cuda_stream(forwarding_stream_, config_.mock_mode);
-            copy_end = std::chrono::steady_clock::now();
+            copy_end = statistics_time();
             sync.end();
         } // Unlock the stream before making the next lane runnable.
         {
@@ -7525,23 +7490,13 @@ void Proxy::ping_pong2_forwarding_loop(int lane) {
             ScopedPreparedRange stats_lock(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/stats_lock");
             std::lock_guard<std::mutex> lock(forwarding_mutex_);
             stats_lock.end();
-            auto& stats = forwarding_iteration_stats_.at(batch->iteration);
-            ++stats.batch_count;
-            stats.total_bytes += batch->bytes;
-            stats.padding_bytes += batch->padding_bytes;
-            if (batch->bytes != 0) {
-                ++stats.bandwidth_sample_count;
-                stats.total_seconds += seconds;
-                const auto gbps = seconds > 0 ? batch->bytes / seconds / 1.0e9 : 0.0;
-                stats.sum_batch_bandwidth_gbytes_per_sec += gbps;
-                stats.sum_batch_bandwidth_gbits_per_sec += gbps * 8.0;
-            }
+            record_forwarding_batch(batch->iteration, batch->bytes, batch->padding_bytes, seconds);
             // These remain COMPLETED chunks, never preparation progress.
             forwarding_next_chunk_by_peer_[batch->peer_index] += batch->chunk_count;
         }
         ScopedPreparedRange logging(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/batch_counter_and_log");
-        forwarding_batches_issued_.fetch_add(1);
-        if (config_.nvlink_forward_log_batches) {
+        if (config_.collect_statistics()) forwarding_batches_issued_.fetch_add(1);
+        if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
             RDMA_PROXY_LOG_INFO("nvlink_forward_prepared_batch_complete iteration=", batch->iteration,
                 " peer_rank=", peers_[batch->peer_index].peer_rank,
                 " batch=", batch->batch_index, " chunks=", batch->chunk_count,
@@ -7717,7 +7672,7 @@ void Proxy::forwarding_ready_loop() {
                     }
 
                     std::size_t advanced = 0;
-                    const auto availability_start = std::chrono::steady_clock::now();
+                    const auto availability_start = statistics_time();
                     while (!forwarding_stop_.load()) {
                         if (finite_iterations && next_ready_chunk >= total_chunks) {
                             break;
@@ -7735,12 +7690,7 @@ void Proxy::forwarding_ready_loop() {
                         ++next_ready_chunk;
                         ++advanced;
                     }
-                    const auto availability_elapsed_ns =
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - availability_start).count();
-                    forwarding_batch_available_calls_.fetch_add(1);
-                    forwarding_batch_available_total_ns_.fetch_add(
-                        static_cast<uint64_t>(std::max<int64_t>(0, availability_elapsed_ns)));
+                    record_availability(availability_start);
 
                     if (advanced == 0) {
                         continue;
@@ -7764,19 +7714,14 @@ void Proxy::forwarding_ready_loop() {
                         std::min(forward_threshold_tokens, forwarding_tokens - batch_start_token);
                     const auto required_count = config_.router_dynamic_routing_enabled ? 1 : iteration + 1;
 
-                    const auto availability_start = std::chrono::steady_clock::now();
+                    const auto availability_start = statistics_time();
                     const bool batch_available = forwarding_batch_available(
                         peer,
                         chunks,
                         batch_start_token,
                         batch_tokens,
                         required_count);
-                    const auto availability_elapsed_ns =
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - availability_start).count();
-                    forwarding_batch_available_calls_.fetch_add(1);
-                    forwarding_batch_available_total_ns_.fetch_add(
-                        static_cast<uint64_t>(std::max<int64_t>(0, availability_elapsed_ns)));
+                    record_availability(availability_start);
 
                     if (!batch_available) {
                         continue;
@@ -7859,26 +7804,13 @@ void Proxy::forwarding_loop(int lane) {
             // are committed before releasing the next producer.
             pass_turn(std::move(completion.handoff), 1 - lane);
             wait_for_forward_event(completion.end);
-            const auto seconds = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - completion.start).count();
-            {
+            const auto seconds = std::chrono::duration<double>(statistics_time() - completion.start).count();
+            if (config_.collect_statistics()) {
                 std::lock_guard<std::mutex> lock(forwarding_mutex_);
-                if (forwarding_iteration_stats_.size() <= completion.iteration) {
-                    forwarding_iteration_stats_.resize(completion.iteration + 1);
-                }
-                auto& stats = forwarding_iteration_stats_[completion.iteration];
-                ++stats.batch_count;
-                stats.total_bytes += completion.bytes;
-                if (completion.bytes != 0) {
-                    ++stats.bandwidth_sample_count;
-                    stats.total_seconds += seconds;
-                    const double gbps = seconds > 0 ? completion.bytes / seconds / 1.0e9 : 0.0;
-                    stats.sum_batch_bandwidth_gbytes_per_sec += gbps;
-                    stats.sum_batch_bandwidth_gbits_per_sec += gbps * 8.0;
-                }
+                record_forwarding_batch(completion.iteration, completion.bytes, 0, seconds);
             }
             forwarding_batches_in_flight_.fetch_sub(1);
-            if (config_.nvlink_forward_log_batches) {
+            if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
                 RDMA_PROXY_LOG_INFO("nvlink_forward_ping_pong_batch_complete iteration=", completion.iteration,
                                     " local_gpu=", config_.local_gpu_index,
                                     " lane=", lane == 0 ? "A" : "B",
@@ -8057,7 +7989,7 @@ void Proxy::forwarding_loop(int lane) {
                         chunks[last_chunk].start_token + chunks[last_chunk].num_tokens;
                     const auto batch_tokens = batch_end_token - batch_start_token;
 
-                    if (config_.nvlink_forward_log_batches) {
+                    if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
                         RDMA_PROXY_LOG_INFO("nvlink_forward_out_of_order_batch_ready iteration=", iteration,
                                             " local_rank=", config_.node_rank,
                                             " local_gpu=", config_.local_gpu_index,
@@ -8082,7 +8014,7 @@ void Proxy::forwarding_loop(int lane) {
                         forwarding_out_of_order_next_batch_by_peer_.at(peer_index) = command_sequence;
                     }
                     forwarding_out_of_order_issued_chunks_by_peer_[peer_index].fetch_add(batch_chunks);
-                    forwarding_batches_issued_.fetch_add(1);
+                    if (config_.collect_statistics()) forwarding_batches_issued_.fetch_add(1);
                     complete_batch(std::move(completion));
                     progressed = true;
                 } else if (dynamic_threshold) {
@@ -8156,7 +8088,7 @@ void Proxy::forwarding_loop(int lane) {
                         chunks[last_chunk].start_token + chunks[last_chunk].num_tokens;
                     const auto batch_tokens = batch_end_token - batch_start_token;
 
-                    if (config_.nvlink_forward_log_batches) {
+                    if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
                         RDMA_PROXY_LOG_INFO("nvlink_forward_dynamic_batch_ready iteration=", iteration,
                                             " local_rank=", config_.node_rank,
                                             " local_gpu=", config_.local_gpu_index,
@@ -8178,7 +8110,7 @@ void Proxy::forwarding_loop(int lane) {
                         std::lock_guard<std::mutex> lock(forwarding_mutex_);
                         forwarding_next_chunk_by_peer_.at(peer_index) = next_chunk + batch_chunks;
                     }
-                    forwarding_batches_issued_.fetch_add(1);
+                    if (config_.collect_statistics()) forwarding_batches_issued_.fetch_add(1);
                     complete_batch(std::move(completion));
                     progressed = true;
                 } else {
@@ -8208,7 +8140,7 @@ void Proxy::forwarding_loop(int lane) {
                         continue;
                     }
 
-                    if (config_.nvlink_forward_log_batches) {
+                    if (config_.collect_statistics() && config_.nvlink_forward_log_batches) {
                         RDMA_PROXY_LOG_INFO("nvlink_forward_batch_ready iteration=", iteration,
                                             " local_rank=", config_.node_rank,
                                             " local_gpu=", config_.local_gpu_index,
@@ -8245,7 +8177,7 @@ void Proxy::forwarding_loop(int lane) {
                         std::lock_guard<std::mutex> lock(forwarding_mutex_);
                         forwarding_next_batch_by_peer_.at(peer_index) = next_batch + 1;
                     }
-                    forwarding_batches_issued_.fetch_add(1);
+                    if (config_.collect_statistics()) forwarding_batches_issued_.fetch_add(1);
                     complete_batch(std::move(completion));
                     progressed = true;
                 }
@@ -8257,6 +8189,45 @@ void Proxy::forwarding_loop(int lane) {
         }
     } catch (const std::exception& e) {
         set_forwarding_error(e.what());
+    }
+}
+
+void Proxy::record_availability(std::chrono::steady_clock::time_point start) {
+    if (!config_.collect_statistics()) return;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    forwarding_batch_available_calls_.fetch_add(1);
+    forwarding_batch_available_total_ns_.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, elapsed)));
+}
+
+Proxy::ForwardingIterationStats& Proxy::forwarding_stats(uint64_t iteration) {
+    // Index by transport epoch, independent of saved-route replay order.
+    // A local batch can arrive before run_iteration, and an empty dispatch
+    // can reach the reader without any batches. Reset each slot exactly once.
+    const auto index = config_.statistics_mode == StatisticsMode::Bounded ?
+        iteration % config_.statistics_capacity : iteration;
+    if (forwarding_iteration_stats_.size() <= index) forwarding_iteration_stats_.resize(index + 1);
+    auto& stats = forwarding_iteration_stats_[index];
+    if (stats.iteration != iteration) {
+        stats = {};
+        stats.iteration = iteration;
+    }
+    return stats;
+}
+
+void Proxy::record_forwarding_batch(uint64_t iteration, std::size_t bytes, std::size_t padding,
+                                    double seconds, bool count_batch) {
+    if (!config_.collect_statistics()) return;
+    auto& stats = forwarding_stats(iteration);
+    if (count_batch) ++stats.batch_count;
+    stats.total_bytes += bytes;
+    stats.padding_bytes += padding;
+    if (bytes) {
+        ++stats.bandwidth_sample_count;
+        stats.total_seconds += seconds;
+        const double gbps = seconds > 0 ? bytes / seconds / 1.0e9 : 0.0;
+        stats.sum_batch_bandwidth_gbytes_per_sec += gbps;
+        stats.sum_batch_bandwidth_gbits_per_sec += gbps * 8.0;
     }
 }
 
@@ -8340,6 +8311,7 @@ void Proxy::wait_for_forwarding_iteration(uint64_t iteration) {
                 forwarding_rounds_ || config_.nvlink_forward_notification_scheduling_diagnostics) {
                 drain_forwarding_iteration_notifications(iteration);
             }
+            if (!config_.collect_statistics()) return;
             if (config_.nvlink_forward_notification_scheduling_diagnostics) {
                 const auto d = cuda_buffers_.router_notification_scheduling_diagnostics();
                 const auto rounds = forwarding_rounds_ ? forwarding_rounds_->rounds : 0;
@@ -8361,9 +8333,7 @@ void Proxy::wait_for_forwarding_iteration(uint64_t iteration) {
             ForwardingIterationStats stats;
             if (config_.nvlink_forward_synchronize_batches) {
                 std::lock_guard<std::mutex> lock(forwarding_mutex_);
-                if (forwarding_iteration_stats_.size() > iteration) {
-                    stats = forwarding_iteration_stats_[static_cast<std::size_t>(iteration)];
-                }
+                stats = forwarding_stats(iteration);
             }
             const double avg_batch_gbytes_per_sec = stats.bandwidth_sample_count > 0 ?
                 stats.sum_batch_bandwidth_gbytes_per_sec /
@@ -8578,10 +8548,8 @@ void Proxy::report_rdma_bandwidth_summary() {
             << " forwarding_batch_available_avg_us_per_batch="
                 << forwarding_availability_avg_us_per_batch;
 
-    if (config_.rdma_bandwidth_summary_dir.empty()) {
-        rdma_bandwidth_reports_.push_back(summary.str());
-        return;
-    }
+    rdma_bandwidth_summary_ = summary.str();
+    if (config_.rdma_bandwidth_summary_dir.empty()) return;
 
     std::filesystem::path dir(config_.rdma_bandwidth_summary_dir);
     std::filesystem::create_directories(dir);
@@ -8596,7 +8564,7 @@ void Proxy::report_rdma_bandwidth_summary() {
         if (!out) {
             throw std::runtime_error("failed to write RDMA bandwidth summary file: " + tmp_path);
         }
-        out << summary.str() << '\n';
+        out << rdma_bandwidth_summary_ << '\n';
         out.close();
         if (!out) {
             throw std::runtime_error("failed to flush RDMA bandwidth summary file: " + tmp_path);
@@ -8617,9 +8585,10 @@ void Proxy::report_iteration(
     const std::vector<IterationAssignment>& assignments,
     std::size_t verification_errors,
     std::size_t validation_errors) {
+    if (!config_.collect_statistics()) return;
     const double gbps = seconds > 0.0 ? (static_cast<double>(total_bytes) * 8.0 / seconds / 1.0e9) : 0.0;
     const double latency_us = seconds * 1.0e6;
-    rdma_iteration_bandwidth_gbps_.push_back(gbps);
+    append_statistic(rdma_iteration_bandwidth_gbps_, gbps);
 
     // Print the measured bandwidth block after metadata timings at shutdown.
     std::ostringstream report;
@@ -8633,7 +8602,7 @@ void Proxy::report_iteration(
            << " bandwidth_gbps=" << std::fixed << std::setprecision(3) << gbps
            << " immediate_mismatches=" << verification_errors
            << " validation_errors=" << validation_errors;
-    rdma_bandwidth_reports_.push_back(report.str());
+    append_statistic(rdma_bandwidth_reports_, report.str());
 
     if (config_.log_marker_wait_reports) {
         for (std::size_t peer_index = 0; peer_index < peers_.size(); ++peer_index) {

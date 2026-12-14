@@ -16,7 +16,7 @@ namespace rdma_proxy {
 class DownReadyTrace {
 public:
     ~DownReadyTrace();
-    uintptr_t configure(int device, int groups, int timeout_ms, bool mock);
+    uintptr_t configure(int device, int groups, int timeout_ms, bool mock, bool collect_statistics = true);
     void reset(uint64_t iteration, bool backward = false);
     void poll();
     void cancel();
@@ -35,6 +35,7 @@ private:
     std::atomic<bool> active_{false};
     int32_t* host_{nullptr};
     bool mock_{false};
+    bool collect_statistics_{true};
     int device_{0}, groups_{0}, previous_{0}, timeout_ms_{0};
     uint64_t iteration_{0};
     bool armed_{false}, complete_{false}, cancelled_{false};

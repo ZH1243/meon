@@ -156,6 +156,7 @@ class BenchmarkMetadataBackend:
     first_compute_reserved = False
     uniform_iterations_supported = False
     uniform_iterations = False
+    collect_statistics = True
     caller_inputs = False
     reuse_after_agreement = False
     score_slots = False
@@ -301,17 +302,20 @@ class BenchmarkMetadataBackend:
         if dist.get_world_size(group=self.group) not in (8, 16):
             raise ValueError("benchmark metadata requires one or two torchrun nodes with eight ranks each")
 
-    def agree_backward_mode(self, enabled):
+    def agree_backward_mode(self, enabled, *, persistent=False):
         """Join all application ranks before native initialization chooses its transport layout."""
         self._open_group(self.torch.distributed)
         mode = enabled if isinstance(enabled, bool) else None
         if mode is not None and (self.num_experts, self.top_k) != (128, 8):
             mode = (mode, self.num_experts, self.top_k)
+        if persistent and mode is not None:
+            # Incompatible shutdown policies must fail before native setup.
+            mode = ("persistent", mode)
         modes = self._all(mode)
         if None in modes:
             raise ValueError("enable_backward must be a bool on every rank")
         if len(set(modes)) != 1:
-            raise ValueError(f"all ranks must agree on enable_backward, num_experts and top_k, got {modes}")
+            raise ValueError(f"all ranks must agree on enable_backward, num_experts and top_k, and persistent, got {modes}")
         self.score_slots = enabled
 
     def connect(self, peer_reuse):
@@ -702,18 +706,18 @@ class BenchmarkMetadataBackend:
         native_submit = self.native_forwarding_submit if split else None
         caller_forwarding = split and native_submit is None and self.wait_local_staging is not None
         try:
-            started = time.perf_counter_ns()
+            started = time.perf_counter_ns() if self.collect_statistics else 0
             if not self.caller_inputs:
                 self._generate(iteration)
             self.stream.synchronize()
-            r_ready = time.perf_counter_ns()
+            r_ready = time.perf_counter_ns() if self.collect_statistics else 0
             # Drain readers of both the peer records and our outgoing snapshot
             # before this rank or its peers can overwrite either for the next epoch.
             reuse_start = r_ready
             if not self.uniform_iterations and not self.caller_inputs and iteration and self.retire_routing is not None:
                 self._check(self.retire_routing(self.handle, iteration - 1),
                             "retiring the previous benchmark routing")
-                reuse_start = time.perf_counter_ns()
+                reuse_start = time.perf_counter_ns() if self.collect_statistics else 0
             if self.reuse_after_agreement:
                 # Every rank validated retirement before admitting this forward.
                 reuse_barrier = "call_agreement"
@@ -725,7 +729,7 @@ class BenchmarkMetadataBackend:
                 else:
                     reuse_barrier = "gloo"
                     self._barrier()
-                exchange_start = time.perf_counter_ns()
+                exchange_start = time.perf_counter_ns() if self.collect_statistics else 0
             (native_submit or self.session.submit)(iteration + 1, self.plan, self.stream)
             if on_exchange_submitted is not None:
                 on_exchange_submitted()
@@ -734,8 +738,8 @@ class BenchmarkMetadataBackend:
             elif split:
                 self.session.check(self.wait_metadata(self.session.handle, iteration + 1))
             else:
-                counters = self.session.wait()
-            exchanged = time.perf_counter_ns()
+                counters = self.session.wait() if self.collect_statistics else self.session.wait_stats()
+            exchanged = time.perf_counter_ns() if self.collect_statistics else 0
             if split and trace_route_views:
                 self.torch.cuda.nvtx.mark("meon/metadata/ready")
             if caller_forwarding:
@@ -746,7 +750,7 @@ class BenchmarkMetadataBackend:
                     record, host = self._collect_route_views(iteration)
             else:
                 record, host = self._collect_route_views(iteration)
-            collected = time.perf_counter_ns()
+            collected = time.perf_counter_ns() if self.collect_statistics else 0
             if split:
                 trace_range = self.torch.cuda.nvtx.range if trace_route_views else nullcontext
                 with trace_range("meon/metadata/install_before_staging"):
@@ -755,7 +759,7 @@ class BenchmarkMetadataBackend:
                     self._check(status, "installing early benchmark metadata")
             else:
                 self._install(iteration, record, host)
-            installed = time.perf_counter_ns()
+            installed = time.perf_counter_ns() if self.collect_statistics else 0
             # Binding needs only the installed route and its live dimensions.
             extents = None
             if compute_extents:
@@ -771,28 +775,29 @@ class BenchmarkMetadataBackend:
                 # of where the views bind.
                 with trace_range("meon/metadata/wait_staging"):
                     counters = self.session.wait_stats()
-                staged = time.perf_counter_ns()
+                staged = time.perf_counter_ns() if self.collect_statistics else 0
                 with trace_range("meon/metadata/release_staged_input"):
                     self._check(self.complete_staging(self.handle, iteration), "releasing staged benchmark input")
-                released = time.perf_counter_ns()
-            # The split wait returns a caller-owned ctypes copy. Keep that copy and
-            # scalar timing/mode values independently of the route's lifetime.
-            has_source_snapshot = self.source_snapshot_view is not None
-            weight_storage = "unweighted"
-            if self.weighted:
-                weight_storage = "exchange_device" if self.direct_weights else "host_upload"
-            forwarding_handoff = "none"
-            if native_submit is not None:
-                forwarding_handoff = "exchange_worker"
-            elif caller_forwarding:
-                forwarding_handoff = "caller"
-            snapshot = _PreparationStats(
-                started, r_ready, reuse_start, exchange_start, exchanged, collected, installed, staged,
-                split, counters, batched_views=self.batched_route_view is not None,
-                source_snapshot=has_source_snapshot, borrowed_source=has_source_snapshot and self.borrow_source_route,
-                device_indices=self.device_indices is not None, weight_storage=weight_storage,
-                forwarding_handoff=forwarding_handoff, reuse_barrier=reuse_barrier)
-            self._last_stats = snapshot if split else snapshot.report
+                released = time.perf_counter_ns() if self.collect_statistics else 0
+            if self.collect_statistics:
+                # The split wait returns a caller-owned ctypes copy. Keep that copy and
+                # scalar timing/mode values independently of the route's lifetime.
+                has_source_snapshot = self.source_snapshot_view is not None
+                weight_storage = "unweighted"
+                if self.weighted:
+                    weight_storage = "exchange_device" if self.direct_weights else "host_upload"
+                forwarding_handoff = "none"
+                if native_submit is not None:
+                    forwarding_handoff = "exchange_worker"
+                elif caller_forwarding:
+                    forwarding_handoff = "caller"
+                snapshot = _PreparationStats(
+                    started, r_ready, reuse_start, exchange_start, exchanged, collected, installed, staged,
+                    split, counters, batched_views=self.batched_route_view is not None,
+                    source_snapshot=has_source_snapshot, borrowed_source=has_source_snapshot and self.borrow_source_route,
+                    device_indices=self.device_indices is not None, weight_storage=weight_storage,
+                    forwarding_handoff=forwarding_handoff, reuse_barrier=reuse_barrier)
+                self._last_stats = snapshot if split else snapshot.report
             if self.uniform_iterations or self.caller_inputs:
                 self._pending_retirement = iteration
             self.next_iteration += 1

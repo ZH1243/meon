@@ -450,7 +450,7 @@ void CudaBuffers::initialize() {
             /*nonblocking=*/true,
             config_.mock_mode);
 #if RDMA_PROXY_HAVE_CUDA
-        if (!config_.mock_mode) {
+        if (!config_.mock_mode && config_.collect_statistics()) {
             cudaEvent_t start_event = nullptr;
             cudaEvent_t end_event = nullptr;
             check_cuda(cudaEventCreate(&start_event),
@@ -2204,7 +2204,7 @@ void CudaBuffers::reset_router_computation_iteration_locked(uint64_t iteration) 
     cpu_scatter_submitted_ = false;
     cpu_scatter_ready_cv_.notify_all();
 
-    {
+    if (config_.collect_statistics()) {
         std::lock_guard<std::mutex> timing_lock(
             router_computation_timing_mutex_);
         router_computation_timing_initialized_ = true;
@@ -2840,6 +2840,7 @@ void CudaBuffers::flush_router_notification_publication() {
 }
 
 void CudaBuffers::record_router_computation_start() {
+    if (!config_.collect_statistics()) return;
     std::lock_guard<std::mutex> lock(router_computation_timing_mutex_);
     if (router_computation_start_recorded_) return;
     if (!router_computation_timing_initialized_) {

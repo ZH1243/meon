@@ -149,7 +149,7 @@ class ReturnExchange:
         torch.cuda.synchronize(device)
         self.closed = False
         self.wakeups = None
-        self.completion_wait_ns = {}
+        self.completion_wait_ns = {} if getattr(options, "collect_statistics", True) else None
         try:
             if self.world < 2:
                 raise ValueError("return-token-results requires at least two local GPUs")
@@ -323,8 +323,10 @@ class ReturnExchange:
 
     def gather_completion(self, phase, iteration, value=True):
         stage = f"{phase}-{iteration}"
-        start = time.perf_counter_ns()
         gather = self.wakeups.gather if self.wakeups is not None else self.control.gather
+        if self.completion_wait_ns is None:
+            return gather(stage, value)
+        start = time.perf_counter_ns()
         result = gather(stage, value)
         self.completion_wait_ns[phase] = time.perf_counter_ns() - start
         return result

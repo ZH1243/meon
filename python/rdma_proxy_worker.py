@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 import ctypes
@@ -1457,16 +1458,18 @@ class DownProjectionRunner:
         self.return_exchange = None
         self.intra_node_combine = None
         self._trace_first_combine_launch = self.combine and previous is None
-        self.flops = 2 * routes * hidden * output_dim
+        timing = getattr(options, "collect_statistics", True)
+        self.flops = 2 * routes * hidden * output_dim if timing else 0
         if previous is not None:
             self.reset_start, self.reset_end = previous.reset_start, previous.reset_end
             self.mapping_start, self.gemm_start, self.end = previous.mapping_start, previous.gemm_start, previous.end
             return
-        self.reset_start = torch.cuda.Event(enable_timing=True)
-        self.reset_end = torch.cuda.Event(enable_timing=True)
-        self.mapping_start = torch.cuda.Event(enable_timing=True)
-        self.gemm_start = torch.cuda.Event(enable_timing=True)
-        self.end = torch.cuda.Event(enable_timing=True)
+        self.reset_start = torch.cuda.Event(enable_timing=True) if timing else None
+        self.mapping_start = torch.cuda.Event(enable_timing=True) if timing else None
+        self.gemm_start = torch.cuda.Event(enable_timing=True) if timing else None
+        # These two events also order consumers, resets and buffer reuse.
+        self.reset_end = torch.cuda.Event(enable_timing=timing)
+        self.end = torch.cuda.Event(enable_timing=timing)
         torch.cuda.synchronize(up.cuda_device_id)
         identity_indices = self.kernel_options.identity_row_indices
         print(f"DownGEMM configured: device_capacity={up.device_capacity} "
@@ -1584,7 +1587,8 @@ class DownProjectionRunner:
             # Warm the selected down kernel using the prepared scatter addresses.
             self.launch_gemm()
             for event in (self.reset_start, self.reset_end, self.mapping_start, self.gemm_start, self.end):
-                event.record()
+                if event is not None:
+                    event.record()
             # The full clear above initialized even rows first used by a later
             # route. Warmup itself wrote the synthetic mapping's compact prefixes.
             self._written_output_rows = self.combine_valid_rows.tolist() if self.combine else None
@@ -1725,7 +1729,8 @@ class DownProjectionRunner:
     def reset_outputs(self, written_rows=None):
         """Clear the last writer's compact prefixes, or initialize the full destinations."""
         with self.up.torch.inference_mode():
-            self.reset_start.record()
+            if self.reset_start is not None:
+                self.reset_start.record()
             if written_rows is not None:
                 for source, output in enumerate(self.registered_outputs):
                     rows = written_rows[source]
@@ -1783,7 +1788,8 @@ class DownProjectionRunner:
                 # A caller can launch again without finish_iteration. In that
                 # case the footprint of this new write is unknown.
                 self._written_output_rows = None
-            self.mapping_start.record()
+            if self.mapping_start is not None:
+                self.mapping_start.record()
             self.finish_wave_schedule(wait_for_metadata)
             if wait_for_wave_schedule is not None:
                 # QuACK setup inspected only the views' layout. Join the native
@@ -1799,7 +1805,8 @@ class DownProjectionRunner:
                 self.route_weights.copy_(self.up.route_weights_stacked[source, index])
             if self.return_exchange is not None:
                 self.return_exchange.publish_counts()
-            self.gemm_start.record()
+            if self.gemm_start is not None:
+                self.gemm_start.record()
             self._log_combine_startup("scatter updates submitted")
             if self.intra_node_combine is not None:
                 self._log_combine_startup("intra-node mapping-ready event record begin")
@@ -1954,6 +1961,12 @@ def build_proxy_argv(
     if args.num_forward_calls is not None:
         # Older native libraries accept only this spelling.
         generated_args.append(f"--num_iterations={args.num_forward_calls}")
+    if args.concurrent_kernel:
+        # Never let a native JSON setting disable timing events that Python
+        # will record or query. Embedded sessions set the parser defaults.
+        generated_args.append(f"--statistics_mode={getattr(args, 'statistics_mode', None) or 'full'}")
+        if hasattr(args, "statistics_capacity"):
+            generated_args.append(f"--statistics_capacity={args.statistics_capacity}")
     if getattr(args, "pooled_up_gemm", None) is not None:
         generated_args.append(f"--router_pooled_up_gemm_enabled={str(args.pooled_up_gemm).lower()}")
     generated_args.append("--router_backward_dispatch_enabled=" + str(getattr(args, "benchmark_backward", False)).lower())
@@ -2563,7 +2576,14 @@ def proxy_iterations(
     caller_allocated_outputs = training is not None and training.caller_allocated_outputs
     if down_options is not None:
         down_options.score_returns = delayed_backward
-    report_timings = training is None or trace_up_launch or down_options.trace_down_ready
+    persistent = training is not None and training.persistent
+    legacy_statistics = training is not None and training._legacy_statistics
+    collect_statistics = training is None or training.statistics_mode != "disabled"
+    report_timings = collect_statistics and (not legacy_statistics or trace_up_launch or down_options.trace_down_ready)
+    history_limit = None if report_timings else 0
+    if training is not None and training.statistics_mode == "bounded":
+        history_limit = training.statistics_capacity
+    down_options.collect_statistics = collect_statistics
 
     def check_backward_api():
         if backward_enabled and not all(hasattr(library, "rdma_proxy_" + name) for name in
@@ -2638,7 +2658,8 @@ def proxy_iterations(
         if training is not None:
             if benchmark_metadata is None:
                 raise RuntimeError("the embedded API requires native benchmark metadata exchange")
-            benchmark_metadata.agree_backward_mode(training.enable_backward)
+            benchmark_metadata.collect_statistics = collect_statistics
+            benchmark_metadata.agree_backward_mode(training.enable_backward, persistent=persistent)
             if delayed_backward:
                 benchmark_metadata._setup_step("checking native backward support", check_backward_api)
         elif backward_enabled:
@@ -2681,8 +2702,8 @@ def proxy_iterations(
         if trace_up_launch and benchmark_metadata is not None:
             benchmark_metadata.enable_handoff_trace()
             prepare_epoch = partial(prepare_epoch, trace_route_views=True)
-        routing_times_ns = []
-        benchmark_timings = []
+        routing_times_ns = deque(maxlen=history_limit)
+        benchmark_timings = deque(maxlen=history_limit)
         extents = None
         reserve_first = getattr(benchmark_metadata, "reserve_first_compute", None)
         first_reserved = bool(reserve_first and reserve_first(
@@ -2727,7 +2748,8 @@ def proxy_iterations(
                     require_proxy_success(library, reserve(handle, columns), "reserving threaded CPU scatter staging")
             if not first_reserved:
                 extents, elapsed = prepare_epoch(0)
-                routing_times_ns.append(elapsed)
+                if benchmark_metadata is None:
+                    routing_times_ns.append((0, elapsed))
         grouped_gemm = GroupedGemmRunner(
             torch,
             device_buffers,
@@ -2856,10 +2878,10 @@ def proxy_iterations(
             torch.cuda.current_stream(cuda_device_id).synchronize()
             print(f"Benchmark compute prepared before route 0: output_capacity_rows={grouped_gemm.output_storage.shape[0]}",
                   flush=True)
-        iteration_throughputs = []
-        pipeline_timings: list[tuple[int, float]] = []
-        down_timings = []
-        down_traces = []
+        iteration_throughputs = deque(maxlen=history_limit)
+        pipeline_timings = deque(maxlen=history_limit)
+        down_timings = deque(maxlen=history_limit)
+        down_traces = deque(maxlen=history_limit)
         kernel_finished = torch.cuda.Event(enable_timing=False, blocking=False)
 
         prepare_early = getattr(library, "rdma_proxy_prepare_early_up", None)
@@ -2946,35 +2968,41 @@ def proxy_iterations(
 
         def submit_up_on_current_stream():
             launch_up()
-            if benchmark_metadata is not None and not grouped_gemm.empty_epoch:
+            if report_timings and benchmark_metadata is not None and not grouped_gemm.empty_epoch:
                 return time.perf_counter_ns()
             return None
 
-        def refresh_runner(iteration, previous, *, bind_extents=None, publication_marks=None, native_requested=False):
+        def refresh_runner(iteration, previous, *, bind_extents=None, on_coordinator=False,
+                           publication_marks=None, native_requested=False):
             down = previous
             registered_scatter = None
             wave_views = None
             reference_setup_ns = 0
-            if return_maps is not None and publication_marks is None:
+            if return_maps is not None and not on_coordinator:
                 # Remote contributions can require both maps even when this
                 # computing rank has no expert work this epoch.
                 return_maps.start(iteration)
             counts = get_expert_counts(library, handle)
             computation_tokens.value = sum(counts)
-            if publication_marks is not None:
-                publication_marks["expert_counts"] = time.perf_counter_ns()
+            if on_coordinator:
+                if publication_marks is not None:
+                    publication_marks["expert_counts"] = time.perf_counter_ns()
                 if down is not None:
                     if native_requested:
                         registered_scatter = async_scatter.reserved_views(grouped_gemm, computation_tokens.value)
-                        publication_marks["scatter_views"] = time.perf_counter_ns()
+                        if publication_marks is not None:
+                            publication_marks["scatter_views"] = time.perf_counter_ns()
                     else:
                         registered_scatter = async_scatter.register_reserved(
                             library, handle, grouped_gemm, computation_tokens.value)
-                        publication_marks["scatter_register"] = time.perf_counter_ns()
+                        if publication_marks is not None:
+                            publication_marks["scatter_register"] = time.perf_counter_ns()
                 if not native_requested:
-                    publication_marks["request_begin"] = time.perf_counter_ns()
+                    if publication_marks is not None:
+                        publication_marks["request_begin"] = time.perf_counter_ns()
                     status = prepare_local(handle, iteration)
-                    publication_marks["request_end"] = time.perf_counter_ns()
+                    if publication_marks is not None:
+                        publication_marks["request_end"] = time.perf_counter_ns()
                     require_proxy_success(library, status, "requesting local gather publication")
             if down_schedule is not None and computation_tokens.value:
                 wave_views = down_schedule.start(iteration, counts)
@@ -2992,7 +3020,7 @@ def proxy_iterations(
                     publication_marks["down_runner"] = time.perf_counter_ns()
                 if down.cpu_scatter:
                     down.configure_cpu_scatter(library, handle, already_registered=registered_scatter is not None)
-            if publication_marks is not None and return_maps is not None:
+            if on_coordinator and return_maps is not None:
                 return_maps.start(iteration)
             if down is not None:
                 if down.output_reset_policy == "end-of-iteration" and not down.combine:
@@ -3001,10 +3029,12 @@ def proxy_iterations(
                     return_exchange.bind_down(down)
                     if down_options.check_projections and down.route_weights is not None:
                         from projection_validation import configure_original_reference
-                        reference_begin = time.perf_counter_ns()
+                        if report_timings:
+                            reference_begin = time.perf_counter_ns()
                         configure_original_reference(grouped_gemm, down, library, handle, return_exchange,
                                                      num_experts=num_experts, iteration=iteration)
-                        reference_setup_ns = time.perf_counter_ns() - reference_begin
+                        if report_timings:
+                            reference_setup_ns = time.perf_counter_ns() - reference_begin
             return down, wave_views, reference_setup_ns
 
         def prepare_proxy(iteration):
@@ -3014,11 +3044,13 @@ def proxy_iterations(
         setup_stream = torch.cuda.current_stream(cuda_device_id) if can_launch_early else None
 
         def prepare_on_coordinator(iteration, previous, publication_marks, native_requested):
-            publication_marks["handoff"] = time.perf_counter_ns()
+            if publication_marks is not None:
+                publication_marks["handoff"] = time.perf_counter_ns()
             # CUDA device and current stream are host-thread local.
             with torch.cuda.device(cuda_device_id), torch.cuda.stream(setup_stream):
-                publication_marks["setup_context"] = time.perf_counter_ns()
-                refreshed = refresh_runner(iteration, previous,
+                if publication_marks is not None:
+                    publication_marks["setup_context"] = time.perf_counter_ns()
+                refreshed = refresh_runner(iteration, previous, on_coordinator=True,
                                            publication_marks=publication_marks, native_requested=native_requested)
                 prepare_proxy(iteration)
                 return refreshed
@@ -3062,9 +3094,10 @@ def proxy_iterations(
             if bind_request is not None:
                 binding_job = coordinator.submit(bind_on_coordinator, bind_request)
             prepared = Future()
-            publication_marks = {}
+            publication_marks = {} if report_timings else None
             prepare = partial(prepare_on_coordinator, iteration, down, publication_marks, use_native_publication)
-            publication_marks["submit"] = time.perf_counter_ns()
+            if publication_marks is not None:
+                publication_marks["submit"] = time.perf_counter_ns()
             payload = submit_coordinator(run_on_coordinator, iteration, queued_start=coordinator_start,
                                          prepare=prepare, prepared=prepared)
             if compute_scope is not None:
@@ -3078,18 +3111,25 @@ def proxy_iterations(
         launch_up = grouped_gemm.launch
         query_launch_state = publication_state
         early_compute_stream = torch.cuda.stream
-        format_split_stats = partial(getattr, benchmark_metadata, "last_stats")
+
+        def format_split_stats():
+            # Keep the traced handoff even when the caller only wants NVTX.
+            if report_timings:
+                return benchmark_metadata.last_stats
+
         up_trace = None
         if trace_up_launch:
             from up_launch_timing import UpLaunchTiming
             entry = grouped_gemm.quack_gemm if activation is None else grouped_gemm.quack_gemm_act
-            if "plan_observer" not in inspect.signature(entry).parameters:
+            if report_timings and "plan_observer" not in inspect.signature(entry).parameters:
                 raise RuntimeError("--trace-up-launch requires a QuACK checkout with plan_observer "
                                    "support. Select it with --quack-root or QUACK_ROOT.")
-            up_trace = UpLaunchTiming(torch.cuda.nvtx)
+            up_trace = UpLaunchTiming(torch.cuda.nvtx, capacity=history_limit)
             bind_routing = up_trace.timed("bind_routing", partial(bind_routing, timed=up_trace.timed))
             submit_coordinator = up_trace.timed("coordinator_submit", submit_coordinator)
-            launch_up = up_trace.timed("up_call", partial(launch_up, plan_observer=up_trace.mark))
+            if report_timings:
+                launch_up = partial(launch_up, plan_observer=up_trace.mark)
+            launch_up = up_trace.timed("up_call", launch_up)
             query_launch_state = up_trace.timed("publication_state", publication_state)
             early_compute_stream = up_trace.timed_context_entry("compute_stream_entry", early_compute_stream)
             format_split_stats = up_trace.timed("format_metadata_stats", format_split_stats)
@@ -3201,12 +3241,16 @@ def proxy_iterations(
                 down.finish_iteration()
             # Exclude projection validation from pipeline timing. Add the
             # remaining reset and join time below, even on the final call.
-            if benchmark_metadata is not None and routing_stats is None:
-                # Empty and inactive split routes finish their ordinary payload before reporting.
-                routing_stats = format_split_stats() if early_metadata and refresh_route else benchmark_metadata.last_stats
-            pipeline_ms = (time.perf_counter_ns() - pipeline_started_ns - reference_setup_ns) / 1e6
-            if dynamic and iteration == 0 and not first_reserved:
-                pipeline_ms += routing_times_ns[0] / 1e6
+            if early_metadata and refresh_route and start_barrier is not None:
+                # Empty and inactive split routes use the ordinary payload barrier.
+                if report_timings or trace_up_launch:
+                    routing_stats = format_split_stats()
+            elif report_timings and benchmark_metadata is not None and routing_stats is None:
+                routing_stats = benchmark_metadata.last_stats
+            if report_timings:
+                pipeline_ms = (time.perf_counter_ns() - pipeline_started_ns - reference_setup_ns) / 1e6
+                if dynamic and iteration == 0 and not first_reserved:
+                    pipeline_ms += elapsed / 1e6
             if down_options.check_projections:
                 from projection_validation import check_projections
                 check_projections(torch, grouped_gemm, down, int(computation_tokens.value))
@@ -3215,7 +3259,8 @@ def proxy_iterations(
                 print(f"Projection numerical checks passed: iteration={iteration}", flush=True)
             if (down is not None and down.output_reset_policy == "end-of-iteration"
                     and join_after_save is None and captured is None):
-                reset_started_ns = time.perf_counter_ns()
+                if report_timings:
+                    reset_started_ns = time.perf_counter_ns()
                 if reset_stream is not None:
                     # Transport and the completion barrier could overlap this clear.
                     down.reset_end.synchronize()
@@ -3224,8 +3269,9 @@ def proxy_iterations(
                     kernel_stream.wait_stream(torch.cuda.current_stream(cuda_device_id))
                     with torch.cuda.stream(kernel_stream):
                         down.finish_iteration()
-                pipeline_ms += (time.perf_counter_ns() - reset_started_ns) / 1e6
-            if up_trace is not None:
+                if report_timings:
+                    pipeline_ms += (time.perf_counter_ns() - reset_started_ns) / 1e6
+            if up_trace is not None and report_timings:
                 live_extents = extents if dynamic else (
                     grouped_gemm.a_idx[0].numel(), grouped_gemm.work_table.shape[0])
                 up_trace.finish_iteration(live_extents)
@@ -3282,7 +3328,8 @@ def proxy_iterations(
                 with torch.cuda.stream(kernel_stream):
                     benchmark_ready_up_gemm(grouped_gemm, int(computation_tokens.value))
             if uniform_iterations or training is not None:
-                retire_started_ns = time.perf_counter_ns()
+                if report_timings:
+                    retire_started_ns = time.perf_counter_ns()
                 # In the deferred path the recorded compute, combine and reset
                 # events cover all readers. The caller may already be submitting
                 # unrelated CUDA work, including on its original stream.
@@ -3295,7 +3342,7 @@ def proxy_iterations(
             if report_timings:
                 pipeline_timings.append((iteration, pipeline_ms))
                 if benchmark_metadata is not None:
-                    benchmark_timings.append((stats, up_submitted_ns))
+                    benchmark_timings.append((iteration, elapsed, stats, up_submitted_ns))
             return saved
 
         def finish_deferred(operation, generation, join, complete, combine, cancelled):
@@ -3363,7 +3410,8 @@ def proxy_iterations(
         iteration = 0
         if training is not None and not uniform_iterations:
             benchmark_metadata._barrier()
-        while iteration < num_iterations.value or outstanding:
+        closing = False
+        while persistent or iteration < num_iterations.value or outstanding:
             if training is not None:
                 if pending_completion is not None:
                     training._pending_completion = pending_completion
@@ -3376,8 +3424,11 @@ def proxy_iterations(
                         training._pending_completion = None
                     pending_completion = None
                 if call is training.close_request:
-                    success = True
-                    return
+                    if legacy_statistics:
+                        success = True
+                        return
+                    closing = True
+                    break
                 if isinstance(call, BackwardCall):
                     if call.prepared_rows is None:
                         backward_call("activate_saved_forward", call.generation)
@@ -3399,7 +3450,8 @@ def proxy_iterations(
                         async_scatter.pack_score_codes = down_options.pack_score_codes
                     backward_call("begin_training_forward", iteration, int(save))
                 del call
-            pipeline_started_ns = time.perf_counter_ns()
+            if report_timings:
+                pipeline_started_ns = time.perf_counter_ns()
             reference_setup_ns = 0
             wave_views = None
             up_submitted_ns = routing_stats = None
@@ -3428,8 +3480,8 @@ def proxy_iterations(
                         extents, elapsed = prepare_epoch(iteration, on_exchange_submitted=queue_coordinator_setup)
                     else:
                         extents, elapsed = prepare_epoch(iteration)
-                    if report_timings:
-                        routing_times_ns.append(elapsed)
+                    if report_timings and benchmark_metadata is None:
+                        routing_times_ns.append((iteration, elapsed))
                     if can_launch_early and extents[1]:
                         if use_native_publication:
                             state = query_launch_state(iteration)
@@ -3459,7 +3511,8 @@ def proxy_iterations(
                                         raise RuntimeError("local publication did not start after scatter slab growth")
                                     early_up_iteration = iteration
                                 native_requested = True
-                                publication_marks["bound"] = time.perf_counter_ns()
+                                if publication_marks is not None:
+                                    publication_marks["bound"] = time.perf_counter_ns()
                                 coordinator_start.set_result(None)
                             else:
                                 # Older libraries start publication on the coordinator.
@@ -3471,7 +3524,7 @@ def proxy_iterations(
                                     queue_coordinator_setup()
                             try:
                                 up_submitted_ns = submit_up_on_current_stream()
-                                if early_metadata:
+                                if early_metadata and (report_timings or trace_up_launch):
                                     # Record submission first, then format while the coordinator prepares down.
                                     routing_stats = format_split_stats()
                             except BaseException:
@@ -3524,15 +3577,12 @@ def proxy_iterations(
                     with torch.cuda.stream(kernel_stream):
                         up_submitted_ns = submit_up_on_current_stream()
                 log_startup("up GEMM launch returned")
-                require_proxy_success(
-                    library,
-                    library.rdma_proxy_record_computation_end(
-                        handle,
-                        iteration,
-                        int(kernel_stream.cuda_stream),
-                    ),
-                    f"recording GroupedGEMM end for iteration {iteration}",
-                )
+                if collect_statistics:
+                    require_proxy_success(
+                        library, library.rdma_proxy_record_computation_end(
+                            handle, iteration, int(kernel_stream.cuda_stream)),
+                        f"recording GroupedGEMM end for iteration {iteration}",
+                    )
                 if early_up_iteration is not None and down is not None:
                     # Join setup only for down and compute-stream teardown.
                     kernel_stream.wait_stream(setup_stream)
@@ -3602,17 +3652,18 @@ def proxy_iterations(
                     outstanding += int(save)
             iteration += 1
 
-        # The last saved forward may still have several backwards to run.
-        # Drain only when the budget and all outstanding contexts are exhausted.
+        # Explicit close has already joined the pending job and voted. Only
+        # automatic finite completion satisfies the exact-count finish API.
         if pending_completion is not None:
             pending_completion.result()
             pending_completion = None
         coordinator.shutdown(wait=True)
         coordinator = None
-        require_proxy_success(library, library.rdma_proxy_finish(handle), "proxy finish")
+        if not closing:
+            require_proxy_success(library, library.rdma_proxy_finish(handle), "proxy finish")
         if not report_timings:
             success = True
-            return results.pop()
+            return None if closing else results.pop()
         route_count_label = "" if dynamic else f"useful_routes={computation_tokens.value}, "
         print(
             "GroupedGEMM effective throughput by iteration "
@@ -3642,14 +3693,13 @@ def proxy_iterations(
                   "includes the native graph launch barrier. r_ready_to_up_submit_us covers route readiness "
                   "through host return from up-GEMM submission.",
                   flush=True)
-            for iteration, (stats, submitted) in enumerate(benchmark_timings):
-                print_benchmark_routing(node_rank, local_gpu_index, iteration, routing_times_ns[iteration],
-                                        stats, submitted)
+            for iteration, elapsed, stats, submitted in benchmark_timings:
+                print_benchmark_routing(node_rank, local_gpu_index, iteration, elapsed, stats, submitted)
         elif dynamic:
             print("Native routing preparation host wall time includes route generation, processing, "
                   "metadata exchange, local staging and native installation through prepare_routing return. "
                   "Python compute rebinding follows this interval.", flush=True)
-            for iteration, elapsed in enumerate(routing_times_ns):
+            for iteration, elapsed in routing_times_ns:
                 print(f"  routing node={node_rank} gpu={local_gpu_index} iteration={iteration} "
                       f"elapsed_us={elapsed / 1000:.3f}", flush=True)
         for iteration, flops, reset_ms, mapping_ms, down_ms, combined_ms in down_timings:
@@ -3673,6 +3723,8 @@ def proxy_iterations(
                           f"detected_us={elapsed_us:.3f}", flush=True)
                     previous = ready
         success = True
+        if closing:
+            return
         return results.pop() if training is not None else 0
     finally:
         if pending_completion is not None and not pending_completion.done():

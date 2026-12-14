@@ -1,17 +1,20 @@
 """Host timing for one worker's measured up-GEMM launches."""
 
+from collections import deque
 from contextlib import ExitStack, contextmanager
 from time import perf_counter_ns
 
 
 class UpLaunchTiming:
-    def __init__(self, nvtx):
+    def __init__(self, nvtx, *, capacity=None):
         self.nvtx = nvtx
         self.marks = {}
-        self.iterations = []
+        self.iterations = deque(maxlen=capacity)
+        self.completed = 0
 
     def mark(self, name):
-        self.marks[name] = perf_counter_ns()
+        if self.iterations.maxlen != 0:
+            self.marks[name] = perf_counter_ns()
 
     def timed(self, name, call):
         """Time the host call on its invoking thread with an NVTX range."""
@@ -20,6 +23,8 @@ class UpLaunchTiming:
 
         def measured(*args, **kwargs):
             with self.nvtx.range(label):
+                if self.iterations.maxlen == 0:
+                    return call(*args, **kwargs)
                 self.mark(start)
                 try:
                     return call(*args, **kwargs)
@@ -43,11 +48,15 @@ class UpLaunchTiming:
         return measured
 
     def finish_iteration(self, extents):
+        if self.iterations.maxlen == 0:
+            return
         self.iterations.append((extents, self.marks))
+        self.completed += 1
         self.marks = {}
 
     def report(self, node, gpu):
-        for iteration, ((source_rows, table_rows), marks) in enumerate(self.iterations):
+        first = self.completed - len(self.iterations)
+        for iteration, ((source_rows, table_rows), marks) in enumerate(self.iterations, first):
             durations = {}
             for name in ("bind_routing", "coordinator_submit", "up_call", "publication_state",
                          "compute_stream_entry", "format_metadata_stats", "quack_bind_launch"):

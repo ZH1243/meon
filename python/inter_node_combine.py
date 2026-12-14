@@ -35,7 +35,8 @@ class TokenOrderCombine:
     _active = False
 
     def __init__(self, inputs, token_lists, num_tokens, check=False, ctas=None, capacity_buffers=None,
-                 *, prepared_rows=None, score_buffers=None, receive_prefix=None, cancel=None, group_tiles=1):
+                 *, prepared_rows=None, score_buffers=None, receive_prefix=None, cancel=None, group_tiles=1,
+                 collect_statistics=True):
         import torch
         import cuda.bindings.driver as cuda
         import cutlass.cute as cute
@@ -83,8 +84,8 @@ class TokenOrderCombine:
         self.check_enabled = check
         self.output = torch.empty((num_tokens, width), dtype=first.dtype, device=first.device)
         self.stream = torch.cuda.Stream(device=first.device)
-        self.start = torch.cuda.Event(enable_timing=True)
-        self.end = torch.cuda.Event(enable_timing=True)
+        self.start = torch.cuda.Event(enable_timing=True) if collect_statistics else None
+        self.end = torch.cuda.Event(enable_timing=collect_statistics)
         self.compiled = None
         self.num_ctas = (ctas if ctas is not None else
                          torch.cuda.get_device_properties(first.device).multi_processor_count)
@@ -190,7 +191,8 @@ class TokenOrderCombine:
             raise RuntimeError("previous inter-node combine is still active")
         if local_finished is not None:
             self.stream.wait_event(local_finished)
-        self.start.record(self.stream)
+        if self.start is not None:
+            self.start.record(self.stream)
         arguments = None
         if self.compiled is not None:
             if isinstance(output, _PreparedOutput):
@@ -239,7 +241,8 @@ class TokenOrderCombine:
         self.end.synchronize()
         self._pending = None
         self._active = False
-        self.elapsed_ms = self.start.elapsed_time(self.end)
+        if self.start is not None:
+            self.elapsed_ms = self.start.elapsed_time(self.end)
         if self.check_enabled:
             self.check(output=output)
 
@@ -297,6 +300,7 @@ class InterNodeCombine(TokenOrderCombine):
             prefix = (combine.ready_groups.data_ptr() if len(combine.nodes) == 1
                       else combine.rdma_return.receive_device_prefix)
         super().__init__(inputs, token_lists, num_tokens, options.check_inter_node_combine,
+                         collect_statistics=getattr(options, "collect_statistics", True),
                          ctas=options.inter_node_combine_ctas, capacity_buffers=capacity_buffers,
                          prepared_rows=rows,
                          receive_prefix=prefix,

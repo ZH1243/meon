@@ -6,6 +6,7 @@ Run: python -m unittest discover -s tests/python -p test_worker_activation.py -v
 import argparse
 from contextlib import nullcontext
 import importlib.util
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -328,8 +329,8 @@ class DownOutputResetTests(unittest.TestCase):
     def test_additive_results_survive_consumers_and_do_not_leak_between_iterations(self):
         # Exercise the real runner lifecycle without importing CUDA or PyTorch.
         # Each GEMM stand-in adds colliding expert contributions into destinations.
-        for policy in ("before-down", "end-of-iteration"):
-            with self.subTest(policy=policy):
+        for policy, timing in product(("before-down", "end-of-iteration"), (True, False)):
+            with self.subTest(policy=policy, timing=timing):
                 outputs = [[41.0, -19.0], [83.0, 7.0]]
                 operations = []
 
@@ -369,7 +370,7 @@ class DownOutputResetTests(unittest.TestCase):
                 runner.route_weights = runner.return_exchange = runner.intra_node_combine = None
                 runner.launch_gemm = additive_gemm
                 for name in ("reset_start", "reset_end", "mapping_start", "gemm_start", "end"):
-                    setattr(runner, name, Event(name))
+                    setattr(runner, name, Event(name) if timing or name in ("end", "reset_end") else None)
 
                 # Nonzero warmup writes expose a missing initial clear in tail mode.
                 runner.warmup()

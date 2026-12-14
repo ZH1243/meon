@@ -52,6 +52,70 @@ Call initialization, forward, backward and close in the same order on every rank
 
 With the default `enable_backward=True` and internally allocated outputs, warmup borrows the first backward's gradient workspaces. A forward-only proxy creates a temporary pair of forward weights for warmup. In either mode, `initialize_proxy(warmup_weights=(w1, w2))` uses the supplied parameters for warmup. Every real forward binds the parameters passed to that call.
 
+### Persistent sessions
+
+Use `persistent=True` when the training loop decides when to stop. Rebuild the native library and use the same session lifetime, backward setting and geometry on all 8 or 16 ranks.
+
+```python
+from meon import initialize_proxy
+
+with initialize_proxy(
+    worker_options,
+    persistent=True,
+    statistics_mode="disabled",
+    caller_allocated_outputs=True,
+) as ep:
+    output, gradients = allocate_outputs(ep)  # Application-owned buffers, see layouts below.
+    for x, ids, scores, grad in batches:
+        y, ctx = ep.forward_pass(x, ids, scores, w1, w2, out=output)
+        consume(y)
+        dx, dw1, dw2, dscores = ep.backward_pass(grad, ctx, out=gradients)
+        update_parameters(w1, w2, dw1, dw2)
+```
+
+The context manager calls `ep.close()` after the loop. Frameworks managing the lifecycle directly should call it on all ranks in a `finally` block. Close joins pending transport and route retirement, releases any unconsumed contexts and tears down the proxy once. Repeated close is harmless. With [deferred completion](#deferring-forward-and-backward-completion), the last successful call returns fully computed tensors just like an intermediate call. You can submit the last optimizer update before close. Synchronize your optimizer stream when you need its work to have completed. Always handle late errors from close.
+
+For forward-only use, add `enable_backward=False` and omit the backward call. For autograd, leave `caller_allocated_outputs=False` and use `ep.moe(x, ids, scores, w1, w2)`. A saved context holds its forward's resources until its backward retires or the session closes. Bound the number of outstanding forwards independently of the statistics policy. [Output layouts and stream ownership](#caller-allocated-outputs) · [Runnable v4 examples](#compare-persistent-and-finite-sessions-on-h800)
+
+#### Sequence budget
+
+`persistent=False` remains the default. In persistent mode the implementation replaces forward counts from the profiles, JSON, `num_forward_calls` and its `num_iterations` alias. The read-only `ep.num_forward_calls` reports the effective safety limit. Use your application's stopping condition for the loop.
+
+Each return group consumes one sequence number, even when it carries zero bytes. For the resolved width D, down tile N and swizzle size S, the existing protocol requires `forwards × groups × passes < (1 << 30) - 1`.
+
+```python
+groups = (D + N * S - 1) // (N * S)
+passes = 2 if enable_backward else 1
+maximum_forwards = ((1 << 30) - 2) // groups // passes
+```
+
+Both topologies use the same limit. H800 uses D = 7,168, N = 128 and S = 4, so each pass has 14 groups.
+
+| Session | Maximum forwards per rank | Reserved backwards |
+| --- | ---: | ---: |
+| Forward only | 76,695,844 | 0 |
+| Training | 38,347,922 | 38,347,922 |
+
+Only successful forwards consume the forward budget. Training reserves a backward for every possible forward, including those eventually run without saving. No buffers are preallocated for the maximum call count. There is no sequence wraparound or automatic reconnection.
+
+The last valid call returns normally. While contexts remain, an additional forward is rejected collectively and outstanding backwards can still run. Once the budget is exhausted and all contexts are consumed, another forward or backward joins pending work, closes collectively and raises a `RuntimeError` identifying the exhausted budget. An explicit close is valid at any point. Start a fresh session collectively to continue beyond the ceiling.
+
+### Performance statistics
+
+Select the policy with `initialize_proxy(..., statistics_mode="bounded", statistics_capacity=1024)`. The capacity must be a positive integer. The session exposes `ep.statistics_mode` and `ep.statistics_capacity`.
+
+| Mode | Collection and reporting |
+| --- | --- |
+| `"disabled"` | Persistent default. Skip internal performance histories, timing-only CUDA events, throughput calculations and timing reports. |
+| `"bounded"` | Retain the latest `statistics_capacity` records per history (default 1,024). Reports preserve the original iteration IDs. RDMA summaries cover the retained bandwidth samples. |
+| `"full"` | Retain the full history. Host memory and shutdown reporting time can grow with the number of calls. Use this for short runs. |
+
+Omitting the mode in a finite session preserves the existing native full history and trace-dependent Python reporting. Explicit bounded and full modes report pipeline timings at normal completion or collective close. Each forward supplies a pipeline sample. Native bandwidth records count dispatches, so a backward can also consume a record. Communication counters, correctness checks, scheduling, synchronization and error handling remain active in every mode.
+
+`--trace-up-launch` keeps NVTX ranges even with statistics disabled. Plan-cache and up-launch duration histories require both tracing and statistics. The examples' `--report-timings` and `--report-peak-memory` are independent. The forward example retains one application latency per call when timing is requested. Leave that option off when measuring long-run resident memory.
+
+Keep the bundled H800 worker checks off for long runs. Some optional worker-side return and projection checks publish per-iteration records in QuACK's fixed-size local IPC control area. They can exhaust that area independently of statistics. The examples' application-level `--check` uses a separate dense reference.
+
 ### Selecting launch profiles
 
 `initialize_proxy()` loads two argument files in order. Use either keyword to replace one file, or supply both. Omitting a keyword or passing `None` keeps its bundled default.
@@ -177,9 +241,9 @@ With deferral enabled, each intermediate call returns ready tensors. The local `
 | Forward with `enable_backward=False` | Local clear completes. Returns `(output, None)`. | Finish transport, enter `iteration_done` and retire the route. |
 | Backward | Local clear completes. Returns `dX`, `dW1`, `dW2` and `dScores`. | Finish reverse transport, enter `iteration_done` and retire the selected route. |
 
-The next forward, backward or `close()` joins the previous pass **before** staging inputs, validating a context or voting on the call. A backward consumes its context immediately. Its storage remains reserved until the join. Automatic shutdown drains the final operation once all budgeted forwards and outstanding backwards have finished. The last saved forward can therefore still return early. Use the context manager or `close()` if you stop early.
+The next forward, backward or `close()` joins the previous pass **before** staging inputs, validating a context or voting on the call. A backward consumes its context immediately. Its storage remains reserved until the join. For finite sessions, automatic shutdown drains the final operation once all budgeted forwards and outstanding backwards have finished. The last saved forward can therefore still return early. Use the context manager or `close()` if you stop early.
 
-A failure that cancels a polling combine fails the current call. A local capture failure waits for collective error reporting on that forward. A late error, including a peer's failed save, surfaces on the next call or close and shuts down the session. Errors identify the pass direction and the original zero-based forward ID, including when backwards run in reverse order. The final operation reports any failure during its own drain.
+A failure that cancels a polling combine fails the current call. A local capture failure waits for collective error reporting on that forward. A late error, including a peer's failed save, surfaces on the next call or close and shuts down the session. Errors identify the pass direction and the original zero-based forward ID, including when backwards run in reverse order. The final finite operation reports any failure during its own drain. Persistent sessions report late failures at the next call or at close, including context-manager exit.
 
 Worker checks for return copies, RDMA returns, intra-node combine, inter-node combine or projections keep synchronous completion. This protects peer reads of compact rows and validation of caller outputs. In both examples, `--check` compares returned tensors in the application and still exercises early return. [Forward-only checks](#checking-deferred-completion-on-h800) · [Training checks](#check-saved-forward-overlap-on-h800)
 
@@ -280,9 +344,9 @@ With `--inter-node-combine-per-group --down-output-reset=end-of-iteration` and w
 
 Pass `save_for_backward=False` on all ranks to receive `(output, None)`. This call skips the packed-X gather, the H store and the context snapshot. It can run while previous layers have outstanding contexts. Outputs, copied activations and returned gradients belong to the caller and survive later calls and teardown. Submit tensors ready on the caller's current CUDA stream. The API waits for the GPU work producing the returned tensors before returning.
 
-`initialize_proxy(num_forward_calls=N)` budgets **N forward calls per rank**, one per MoE layer invocation. All ranks must use the same budget. The keyword overrides `--num_forward_calls=N` in the launch profiles. Read the effective value from `ep.num_forward_calls`. Existing Python callers can use `num_iterations` and `ep.num_iterations`, and existing profiles can use `--num_iterations=N`. The three-layer examples take `--num_iterations` as their outer step count and set `num_forward_calls=3 * options.num_iterations`.
+`initialize_proxy(num_forward_calls=N)` budgets **N forward calls per rank**, one per MoE layer invocation. All ranks must use the same budget. The keyword overrides `--num_forward_calls=N` in the launch profiles. Read the effective value from `ep.num_forward_calls`. Existing Python callers can use `num_iterations` and `ep.num_iterations`, and existing profiles can use `--num_iterations=N`. The three-layer examples take `--num_iterations` as their outer step count. Versions 2 and 3 set `num_forward_calls=3 * options.num_iterations`. Version 4 uses [persistent sessions](#persistent-sessions).
 
-The session closes automatically after the final forward and consumption of all its outstanding contexts. A collective early close retires any remaining contexts. The application retains ownership of an existing default process group, such as NCCL. With no existing group, meon creates and owns a Gloo default group.
+A finite session closes automatically after the final forward and consumption of all its outstanding contexts. A collective early close retires any remaining contexts. The application retains ownership of an existing default process group, such as NCCL. With no existing group, meon creates and owns a Gloo default group.
 
 The buffer settings are ordinary worker options, like `--grouped-gemm-max-swizzle-size`. Both `initialize_proxy()` and `examples/run_meon2.py` inherit the following lines from the H800 training profile. [H800 profile](../config/h800_training.args)
 
@@ -820,7 +884,7 @@ done
 
 This counts the reusable destinations only. Inputs such as router scores, parameters, saved slots, workspaces and communication storage are separate. Checked training uses caller-allocated **separate** destinations for each layer, preserves the initial X and dO, and delays updates until the independent dense autograd check passes. All checked buffers are reused across steps.
 
-**Late failures can leave partial updates.** If a pending send or completion fails, the next call or close reports the original pass and forward ID. Immediate SGD may already have changed parameters. Discard the failed step and restore consistent parameters on all ranks before restarting. Meon does not roll back optimizer writes. The final operation drains pending work before automatic shutdown.
+**Late failures can leave partial updates.** If a pending send or completion fails, the next call or close reports the original pass and forward ID. Immediate SGD may already have changed parameters. Discard the failed step and restore consistent parameters on all ranks before restarting. Meon does not roll back optimizer writes. The final operation in version 3 drains pending work before automatic shutdown. Version 4 joins it on context-manager exit after the final update has been submitted.
 
 ### Simulate work between forwards
 
@@ -876,7 +940,188 @@ The [SQL report](../scripts/caller_output_profile.sql) emits one row per rank an
 - Check for six SGD kernels in every training step and three `meon/control/deferred_backward` ranges per rank per step. The query associates launches between backward calls or after B1 with their GPU activity by process and correlation ID. `exposed_sgd_ms` measures the part of those kernels outside deferred backward completion on that rank. This is a timeline overlap measurement. Other work may also overlap SGD.
 - Take the maximum `peak_allocated_bytes` and `peak_reserved_bytes` from all 16 ranks' logs. These counters include initialization. Inspect any `meon/forward/allocate_saved_slot` ranges before attributing changes to output allocation.
 
+## Compare persistent and finite sessions on H800
+
+[run_forward4.py](../examples/run_forward4.py) and [run_meon4.py](../examples/run_meon4.py) use persistent sessions with internal statistics disabled. The v3 scripts are the finite baselines. Both versions run three forwards per outer `--num_iterations` step. Forward-only alternates two dense buffers and sleeps between consecutive forwards, including across steps. Training runs F1 → F2 → F3 → B3 → B2 → B1 and sleeps only before F2 and F3. Unchecked training reuses the gradient buffers and submits each layer's SGD immediately. Checked training retains all results and delays updates until the independent reference passes.
+
+After [installation](#install-on-both-hosts), use Bash from the checkout. For [one node](#single-node-h800), select the following launcher.
+
+```bash
+launch=(torchrun --standalone --nnodes=1 --nproc-per-node=8)
+node=0
+```
+
+For [two nodes](#run-the-example-on-both-nodes), set `NODE_RANK`, `MASTER_ADDR` and `PEER_HOST` and use this launcher on both hosts. Run the same commands in the same order.
+
+```bash
+node=${NODE_RANK:?}
+export PEER_HOST=${PEER_HOST:?}
+launch=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$node"
+        --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}")
+```
+
+Keep the H800 profile's 8,192 tokens, 7,168 model width, 2,048 intermediate width, top-8 routing and end-of-iteration clear. First run the independent numerical checks.
+
+```bash
+set -eo pipefail
+common=(--forward-sleep-ms=1.0 --inter-node-combine-per-group --defer-iteration-completion
+        --no-check-router-inputs --up-gemm-workspace-capacity-factor=1.5)
+forward=(--mode=forward-only --trace-up-launch)
+train=(--backward-dx-use-forward-w1 --reserve-saved-forward-slots=3
+       --saved-for-backward-slot-capacity-factor=1.5)
+for v in 3 4; do
+    "${launch[@]}" "examples/run_forward$v.py" "${common[@]}" "${forward[@]}" --num_iterations=2 --check
+    "${launch[@]}" "examples/run_meon$v.py" "${common[@]}" "${train[@]}" --num_iterations=2 --check
+done
+```
+
+Use fresh, unchecked processes for wall time and peak memory. Run the Nsight capture separately with tracing enabled on both workloads for the coordinator and close ranges.
+
+```bash
+mkdir -p results
+for name in forward3 forward4 meon3 meon4; do
+    flags=("${forward[@]}")
+    trace=()
+    if [[ $name == meon* ]]; then
+        flags=("${train[@]}")
+        trace=(--trace-up-launch)
+    fi
+    stem="results/$name-node$node"
+    cmd=("${launch[@]}" "examples/run_$name.py" "${common[@]}" "${flags[@]}" --num_iterations=5)
+    "${cmd[@]}" --report-timings --report-peak-memory 2>&1 | tee "$stem.log"
+    nsys profile --trace=cuda,nvtx --sample=none -o "$stem" "${cmd[@]}" "${trace[@]}"
+    nsys export --type sqlite --output "$stem.sqlite" "$stem.nsys-rep"
+    sqlite3 -header -csv "$stem.sqlite" < scripts/caller_output_profile.sql > "$stem.csv"
+done
+```
+
+Keep node and process ID together when combining CSVs. Compare `host_step_ms` at step 1 and steps 2–4, then `last_forward_ms` and `last_backward_ms` on the final step. The v3 last operation includes automatic teardown. In v4 the `meon/control/close` range measures the pending join, vote and teardown separately as `shutdown_ms`. The per-process shutdown duration repeats on each row, so read it once. Compare `exposed_sgd_ms` and confirm six optimizer kernels per training step. Use the slowest rank's application `end_to_end_ms`, which includes shutdown and any remaining optimizer work, and the maximum allocated and reserved GPU peaks across ranks.
+
+For a long CPU memory comparison, rerun each command with a larger outer count such as `--num_iterations=10000` and omit `--report-timings` and Nsight. Sample the worker PIDs with `pidstat -r -p ALL 10` on each host. Compare resident memory after warmup and near the end of the loop with the same number of live contexts. Send logs to files to keep terminal capture separate from the worker measurements.
+
 ## Verification
+
+### Persistent sessions on the Mac
+
+Tested on an Apple M1 Max, macOS 15.6.1 arm64, Apple Clang 14.0.3, CMake 3.25.3, Python 3.9.12 and CPU PyTorch 1.13.1. Both native builds used Debug assertions.
+
+| Check | Result |
+| --- | --- |
+| Native proxy | 50 passed, 8 CUDA tests skipped in 58.50 s |
+| GPU metadata exchange host suite | 11 passed in 5.20 s |
+| Python discovery with the mock shared library | 333 passed, 21 skipped in 124.210 s |
+| Two-rank CPU Gloo | 6 passed, including mismatched calls, retry and collective close at the limit |
+| Eight-rank CPU Gloo | 2 passed, including sharded dense references and forward-only admission |
+| Repeated worker tests | 80 passed in 20 runs |
+| Repeated native session statistics and dual-device mock forwarding | Both passed 20 consecutive runs |
+
+The native configuration tests checked both budgets and strict maximality across five geometries on simulated 8- and 16-rank profiles. The worker tests lowered the ceiling to three forwards and exercised a zero-row route, outstanding contexts, native and Gloo voting, late failures, explicit close and autograd. CPU tensors and simulated transports gave exact v3/v4 equality for the forward reference chain and the parameters after immediate and delayed SGD. The native retention test fed 10,000 dispatches near the H800 limit and retained zero records when disabled and three with capacity three.
+
+These commands run from the checkout. The two-rank cases use separate launches because this PyTorch version can reuse rendezvous barrier keys when a process group is reinitialized. Explicit loopback avoids resolving the host's VPN name.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/mock -R '^test_(dual_device_forwarding|session_statistics)$' --repeat until-fail:20 --output-on-failure
+cmake -S benchmarks/router_metadata_exchange2 -B build/rme2-mock -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/rme2-mock -j4
+ctest --test-dir build/rme2-mock --output-on-failure
+
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+export MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib"
+"$py" -B -m unittest discover -s tests/python -q
+PYTHONPATH=tests/python "$py" -B - <<'PY'
+import unittest
+from test_benchmark_routing_worker import BenchmarkRoutingWorkerTests as Worker
+tests = [name for name in unittest.defaultTestLoader.getTestCaseNames(Worker)
+         if name.startswith("test_persistent_") and not name.endswith("_gloo")]
+suite = unittest.TestSuite(Worker(name) for _ in range(20) for name in tests)
+raise SystemExit(not unittest.TextTestRunner(verbosity=0).run(suite).wasSuccessful())
+PY
+
+export PYTHONPATH=tests/python GLOO_SOCKET_IFNAME=lo0
+for test in \
+    test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_persistent_exhaustion_and_peer_close_across_gloo \
+    test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_backward_gloo_disagreement_retry_and_peer_close \
+    test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_caller_output_gloo_rejection_and_retry \
+    test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo \
+    test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph \
+    test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close; do
+  torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q "$test" || exit 1
+done
+torchrun --nnodes=1 --nproc_per_node=8 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+```
+
+<details>
+<summary>Validate the v3 and v4 worker arguments with the native configuration parser</summary>
+
+All 96 configurations passed across the two topologies, two workloads and two lifetimes. The Mac run set `cpu_affinity=none` because automatic CPU affinity requires Linux and `nvidia-smi`. The example consumes the outer step count, forward-only mode and sleep option before passing the remaining flags to the worker.
+
+```bash
+PYTHONPATH=python "$py" -B - <<'PY'
+import ctypes as c, os
+from pathlib import Path
+from meon.config import resolve_config
+import rdma_proxy_worker as worker
+lib = worker.load_proxy_library(Path(os.environ["MEON_TEST_PROXY_LIBRARY"]))
+common = "--cpu_affinity=none --inter-node-combine-per-group --defer-iteration-completion --no-check-router-inputs --up-gemm-workspace-capacity-factor=1.5"
+train = "--backward-dx-use-forward-w1 --reserve-saved-forward-slots=3 --saved-for-backward-slot-capacity-factor=1.5"
+for world in (8,16):
+    for rank in range(world):
+        os.environ.update(RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK=str(rank%8),
+                          LOCAL_WORLD_SIZE="8", GROUP_RANK=str(rank//8))
+        for backward in (False,True):
+            flags = common.split() + (train.split() if backward else ["--trace-up-launch"])
+            for persistent in (False,True):
+                a, native, _ = resolve_config(flags, {} if persistent else dict(num_forward_calls=15),
+                                              enable_backward=backward, persistent=persistent)
+                assert a.inter_node_combine_per_group and a.defer_iteration_completion and not a.check_router_inputs
+                assert a.down_output_reset == "end-of-iteration" and a.backward_dx_use_forward_w1 == backward
+                assert a.trace_up_launch != backward
+                handle = lib.rdma_proxy_create(len(native), worker.encode_proxy_argv(native))
+                assert handle, worker.proxy_last_error(lib)
+                try:
+                    n = c.c_uint64()
+                    assert lib.rdma_proxy_get_num_iterations(handle,c.byref(n)) == 0
+                    assert n.value == ((38347922 if backward else 76695844) if persistent else 15)
+                finally:
+                    lib.rdma_proxy_destroy(handle)
+    print(world, "ranks,", world*4, "profiles passed")
+PY
+```
+
+</details>
+
+This additional measurement isolates Python launch timing with a no-op kernel and NVTX stand-in. The table gives current traced bytes after garbage collection. The measurements exclude CUDA and native allocations.
+
+| Mode | Bytes after 10,000 | Bytes after 100,000 | Records after 100,000 |
+| --- | ---: | ---: | ---: |
+| Disabled | 2,644 | 3,323 | 0 |
+| Bounded, capacity 1,024 | 445,886 | 446,303 | 1,024 |
+| Full | 4,216,296 | 43,479,212 | 100,000 |
+
+```bash
+PYTHONPATH=python "$py" -B - <<'PY'
+import contextlib, gc, tracemalloc
+from types import SimpleNamespace
+from up_launch_timing import UpLaunchTiming
+for cap in [0,1024,None]:
+    trace = UpLaunchTiming(SimpleNamespace(range=contextlib.nullcontext), capacity=cap)
+    call = trace.timed("up_call", lambda: None)
+    tracemalloc.start()
+    for i in range(1,100001):
+        call()
+        trace.finish_iteration((i,1))
+        if i in (10000,100000):
+            gc.collect()
+            print(cap, i, len(trace.iterations), tracemalloc.get_traced_memory())
+    tracemalloc.stop()
+PY
+```
+
+The Mac has no Hopper GPUs or RDMA fabric. The [one- and two-node H800 runs](#compare-persistent-and-finite-sessions-on-h800) remain outstanding for dense numerical checks, actual NVTX and CUDA event ordering, first and steady step latency, last-call and shutdown latency, exposed SGD, long-run process RSS, GPU memory peaks and slowest-rank elapsed time.
 
 ### Caller-allocated outputs on the Mac
 

@@ -653,12 +653,22 @@ struct PreparedForwardingTestAccess {
                     const auto range = " iteration=" + std::to_string(iteration) +
                         " round=" + std::to_string(batch) + " batch=" + std::to_string(batch) +
                         " start_token=" + std::to_string(start) + " num_tokens=" + std::to_string(end - start) + " ";
-                    std::lock_guard<std::mutex> lock(source.nvlink_forward_notification_log_mutex_);
-                    const auto& records = source.nvlink_forward_notification_log_queue_;
-                    if (std::none_of(records.begin(), records.end(), [&](const auto& record) {
+                    // The receiver publishes round completion before appending its
+                    // diagnostic. Only this test needs to wait for the last log entry.
+                    auto recorded = [&] {
+                        std::lock_guard<std::mutex> lock(source.nvlink_forward_notification_log_mutex_);
+                        const auto& records = source.nvlink_forward_notification_log_queue_;
+                        return std::any_of(records.begin(), records.end(), [&](const auto& record) {
                             return record.find(sender) != std::string::npos && record.find(range) != std::string::npos;
-                        }))
-                        throw std::runtime_error("missing direct forwarding completion:" + sender + range);
+                        });
+                    };
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    while (!recorded()) {
+                        source.check_forwarding_error();
+                        if (std::chrono::steady_clock::now() >= deadline)
+                            throw std::runtime_error("missing direct forwarding completion:" + sender + range);
+                        std::this_thread::yield();
+                    }
                 }
                 first = next;
                 ++expected_batches;
@@ -715,8 +725,54 @@ struct PreparedForwardingTestAccess {
             }
         }
         std::lock_guard<std::mutex> lock(source.forwarding_mutex_);
-        if (source.forwarding_iteration_stats_.at(iteration).batch_count != expected_batches) {
+        if (!config.collect_statistics()) {
+            if (!source.forwarding_iteration_stats_.empty() || !source.rdma_iteration_bandwidth_gbps_.empty() ||
+                !source.rdma_bandwidth_reports_.empty() || !source.metadata_exchange_reports_.empty())
+                throw std::runtime_error("disabled statistics retained history");
+            return;
+        }
+        const auto bounded = config.statistics_mode == StatisticsMode::Bounded;
+        const auto index = bounded ? iteration % config.statistics_capacity : iteration;
+        const auto& stats = source.forwarding_iteration_stats_.at(index);
+        if (stats.iteration != iteration || stats.batch_count != expected_batches) {
             throw std::runtime_error("unexpected number of local and remote forwarding batches");
+        }
+        const auto count = bounded ? std::min(iteration + 1, uint64_t(config.statistics_capacity)) : iteration + 1;
+        if (source.forwarding_iteration_stats_.size() != count || source.rdma_iteration_bandwidth_gbps_.size() != count ||
+            source.rdma_bandwidth_reports_.size() != count ||
+            source.rdma_bandwidth_reports_.front().find("iteration=" + std::to_string(iteration + 1 - count) + " ") != 0)
+            throw std::runtime_error("incorrect forwarding or bandwidth history window");
+    }
+
+    static void test_long_history() {
+        for (auto mode : {StatisticsMode::Disabled, StatisticsMode::Bounded}) {
+            ProxyConfig config;
+            config.mock_mode = true;
+            config.statistics_mode = mode;
+            config.statistics_capacity = 3;
+            config.num_iterations = 76695844;
+            config.rdma_bandwidth_summary_dir.clear();
+            config.log_qp_reports = config.log_marker_wait_reports = false;
+            Proxy proxy(config);
+            const auto first = config.num_iterations - 10000;
+            for (auto i = first; i < config.num_iterations; ++i) {
+                proxy.record_forwarding_batch(i, i, 0, 1.0);
+                proxy.record_forwarding_batch(i, 1, 0, 1.0);
+                proxy.report_iteration(i, {}, 1.0, i, {}, {}, 0, 0);
+            }
+            proxy.report_rdma_bandwidth_summary();
+            const auto count = config.collect_statistics() ? config.statistics_capacity : 0;
+            if (proxy.forwarding_iteration_stats_.size() != count || proxy.rdma_bandwidth_reports_.size() != count ||
+                proxy.rdma_iteration_bandwidth_gbps_.size() != count)
+                throw std::runtime_error("long-running statistics window grew past capacity");
+            if (config.collect_statistics() ? proxy.rdma_bandwidth_summary_.find("iterations=3 ") == std::string::npos :
+                                              !proxy.rdma_bandwidth_summary_.empty())
+                throw std::runtime_error("bandwidth summary disagrees with retention policy");
+            for (const auto& record : proxy.forwarding_iteration_stats_) {
+                if (record.iteration < config.num_iterations - count || record.total_bytes != record.iteration + 1 ||
+                    record.batch_count != 2)
+                    throw std::runtime_error("stale forwarding samples survived slot reuse");
+            }
         }
     }
 
@@ -1041,7 +1097,9 @@ int main(int argc, char** argv) {
     const bool complete_round_forwarding = mode_arg == "--complete-round-forwarding";
     const bool pooled = mode_arg == "--pooled-input";
     const bool dual = pooled || mode_arg == "--dual-device";
-    const bool unified = dual || mode_arg == "--unified-local" || mode_arg == "--unified-local-atomic" ||
+    const bool statistics = mode_arg == "--statistics";
+    if (statistics) PreparedForwardingTestAccess::test_long_history();
+    const bool unified = statistics || dual || mode_arg == "--unified-local" || mode_arg == "--unified-local-atomic" ||
         mode_arg == "--unified-local-query";
     const bool ping_pong2_only = argc == 2 && std::string(argv[1]) == "--ping-pong2-only";
     const bool query_atomic = argc == 2 && std::string(argv[1]) == "--stream-query-atomic";
@@ -1067,7 +1125,7 @@ int main(int argc, char** argv) {
     // Policies: prepared coordinator, ping-pong2, submit/epilogue, atomic ring,
     // stream-query mutex, and stream-query atomic. Other arguments retain their
     // original per-notification and notification-disabled baseline matrices.
-    const int scenario_end = pooled ? 1 : complete_round_forwarding ? 6 * 18 : ping_pong2_only ? 72 : 36;
+    const int scenario_end = statistics ? 3 : pooled ? 1 : complete_round_forwarding ? 6 * 18 : ping_pong2_only ? 72 : 36;
     for (int scenario = ping_pong2_only ? 36 : 0; scenario < scenario_end; ++scenario) {
         const int mode = scenario % 9;
         const int policy = complete_round_forwarding ? scenario / 18 : -1;
@@ -1100,6 +1158,11 @@ int main(int argc, char** argv) {
             config.num_qps_per_peer = 4;
         }
         config.num_iterations = 3;
+        if (statistics) {
+            config.statistics_mode = mode == 0 ? StatisticsMode::Disabled :
+                mode == 1 ? StatisticsMode::Full : StatisticsMode::Bounded;
+            config.statistics_capacity = 1;
+        }
         config.completion_timeout_ms = 10000;
         config.mock_mode = true;
         config.fill_test_data = false;
@@ -1198,7 +1261,7 @@ int main(int argc, char** argv) {
                     if (trace_flag) {
                         __atomic_store_n(trace_flag, 3, __ATOMIC_RELEASE);
                         const auto trace = proxy.read_down_ready_trace(i);
-                        if (trace.empty() || trace.back().first != 3)
+                        if (config.collect_statistics() ? trace.empty() || trace.back().first != 3 : !trace.empty())
                             throw std::runtime_error("receiver missed final down-ready prefix");
                     }
                     checked.fetch_add(1);

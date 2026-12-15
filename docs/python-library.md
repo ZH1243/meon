@@ -944,6 +944,10 @@ The [SQL report](../scripts/caller_output_profile.sql) emits one row per rank an
 
 [run_forward4.py](../examples/run_forward4.py) and [run_meon4.py](../examples/run_meon4.py) use persistent sessions with internal statistics disabled. The v3 scripts are the finite baselines. Both versions run three forwards per outer `--num_iterations` step. Forward-only alternates two dense buffers and sleeps between consecutive forwards, including across steps. Training runs F1 → F2 → F3 → B3 → B2 → B1 and sleeps only before F2 and F3. Unchecked training reuses the gradient buffers and submits each layer's SGD immediately. Checked training retains all results and delays updates until the independent reference passes.
 
+Both v4 examples call `dist.barrier()` across all 8 or 16 ranks immediately before every pass. Forward barriers follow route generation and any host sleep. Training also waits before B3, B2 and B1. The examples own the default process group so these waits stay separate from Meon's deferred collectives. Unchecked runs use Gloo to align host entry without synchronizing the CUDA stream. Checked runs use the existing NCCL group.
+
+The `meon/forward/barrier` and `meon/backward/barrier` NVTX ranges contribute to step and end-to-end time. Individual pass ranges and forward `return_ms` exclude them. Allow for three extra barriers per forward-only step and six per training step when comparing with v3. Ranks can still enter a call at slightly different times after the barrier releases.
+
 After [installation](#install-on-both-hosts), use Bash from the checkout. For [one node](#single-node-h800), select the following launcher.
 
 ```bash
@@ -1000,6 +1004,21 @@ Keep node and process ID together when combining CSVs. Compare `host_step_ms` at
 For a long CPU memory comparison, rerun each command with a larger outer count such as `--num_iterations=10000` and omit `--report-timings` and Nsight. Sample the worker PIDs with `pidstat -r -p ALL 10` on each host. Compare resident memory after warmup and near the end of the loop with the same number of live contexts. Send logs to files to keep terminal capture separate from the worker measurements.
 
 ## Verification
+
+### V4 barriers before each pass
+
+On an Apple M1 Max with macOS, Python 3.9.12 and CPU PyTorch 1.13.1, 33 targeted tests passed and three distributed cases were skipped in the single-process run. The barrier test then passed with 8 and 16 local Gloo ranks. Each rank completed 18 real barriers over two steps of each example with CPU substitutes for the Meon calls. The [H800 runs](#compare-persistent-and-finite-sessions-on-h800) still need to confirm cross-rank entry times and NCCL behavior on one and two GPU nodes.
+
+```bash
+export QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+export MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib"
+export PYTHONPATH=tests/python
+/Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest -q test_delayed_backward test_caller_output_profile
+export PYTHONPATH=tests/python GLOO_SOCKET_IFNAME=lo0 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+for ranks in 8 16; do
+    torchrun --nnodes=1 --nproc_per_node="$ranks" --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_delayed_backward.CallerExampleTests.test_v4_pass_barriers_across_gloo || exit 1
+done
+```
 
 ### Persistent sessions on the Mac
 

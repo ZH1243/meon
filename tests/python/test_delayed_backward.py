@@ -478,6 +478,11 @@ class CallerExampleTests(unittest.TestCase):
                 now = 0
                 closed = False
 
+                def barrier():
+                    nonlocal now
+                    self.assertFalse(closed)
+                    now += 2
+
                 def advance(*args, **kwargs):
                     nonlocal now
                     self.assertFalse(closed)
@@ -505,17 +510,24 @@ class CallerExampleTests(unittest.TestCase):
                 stack.enter_context(patch.object(sys, "argv", argv))
                 stack.enter_context(patch.object(example, "initialize_proxy", return_value=ep))
                 stack.enter_context(patch.object(example.time, "perf_counter_ns", lambda: now * 1_000_000))
-                stack.enter_context(patch.object(example.dist, "barrier"))
+                init = stack.enter_context(patch.object(example.dist, "init_process_group"))
+                destroy = stack.enter_context(patch.object(example.dist, "destroy_process_group"))
+                waits = stack.enter_context(patch.object(example.dist, "barrier", side_effect=barrier))
                 stack.enter_context(patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()))
                 stack.enter_context(patch.multiple(torch.cuda, set_device=Mock(), reset_peak_memory_stats=Mock(),
                                                    current_stream=lambda *_: SimpleNamespace(synchronize=synchronize),
                                                    max_memory_allocated=lambda: 1, max_memory_reserved=lambda: 2))
                 report = stack.enter_context(patch("builtins.print"))
                 example.main()
+                init.assert_called_once_with("gloo")
+                destroy.assert_called_once_with()
+                # The initial timing barrier precedes the clock. Each pass adds
+                # two milliseconds of waiting outside its own return latency.
+                self.assertEqual(waits.call_count, 1 + (3 if example is run_forward4 else 6))
                 if example is run_forward4:
-                    timing = "meon_forward_timing rank=1 end_to_end_ms=13.0000 return_ms=1.0000,1.0000,1.0000"
+                    timing = "meon_forward_timing rank=1 end_to_end_ms=19.0000 return_ms=1.0000,1.0000,1.0000"
                 else:
-                    timing = "meon_training_timing rank=1 end_to_end_ms=116.0000"
+                    timing = "meon_training_timing rank=1 end_to_end_ms=128.0000"
                 report.assert_has_calls([call(timing, flush=True),
                                          call("rank=1 peak_allocated_bytes=1 peak_reserved_bytes=2", flush=True)])
 
@@ -535,6 +547,38 @@ class CallerExampleTests(unittest.TestCase):
                     self.assertTrue((ids.sort(dim=1).values.diff(dim=1) > 0).all())
                     self.assertTrue((scores[:2, layer] == 0).all())
 
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") in ("2", "8", "16"), "requires torchrun")
+    def test_v4_pass_barriers_across_gloo(self):
+        import run_forward4
+        import run_meon4
+        import torch.distributed as dist
+
+        init_test_group(self)
+        ep = SimpleNamespace(world_size=dist.get_world_size(), num_experts=128, top_k=8, num_tokens=9,
+                             token_dimension=5, intermediate_size=3, dtype=torch.float32, device="cpu")
+        ep.local_experts = ep.num_experts // ep.world_size
+        parameters = run_meon4.make_parameters(ep, False)
+        forward_buffers = run_forward4.allocate_buffers(ep)
+        training_buffers = run_meon4.allocate_buffers(ep, False)
+        calls = []
+
+        def forward(*args, out):
+            calls.append(("F", waits.call_count))
+            return out.zero_(), None
+
+        def backward(*args, out):
+            calls.append(("B", waits.call_count))
+            return tuple(t.zero_() for t in out)
+
+        ep.forward_pass, ep.backward_pass = forward, backward
+        with patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), \
+                patch.object(dist, "barrier", wraps=dist.barrier) as waits:
+            for step in range(2):
+                run_forward4.forward_step(ep, parameters, forward_buffers, step, False)
+                run_meon4.training_step(ep, parameters, training_buffers, step, False)
+        self.assertEqual(calls, [(kind, i) for i, kind in enumerate("FFFFFFBBB" * 2, 1)])
+        self.assertEqual(waits.call_count, 18)
+
     def test_forward_sleep_only_between_consecutive_forwards(self):
         import run_forward3
         import run_forward4
@@ -545,10 +589,11 @@ class CallerExampleTests(unittest.TestCase):
                        "--defer-iteration-completion", "--trace-up-launch"]
         pause = 0.00025  # time.sleep takes seconds
         forwards = ["F", pause, "F", pause, "F"]
+        aligned = ["barrier", "F", pause, "barrier", "F", pause, "barrier", "F"]
         for example, schedule in ((run_forward3, forwards + [pause] + forwards),
-                                  (run_forward4, forwards + [pause] + forwards),
+                                  (run_forward4, aligned + [pause] + aligned),
                                   (run_meon3, (forwards + ["B"] * 3) * 2),
-                                  (run_meon4, (forwards + ["B"] * 3) * 2)):
+                                  (run_meon4, (aligned + ["barrier", "B"] * 3) * 2)):
             for ms in (None, 0, 0.25):
                 args = [] if ms is None else [f"--forward-sleep-ms={ms}"]
                 with self.subTest(example=example.__name__, args=args):
@@ -569,6 +614,8 @@ class CallerExampleTests(unittest.TestCase):
                     argv = [example.__file__, "--num_iterations=2", *args, *worker_args]
                     with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
                             patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), \
+                            patch.object(example.dist, "init_process_group"), patch.object(example.dist, "destroy_process_group"), \
+                            patch.object(example.dist, "barrier", side_effect=lambda: events.append("barrier")), \
                             patch.object(sys, "argv", argv), patch.object(example.time, "sleep", events.append), \
                             patch.object(example, "initialize_proxy", return_value=ep) as initialize:
                         example.main()
@@ -659,10 +706,13 @@ class CallerExampleTests(unittest.TestCase):
         with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
                 patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), patch.object(sys, "argv", argv), \
                 patch.object(example, "initialize_proxy", return_value=ep) as initialize, \
-                patch.object(example.dist, "init_process_group"), patch.object(example.dist, "destroy_process_group"), \
+                patch.object(example.dist, "init_process_group") as init, patch.object(example.dist, "destroy_process_group"), \
+                patch.object(example.dist, "barrier") as waits, \
                 patch.object(example.dist, "get_rank", return_value=0), patch.object(example.dist, "all_reduce"), \
                 patch.object(run_forward, "gather", lambda x: x.clone()), patch.object(example, "check_forward", check):
             example.main()
+        init.assert_called_once_with("nccl")
+        self.assertEqual(waits.call_count, 6 if example.__name__ == "run_forward4" else 0)
         self.assertEqual(initialize.call_args.args, (argv[3:],))
         a, b = calls[0]
         self.assertNotEqual(a, b)
@@ -725,7 +775,7 @@ class CallerExampleTests(unittest.TestCase):
                 self.assertEqual(len({w[1:] for w in writes}), 3 if check else 1)
             return [w for pair in parameters for w in pair]
 
-        with patch.object(baseline, "gather", lambda x: x.detach().clone()), \
+        with patch.object(baseline, "gather", lambda x: x.detach().clone()), patch.object(run_meon4.dist, "barrier"), \
                 patch.object(baseline.dist, "get_rank", return_value=0), patch.object(baseline.dist, "all_reduce"):
             for check in (False, True):
                 with self.subTest(check=check):

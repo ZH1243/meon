@@ -32,6 +32,8 @@ def forward_step(ep, parameters, buffers, step, check, return_times=None, *, for
         if forward_sleep_ms and (step or layer):
             with torch.cuda.nvtx.range("meon/forward/sleep"):
                 time.sleep(forward_sleep_ms / 1000)
+        with torch.cuda.nvtx.range("meon/forward/barrier"):
+            dist.barrier()
         with torch.cuda.nvtx.range(f"meon/forward/layer{layer + 1}"):
             if return_times is not None:
                 started = time.perf_counter_ns()
@@ -66,10 +68,11 @@ def main():
 
     rank = int(os.environ["RANK"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    if options.check:
-        dist.init_process_group("nccl")
-        torch.backends.cuda.matmul.allow_tf32 = False
+    # Own the default group so Meon's deferred work uses a separate collective sequence.
+    dist.init_process_group("nccl" if options.check else "gloo")
     try:
+        if options.check:
+            torch.backends.cuda.matmul.allow_tf32 = False
         if options.report_peak_memory:
             torch.cuda.reset_peak_memory_stats()
         with initialize_proxy(
@@ -101,8 +104,7 @@ def main():
             print(f"rank={rank} peak_allocated_bytes={torch.cuda.max_memory_allocated()} "
                   f"peak_reserved_bytes={torch.cuda.max_memory_reserved()}", flush=True)
     finally:
-        if options.check:
-            dist.destroy_process_group()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

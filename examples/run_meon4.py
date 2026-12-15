@@ -63,6 +63,8 @@ def training_step(ep, parameters, buffers, step, check, *, forward_sleep_ms=0.0)
         if forward_sleep_ms and layer:
             with scope("meon/forward/sleep"):
                 time.sleep(forward_sleep_ms / 1000)
+        with scope("meon/forward/barrier"):
+            dist.barrier()
         with scope("meon/forward_pass"):
             value, ctx = ep.forward_pass(value, ids, scores, w1, w2, out=buffers.outputs[layer])
         contexts.append(ctx)
@@ -71,6 +73,8 @@ def training_step(ep, parameters, buffers, step, check, *, forward_sleep_ms=0.0)
 
     grad = buffers.grad_output.normal_()
     for layer in reversed(range(NUM_LAYERS)):
+        with scope("meon/backward/barrier"):
+            dist.barrier()
         with scope("meon/backward_pass"):
             grad, _, _, _ = ep.backward_pass(grad, contexts[layer], out=buffers.gradients[layer])
         if not check:
@@ -104,10 +108,11 @@ def main():
     rank = int(os.environ["RANK"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     torch.manual_seed(1234 + rank)
-    if options.check:
-        dist.init_process_group("nccl")
-        torch.backends.cuda.matmul.allow_tf32 = False
+    # Own the default group so Meon's deferred work uses a separate collective sequence.
+    dist.init_process_group("nccl" if options.check else "gloo")
     try:
+        if options.check:
+            torch.backends.cuda.matmul.allow_tf32 = False
         if options.report_peak_memory:
             torch.cuda.reset_peak_memory_stats()
         with initialize_proxy(
@@ -137,8 +142,7 @@ def main():
             print(f"rank={rank} peak_allocated_bytes={torch.cuda.max_memory_allocated()} "
                   f"peak_reserved_bytes={torch.cuda.max_memory_reserved()}", flush=True)
     finally:
-        if options.check:
-            dist.destroy_process_group()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

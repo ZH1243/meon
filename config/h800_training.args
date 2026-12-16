@@ -1,4 +1,6 @@
 --num_forward_calls=5
+--num_experts=256
+--top_k=8
 --num_tokens=8192
 --token_dimension=7168
 --nvlink_forward_prepared_batch_chunks=32
@@ -41,3 +43,7 @@
 --log_level=warn
 --nvlink_forward_prepared_nvtx_enabled=false
 --benchmark-backward
+--backward-dx-use-forward-w1
+--inter-node-combine-per-group
+--defer-iteration-completion
+--no-check-router-inputs

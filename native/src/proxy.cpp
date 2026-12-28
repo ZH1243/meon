@@ -1508,7 +1508,7 @@ uint64_t Proxy::arm_backward_receivers(uint64_t iteration) {
         payload_state_ != (delayed ? PayloadState::SavedRouteActive : PayloadState::ForwardDone))
         throw std::runtime_error("backward_start requires the matching forward_done");
     try {
-        const auto rows = cuda_buffers_.prepare_backward_gather(iteration,
+        const auto rows = cuda_buffers_.enqueue_backward_gather(iteration,
             delayed ? &saved_routes_.at(iteration).gather : nullptr);
         {
             std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
@@ -1517,12 +1517,17 @@ uint64_t Proxy::arm_backward_receivers(uint64_t iteration) {
             reset_peer_forwarding_progress();
             prepare_local_forwarding_routing_table();
         }
-        iteration_prepared_ = true;
         backward_transfer_ = build_transfer(backward_epoch(iteration));
+        // Receiver setup uses only host routing data. Join the uploads here,
+        // outside the route lock and before either start protocol admits sends.
+        cuda_buffers_.synchronize_router_notification_stream();
+        iteration_prepared_ = true;
         payload_state_ = PayloadState::BackwardVoting;
         return rows;
     } catch (...) {
         payload_state_ = PayloadState::Failed;
+        // A failed enqueue or transfer build can leave DMA reading pinned slabs.
+        if (!backward_transfer_) cuda_buffers_.synchronize_router_notification_stream();
         throw;
     }
 }

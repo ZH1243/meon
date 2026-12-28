@@ -338,7 +338,9 @@ public:
         std::vector<int32_t> table, indices;
     };
     SavedGather save_backward_gather(uint64_t iteration);
-    std::size_t prepare_backward_gather(uint64_t iteration, const SavedGather* saved = nullptr);
+    // The pinned indices and descriptors remain in use until the caller joins
+    // synchronize_router_notification_stream(), including on partial failure.
+    std::size_t enqueue_backward_gather(uint64_t iteration, const SavedGather* saved = nullptr);
     void discard_backward_gather(uint64_t iteration);
     void ingest_backward_completion(int node, int gpu, uint64_t iteration, std::size_t start, std::size_t count);
     void publish_backward_gather(uint64_t iteration);

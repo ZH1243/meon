@@ -124,7 +124,9 @@ static void check_stream(int nodes, bool per_entry) {
         assert(pub.pooled_table_uploads - table_uploads == (per_entry ? 3u : 2u));
         assert(pub.gather_metadata_submissions - submissions == (per_entry ? 6u : 2u));
         assert(pub.ready_rows_publication_count - ready_writes == (per_entry ? 6u : 2u));
-        assert(buffers.prepare_backward_gather(iteration) == 3 && *ready == 0);
+        const auto replay_rows = buffers.enqueue_backward_gather(iteration);
+        buffers.synchronize_router_notification_stream();
+        assert(replay_rows == 3 && *ready == 0);
         const auto complete = [&](int source, int start, int count) {
             buffers.ingest_backward_completion(source / 8, source % 8, iteration, start, count);
             buffers.publish_backward_gather(iteration);
@@ -174,12 +176,14 @@ static void check_disjoint_packed_ranges(bool mock) {
     config.mock_mode = mock;
     config.router_routing_enabled = config.nvlink_forwarding_enabled = true;
     config.nvlink_forward_completion_notifications_enabled = config.router_pooled_up_gemm_enabled = true;
+    config.router_backward_dispatch_enabled = true;
     config.nvlink_forward_notification_flag_update_mode = NvlinkForwardNotificationFlagUpdateMode::kMemcpy;
     config.num_nodes = config.num_gpus_per_node = 1;
     config.router_num_experts = config.router_top_k = 2;
     config.num_tokens = 8;
     config.expert_gemm_m_tile = 2;
-    config.expert_gemm_dimension = config.expert_gemm_n_tile = config.token_dimension = 1;
+    config.expert_gemm_dimension = config.expert_gemm_n_tile = 2;
+    config.token_dimension = 1;
     CudaBuffers buffers(config);
     buffers.initialize();
     RouterExpertMetadata m;
@@ -230,6 +234,29 @@ static void check_disjoint_packed_ranges(bool mock) {
     if (pub.gather_metadata_submissions != 2 || pub.ready_rows_publication_count != reset_writes + 2 ||
         pub.pooled_index_uploads != 3 || pub.pooled_table_uploads != 2)
         throw std::runtime_error("expected one more batch and one more ready write");
+
+    // Fail during the CPU scan, after restoring indices and resetting the
+    // previous nonzero prefix, but before submitting the descriptor upload.
+    CudaBuffers::SavedGather saved{{1, 0, 2, 0,  0, 2, 5, 0}, {4, 6, 3, 7}};
+    bool rejected = false;
+    try {
+        buffers.enqueue_backward_gather(0, &saved);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    buffers.synchronize_router_notification_stream();
+    if (!rejected) throw std::runtime_error("invalid saved M range accepted");
+    expect_device_words(pub.device_pooled_a_idx, {4, 6, 3, 7}, "partial backward indices");
+    expect_device_words(pub.device_ready_rows, {0}, "backward reset must precede descriptor scan");
+    expect_device_words(pub.device_pooled_table, {0, 0, 2, 0}, "partial backward overwrote descriptors");
+
+    saved.table[6] = 4;
+    const auto rows = buffers.enqueue_backward_gather(0, &saved);
+    buffers.synchronize_router_notification_stream();
+    if (rows != 2) throw std::runtime_error("unexpected backward table size");
+    expect_device_words(pub.device_pooled_table, {1, 0, 2, 0,  0, 2, 4, 0}, "restored backward descriptors");
+    expect_device_words(pub.device_ready_rows, {0}, "backward published before dispatch");
+    buffers.discard_backward_gather(0);
 }
 
 int main(int argc, char** argv) {

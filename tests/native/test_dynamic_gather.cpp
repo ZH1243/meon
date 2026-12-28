@@ -99,7 +99,8 @@ static void check_mock_gather(ProxyConfig c) {
         buffers.process_router_notification_completion(0, 0, i, 0, c.num_tokens);
         assert(*ready == static_cast<int32_t>(pub.table_rows));
         assert(std::equal(rows.begin(), rows.end(), static_cast<const int32_t*>(pooled_indices)));
-        const auto replay_rows = buffers.prepare_backward_gather(i);
+        const auto replay_rows = buffers.enqueue_backward_gather(i);
+        buffers.synchronize_router_notification_stream();
         assert(replay_rows == pub.table_rows && *ready == 0);
         buffers.ingest_backward_completion(0, 0, i, 0, c.num_tokens);
         buffers.publish_backward_gather(i);

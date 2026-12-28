@@ -1630,14 +1630,19 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 grad[0].add_(3)
                 ctx._saved.local_x3 = ep._torch.tensor([1, 0])
                 stream = ep._torch.cuda.current_stream(ep.device)
+                prepare = ep._control.prepare_backward
                 vote = ep._control.call_votes
 
-                def voting(*args):
-                    self.assertIn(("prepare-receivers", 0, 1), events)
+                def preparing(*args):
                     stream.record_event.assert_called_once()
                     stream.record_event.return_value.synchronize.assert_not_called()
                     ep._torch.testing.assert_close(ep._send, grad)
                     ep._torch.testing.assert_close(ep._metadata.staging.destination, grad.flip(0))
+                    return prepare(*args)
+
+                def voting(*args):
+                    self.assertIn(("prepare-receivers", 0, 1), events)
+                    stream.record_event.return_value.synchronize.assert_not_called()
                     return vote(*args)
 
                 def waiting():
@@ -1647,17 +1652,20 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
                 stream.reset_mock()
                 stream.record_event.return_value.synchronize.side_effect = waiting
-                with patch.object(ep._control, "call_votes", side_effect=voting) as votes, \
+                with patch.object(ep._control, "prepare_backward", side_effect=preparing), \
+                        patch.object(ep._control, "call_votes", side_effect=voting) as votes, \
                         patch.object(ep._torch, "index_select", wraps=ep._torch.index_select) as gather:
                     ep.backward_pass(grad, ctx)
                     votes.assert_called_once_with(("backward", 0), 1, None)
                     gather.assert_called_once()
                 stream.synchronize.assert_not_called()
                 ep.close()
-                start = events.index(("prepare-receivers", 0, 1))
+                start = events.index(("returned", 0))
                 tail = events[start:]
-                order = [("range-end", "meon/backward/prepare_receivers"),
+                order = [("range-end", "meon/control/join_pending"),
                          ("range-end", "meon/backward/stage_inputs"),
+                         ("range-start", "meon/backward/prepare_receivers"),
+                         ("range-end", "meon/backward/prepare_receivers"),
                          ("range-end", "meon/control/call_agreement"), ("staged",),
                          ("resolve-receivers", 0, 1), ("gradient-dispatch", 0), ("iteration-done", 0)]
                 self.assertEqual(sorted(order, key=tail.index), order)
@@ -1684,7 +1692,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "partial submission"):
                 ep.backward_pass(output, ctx)
             stream.synchronize.assert_called_once()
-            self.assertEqual(events.count(("resolve-receivers", 0, 0)), 4)
+            # Only the three rejected votes reached receiver preparation.
+            self.assertEqual(events.count(("prepare-receivers", 0, 1)), 3)
+            self.assertEqual(events.count(("resolve-receivers", 0, 0)), 3)
             self.assertNotIn(("gradient-dispatch", 0), events)
             self.assertTrue(slot.in_use)
             self.assertEqual(ep._operation, 1)
@@ -1695,6 +1705,24 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             ep.close()
 
         self.run_forward_session(scenario, backward=True, defer=False, native=False)
+
+    def test_backward_receiver_failure_drains_already_staged_gradient(self):
+        def scenario(ep, forward, events):
+            grad, ctx = forward(0)
+            stream = ep._torch.cuda.current_stream(ep.device)
+            stream.reset_mock()
+            with patch.object(ep._metadata.library, "rdma_proxy_prepare_backward_receivers",
+                              side_effect=RuntimeError("receiver setup failed")), \
+                    self.assertRaisesRegex(ValueError, "receiver setup failed"):
+                ep.backward_pass(grad, ctx)
+            stream.record_event.assert_called_once()
+            stream.record_event.return_value.synchronize.assert_called_once()
+            self.assertIn(("range-end", "meon/backward/wait_input_staging"), events)
+            self.assertFalse(any(e[0] in ("resolve-receivers", "gradient-dispatch") for e in events))
+            self.assertEqual(ep._operation, 1)
+            ep.close()
+
+        self.run_forward_session(scenario, backward=True, trace_up_launch=True)
 
     def test_backward_peer_close_or_broken_vote_drains_staging(self):
         for broken in (True, False):

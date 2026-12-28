@@ -387,6 +387,14 @@ void wait_for_staged_descriptor(const Rank& rank, int epoch, int source) {
     }
 }
 
+void stage_test_gradient(Rank& rank, int gpu, int epoch, const ExpectedForward& saved) {
+    // Use a distinct payload with the original token identity in every byte.
+    for (int token = 0; token < tokens; ++token)
+        std::memset(rank.send + token * row_bytes, payload_value(epoch, gpu, token) + 128, row_bytes);
+    for (std::size_t row = 0; row < saved.local_x3.size(); ++row)
+        std::memcpy(rank.inputs[gpu] + row * row_bytes, rank.send + saved.local_x3[row] * row_bytes, row_bytes);
+}
+
 // Drive the actual paired vote with eight mock peers. Leave GPU 7 unprepared
 // until every other same-index pair has exchanged its vote.
 std::array<uint64_t, gpus> vote_backward(std::array<Rank, gpus>& ranks, uint64_t id,
@@ -399,6 +407,7 @@ std::array<uint64_t, gpus> vote_backward(std::array<Rank, gpus>& ranks, uint64_t
             throw std::runtime_error("backward vote released before the last receiver was ready");
         const auto before = BenchmarkRoutingTestAccess::forward_completions(proxy);
         expect_error([&] { proxy.prepare_backward_receivers(id, operation + 1); });
+        stage_test_gradient(ranks[gpu], gpu, id, ranks[gpu].forwards[id % 3]);
         rows[gpu] = proxy.prepare_backward_receivers(id, operation);
         expect_error([&] { proxy.run_backward_payload(id); });
         expect_error([&] { proxy.resolve_backward_receivers(id + 1, true); });
@@ -427,11 +436,8 @@ std::array<uint64_t, gpus> vote_backward(std::array<Rank, gpus>& ranks, uint64_t
 
 void dispatch_test_gradient(Rank& rank, int gpu, int epoch, const ExpectedForward& saved,
                             std::optional<uint64_t> prepared = std::nullopt) {
-    // Use a distinct payload with the original token identity in every byte.
-    for (int token = 0; token < tokens; ++token)
-        std::memset(rank.send + token * row_bytes, payload_value(epoch, gpu, token) + 128, row_bytes);
-    for (std::size_t row = 0; row < saved.local_x3.size(); ++row)
-        std::memcpy(rank.inputs[gpu] + row * row_bytes, rank.send + saved.local_x3[row] * row_bytes, row_bytes);
+    // Combined admission must preserve the payload staged before route restoration.
+    if (!prepared) stage_test_gradient(rank, gpu, epoch, saved);
     const auto& pub = rank.proxy->router_notification_publication_buffers();
     const auto* indices = static_cast<const int32_t*>(pub.device_pooled_a_idx.ptr);
     if (prepared) {
@@ -1378,6 +1384,7 @@ void run_local_stack(bool backward, bool fixed_order = false) {
             rank.poison_expert_records();
             if (backward && epoch%3 == 2) {
                 for (int id = epoch; id > epoch-3; --id) {
+                    stage_test_gradient(rank, gpu, id, rank.forwards[id%3]);
                     const auto rows = proxy.prepare_backward_receivers(id, op);
                     if (proxy.training_vote(RDMA_PROXY_TRAINING_BACKWARD, op++, id, false) != RDMA_PROXY_TRAINING_PROCEED)
                         throw std::runtime_error("local backward rejected");

@@ -2941,7 +2941,7 @@ CudaBuffers::SavedGather CudaBuffers::save_backward_gather(uint64_t iteration) {
     return saved;
 }
 
-std::size_t CudaBuffers::prepare_backward_gather(uint64_t iteration, const SavedGather* saved) {
+std::size_t CudaBuffers::enqueue_backward_gather(uint64_t iteration, const SavedGather* saved) {
     std::lock_guard<std::mutex> lock(expert_token_heads_mutex_);
     auto& p = router_notification_publication_buffers_;
     auto& replay = backward_gather_;
@@ -2963,6 +2963,9 @@ std::size_t CudaBuffers::prepare_backward_gather(uint64_t iteration, const Saved
         std::copy(saved->indices.begin(), saved->indices.end(), static_cast<int32_t*>(p.host_pooled_a_idx.ptr));
         upload_publication_range(p.host_pooled_a_idx, p.device_pooled_a_idx, 0, saved->indices.size() * sizeof(int32_t));
     }
+    // Zero is independent of the descriptor scan. Queue it even on an empty
+    // rank, before we build the per-source limits and rewrite the host table.
+    write_gather_ready_rows(0);
     const auto width = config_.expert_gemm_dimension / 2;
     const auto n_tiles = (width + config_.expert_gemm_n_tile - 1) / config_.expert_gemm_n_tile;
     const auto swizzle = std::min(n_tiles, config_.expert_gemm_max_swizzle_size);
@@ -3001,9 +3004,7 @@ std::size_t CudaBuffers::prepare_backward_gather(uint64_t iteration, const Saved
         }
     }
     const auto rows = tiles * replay.groups;
-    write_gather_ready_rows(0);
     if (rows) upload_publication_range(p.host_pooled_table, p.device_pooled_table, 0, rows * 4 * sizeof(int32_t));
-    synchronize_cuda_stream(router_notification_publication_stream_, config_.mock_mode);
     replay.iteration = iteration;
     replay.cancelled_iteration.reset();
     return rows;

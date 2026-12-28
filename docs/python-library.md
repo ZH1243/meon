@@ -406,7 +406,7 @@ If a worker or library lacks support, the session keeps the separate reuse check
 
 Rebuild `rdma_cpu_proxy_shared` and update the Python package on both hosts. With the default H800 training profile, rank 0 prints `meon backward_start=call_agreement` when all ranks support the combined vote. It works with native or Gloo control, with or without deferred completion. No additional flag is required. Older workers and libraries, configurations without native local publication or packed return maps, and the standalone synthetic backward benchmark retain their separate `backward_start`.
 
-Before voting, each rank prepares its receivers for the saved forward ID and queues the gradient copy and local x3 gather on the caller stream. The GPU can run those operations during the vote. Each sender waits for a successful vote and its own staging event before dispatch. A validation error or mismatched call leaves the context available for retry. Peer close drains staging before teardown. The NVLink batch barriers and final `iteration_done` still apply. [Ordering and recovery](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
+After joining pending completion and validating the call, each rank queues the gradient copy and local x3 gather on the caller stream. They can run during receiver preparation and the vote. Native code uploads the backward descriptors on a separate stream and prepares NVLink and RDMA transfers before waiting for the uploads. Each sender waits for a successful vote and its own staging event before dispatch. A validation error or mismatched call leaves the context available for retry. Peer close drains staging before teardown. The NVLink batch barriers and final `iteration_done` still apply. [Ordering and recovery](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
 
 ## Run the example on both nodes
 
@@ -811,11 +811,11 @@ To check map reuse in the same captures, find `meon/forward/save_return_maps` in
 
 Use the [training checks and separate unchecked captures](#check-saved-forward-overlap-on-h800) above. Confirm `meon backward_start=call_agreement` at startup. Within a steady `meon/backward_pass` with `--trace-up-launch`, look for the following order.
 
-1. `meon/control/join_pending` drains any deferred work. `meon/backward/prepare_receivers` includes the descriptor uploads and receive resets.
-2. `meon/backward/stage_inputs` submits the gradient copy and gather. Compare their GPU timestamps with the CPU range `meon/control/call_agreement` to measure overlap.
-3. `meon/backward/wait_input_staging` covers the remaining event wait. The first outgoing NVLink payload copy follows it. No separate `backward_start` exchange intervenes.
+1. `meon/control/join_pending` drains any deferred work. Then `meon/backward/stage_inputs` submits the device-to-device gradient copy, local gather and event record. At the default 8,192 × 7,168 BF16 shape the copy is 112 MiB.
+2. `meon/backward/prepare_receivers` follows those submissions. On the native publication stream, look for the pooled indices, the 4-byte zero with the default memcpy flag mode, then the backward work table. The CPU scans the indices between the reset and table submissions. It sets up communication between the table submission and the final `cudaStreamSynchronize`.
+3. Compare the copy and gather GPU timestamps with the CPU ranges `meon/backward/prepare_receivers` and `meon/control/call_agreement` to measure actual overlap. `meon/backward/wait_input_staging` covers the remaining event wait after the vote. The first outgoing NVLink payload copy follows it. No separate `backward_start` exchange intervenes.
 
-For a baseline, run the same workload with the previous shared library on both nodes. Check the interval from the end of `join_pending` (or backward entry when absent) through the first outgoing peer copy. Starting at the end of `call_agreement` would omit the work moved before the vote. Compare the slowest rank's full training time including final drain.
+For a baseline, run the same workload with the previous Python package and matching shared library on both nodes. Check the interval from the end of `join_pending` (or backward entry when absent) through the first outgoing peer copy. Starting at the end of `call_agreement` would omit the work moved before the vote. Compare the slowest rank's full training time including final drain.
 
 ### Check metadata reuse on H800
 
@@ -1274,6 +1274,23 @@ for rank in range(16):
             assert (values["num_tokens"], values["token_dimension"], values["top_k"]) == (str(t), str(d), "8")
 print("64 profile configurations passed")
 PY
+```
+
+### Backward staging before receiver setup on the Mac
+
+On an Apple M1 Max with 32 GB of RAM, macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1, the Debug native suite passed 50 tests and skipped eight CUDA tests. Python discovery passed 337 tests and skipped 25. All 11 metadata exchange host tests passed. The separate two-rank Gloo test passed disagreement, retry and peer close. Host tests cover submission order and cleanup after partial staging or metadata uploads. CUDA execution of `test_pooled_gather_cuda` and [two-node Hopper validation and overlap measurements](#check-backward-start-on-h800) remain outstanding.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug && cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 \
+    torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29971 \
+    --rdzv_conf=timeout=15 --module unittest -q \
+    test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_backward_gloo_disagreement_retry_and_peer_close
+cmake -S benchmarks/router_metadata_exchange2 -B build/rme2-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/rme2-host -j4
+ctest --test-dir build/rme2-host --output-on-failure
 ```
 
 ### Backward start at call agreement on the Mac

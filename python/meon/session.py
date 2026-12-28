@@ -34,8 +34,9 @@ def _byte_span(tensor):
 class _InputStaging(AbstractContextManager):
     """Keep one call's registered input writes inside its admission attempt."""
 
-    def __init__(self, control):
+    def __init__(self, control, direction):
         self.control = control
+        self.direction = direction
         self.stream = self.done = None
         self.backward_rows = None
 
@@ -47,15 +48,17 @@ class _InputStaging(AbstractContextManager):
         self.done = stream.record_event()
 
     def enqueue_backward(self, torch, metadata, grad, ctx, operation):
-        self.backward_rows = self.control.prepare_backward(ctx._generation, operation)
-        # These are this rank's send buffer and its own source slice. Peers
-        # can write other slices on acceptance while these writes finish.
+        # Admission joined the previous users of the send buffer and our own
+        # receive slice. The saved x3 is independent of native route restoration.
         with self.control.scope("meon/backward/stage_inputs"), torch.inference_mode():
             self.stream = torch.cuda.current_stream(grad.device)
             local = ctx._saved.local_x3
             metadata.staging.source.copy_(grad)
             torch.index_select(metadata.staging.source, 0, local, out=metadata.staging.destination[:len(local)])
             self.done = self.stream.record_event()
+        # Overlap staging with receiver setup and the vote. Only a successful
+        # preparation needs resolution, but even a failed one must drain staging.
+        self.backward_rows = self.control.prepare_backward(ctx._generation, operation)
 
     def __exit__(self, *exc):
         if self.stream is None:
@@ -67,8 +70,7 @@ class _InputStaging(AbstractContextManager):
         # Both transports can post NIC reads. Join on the host, including
         # on rejection, peer close or a broken vote.
         try:
-            direction = "forward" if self.backward_rows is None else "backward"
-            with self.control.scope(f"meon/{direction}/wait_input_staging"):
+            with self.control.scope(f"meon/{self.direction}/wait_input_staging"):
                 self.done.synchronize()
         except BaseException:
             # An interrupted wait must not race teardown with pending writes.
@@ -440,7 +442,7 @@ class Proxy:
         with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
             reuse_after_agreement = getattr(self._metadata, "reuse_after_agreement", False)
             vote_save = save_for_backward if isinstance(save_for_backward, bool) else None
-            staging = _InputStaging(self._control)
+            staging = _InputStaging(self._control, "forward")
             inputs = self._agree(("forward", self._iteration, vote_save), prepare, staging=staging)
             if reuse_after_agreement:
                 # The caller's staging event has completed. Admit one graph.
@@ -466,7 +468,7 @@ class Proxy:
         torch = self._torch
         with self._lock, torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
             generation = ctx._generation if isinstance(ctx, ForwardContext) else None
-            staging = _InputStaging(self._control)
+            staging = _InputStaging(self._control, "backward")
             with torch.autocast("cuda", enabled=False):
                 grad, outputs = self._agree(("backward", generation), prepare, staging=staging)
                 self.first_gradients = None

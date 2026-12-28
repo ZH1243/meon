@@ -857,6 +857,10 @@ void Proxy::retire_borrowed_benchmark_routing(uint64_t iteration) {
     if (!initialized_ || routing_failed_ || !benchmark_expert_lists_borrowed_ ||
         routing_iteration_ != iteration || completed_routing_iterations_.load() <= iteration)
         throw std::runtime_error("retirement requires the completed iteration's active borrowed benchmark routing");
+    retire_benchmark_route_readers();
+}
+
+void Proxy::retire_benchmark_route_readers() {
     // The last forwarding scan may already hold a shared lock. Once it exits,
     // subsequent scans skip this completed generation while the payload is idle.
     std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
@@ -1629,16 +1633,27 @@ void Proxy::finish_backward_returns(uint64_t iteration) {
     }
 }
 
-void Proxy::complete_iteration_step(uint64_t iteration) {
+void Proxy::complete_iteration_step(uint64_t iteration, bool retire_before_done) {
     const auto required = config_.router_backward_combine_enabled ? PayloadState::BackwardReturnsDone :
                           config_.router_backward_dispatch_enabled ? PayloadState::BackwardDone : PayloadState::ReadyForDone;
     if (!initialized_ || !iteration_prepared_ || prepared_iteration_ != iteration ||
         payload_state_ != required)
         throw std::runtime_error("iteration completion requires the matching finished payload");
+    if (retire_before_done && (config_.router_backward_dispatch_enabled || !config_.router_benchmark_metadata_enabled ||
+        routing_failed_ || !benchmark_expert_lists_borrowed_ || routing_iteration_ != iteration ||
+        completed_routing_iterations_.load() != iteration))
+        throw std::runtime_error("combined retirement requires the current borrowed forward-only benchmark route");
     try {
         cuda_buffers_.check_early_up_cancelled();
+        if (retire_before_done) {
+            // Stop new forwarding scans and drain current readers before either
+            // the peer or local completion marker can authorize an overwrite.
+            dynamic_payload_active_.store(false);
+            retire_benchmark_route_readers();
+            cuda_buffers_.check_down_metadata_error();
+        }
         synchronize_iteration(config_.router_backward_dispatch_enabled ? backward_epoch(iteration) : forward_epoch(iteration));
-        cuda_buffers_.check_down_metadata_error();
+        if (!retire_before_done) cuda_buffers_.check_down_metadata_error();
     } catch (...) {
         // Some peers may already have consumed our marker.
         payload_state_ = PayloadState::Failed;
@@ -1647,7 +1662,7 @@ void Proxy::complete_iteration_step(uint64_t iteration) {
     payload_state_ = PayloadState::Pending;
     iteration_prepared_ = false;
     if (config_.router_dynamic_routing_enabled) {
-        dynamic_payload_active_.store(false);
+        if (!retire_before_done) dynamic_payload_active_.store(false);
         if (config_.router_delayed_backward_enabled) {
             std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
             saved_routes_.erase(iteration);

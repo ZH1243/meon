@@ -19,8 +19,18 @@ def allocate_buffers(ep):
                  for _ in range(2))
 
 
+def agree_fixed_schedule(options):
+    """Check the example's collective sequence once before the first forward."""
+    schedule = (options.num_iterations, options.check, options.report_timings)
+    schedules = [None] * dist.get_world_size()
+    dist.all_gather_object(schedules, schedule)
+    if any(other != schedule for other in schedules):
+        raise ValueError("fixed-order ranks must agree on --num_iterations, --check and --report-timings "
+                         f"(received {schedules})")
+
+
 @torch.no_grad()
-def forward_step(ep, parameters, buffers, step, check, return_times=None, *, forward_sleep_ms=0.0):
+def forward_step(ep, parameters, buffers, step, check, return_times=None, *, forward_sleep_ms=0.0, fixed_order=False):
     value = buffers[0].normal_()
     if check:
         # The first check consumes A before layer 2 overwrites it. Subsequent
@@ -32,8 +42,9 @@ def forward_step(ep, parameters, buffers, step, check, return_times=None, *, for
         if forward_sleep_ms and (step or layer):
             with torch.cuda.nvtx.range("meon/forward/sleep"):
                 time.sleep(forward_sleep_ms / 1000)
-        with torch.cuda.nvtx.range("meon/forward/barrier"):
-            dist.barrier()
+        if not fixed_order:
+            with torch.cuda.nvtx.range("meon/forward/barrier"):
+                dist.barrier()
         with torch.cuda.nvtx.range(f"meon/forward/layer{layer + 1}"):
             if return_times is not None:
                 started = time.perf_counter_ns()
@@ -53,6 +64,8 @@ def main():
                                      epilog="Additional arguments are passed to the meon worker.")
     parser.add_argument("--mode", choices=("forward-only",), default="forward-only")
     parser.add_argument("--num_iterations", type=int, default=5, help="number of complete three-layer steps")
+    parser.add_argument("--fixed-order", action="store_true",
+                        help="skip per-forward barriers and votes for an identical schedule on every rank")
     parser.add_argument("--forward-sleep-ms", type=float, default=0.0, metavar="MS",
                         help="sleep on the host between consecutive forwards, including across steps (default 0 ms)")
     parser.add_argument("--check", action="store_true", help="check every layer against a composed dense reference")
@@ -68,7 +81,8 @@ def main():
 
     rank = int(os.environ["RANK"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    # Own the default group so Meon's deferred work uses a separate collective sequence.
+    # All ranks must use the same --check setting to initialize the default group.
+    # Meon's deferred work uses a separate collective sequence.
     dist.init_process_group("nccl" if options.check else "gloo")
     try:
         if options.check:
@@ -80,8 +94,11 @@ def main():
             enable_backward=False,
             caller_allocated_outputs=True,
             persistent=True,
+            fixed_order=options.fixed_order,
             statistics_mode="disabled",
         ) as ep:
+            if options.fixed_order:
+                agree_fixed_schedule(options)
             torch.manual_seed(1234 + rank)
             parameters = make_parameters(ep, options.check)
             buffers = allocate_buffers(ep)
@@ -93,7 +110,7 @@ def main():
             for step in range(options.num_iterations):
                 with torch.cuda.nvtx.range("meon/forward/step"):
                     forward_step(ep, parameters, buffers, step, options.check, return_times,
-                                 forward_sleep_ms=options.forward_sleep_ms)
+                                 forward_sleep_ms=options.forward_sleep_ms, fixed_order=options.fixed_order)
                 if rank == 0:
                     print(f"Completed three-layer forward step {step + 1}/{options.num_iterations}", flush=True)
         if options.report_timings:

@@ -159,6 +159,7 @@ class BenchmarkMetadataBackend:
     collect_statistics = True
     caller_inputs = False
     reuse_after_agreement = False
+    fixed_order = False
     score_slots = False
     has_score_slot_views = False
 
@@ -302,21 +303,28 @@ class BenchmarkMetadataBackend:
         if dist.get_world_size(group=self.group) not in (8, 16):
             raise ValueError("benchmark metadata requires one or two torchrun nodes with eight ranks each")
 
-    def agree_backward_mode(self, enabled, *, persistent=False):
+    def agree_backward_mode(self, enabled, *, persistent=False, fixed_order=False):
         """Join all application ranks before native initialization chooses its transport layout."""
         self._open_group(self.torch.distributed)
-        mode = enabled if isinstance(enabled, bool) else None
+        mode = enabled if isinstance(enabled, bool) and isinstance(fixed_order, bool) else None
         if mode is not None and (self.num_experts, self.top_k) != (128, 8):
             mode = (mode, self.num_experts, self.top_k)
         if persistent and mode is not None:
             # Incompatible shutdown policies must fail before native setup.
             mode = ("persistent", mode)
+        if mode is not None and fixed_order:
+            # Keep the ordinary setup vote compatible with older workers.
+            mode = ("fixed_order", mode)
         modes = self._all(mode)
         if None in modes:
-            raise ValueError("enable_backward must be a bool on every rank")
+            raise ValueError("enable_backward and fixed_order must be bools on every rank")
         if len(set(modes)) != 1:
-            raise ValueError(f"all ranks must agree on enable_backward, num_experts and top_k, and persistent, got {modes}")
+            raise ValueError(f"all ranks must agree on enable_backward, num_experts and top_k, "
+                             f"persistent and fixed_order, got {modes}")
+        if fixed_order and enabled:
+            raise ValueError("fixed_order requires enable_backward=False on every rank")
         self.score_slots = enabled
+        self.fixed_order = fixed_order
 
     def connect(self, peer_reuse):
         if self.group is None:
@@ -444,7 +452,19 @@ class BenchmarkMetadataBackend:
         if (level == 4 and self.caller_inputs and peer_reuse
                 and getattr(self.library, "rdma_proxy_check_benchmark_metadata_ready", None) is not None):
             level = 5
+        # Fixed order needs the same barrier-free graph, plus a completion
+        # primitive that retires every reader before publishing iteration_done.
+        if (level == 5 and self.fixed_order
+                and getattr(self.library, "rdma_proxy_complete_iteration_with_retirement", None) is not None):
+            level = 6
         shared_level = min(self._all(level))
+        if self.fixed_order:
+            if shared_level < 6:
+                raise RuntimeError("fixed_order requires --benchmark-peer-reuse and a rebuilt native "
+                                   "library with retirement before iteration_done on every rank")
+            self._complete_with_retirement = self.library.rdma_proxy_complete_iteration_with_retirement
+            self._complete_with_retirement.argtypes = [C.c_void_p, C.c_uint64]
+            self._complete_with_retirement.restype = C.c_int
         if not shared_level:
             return False
         self.first_compute_supported = shared_level >= 3
@@ -566,7 +586,11 @@ class BenchmarkMetadataBackend:
         if self.closed or self.failed or self._pending_retirement != iteration:
             raise RuntimeError("benchmark retirement requires this iteration's live route")
         try:
-            self._check(self.retire_routing(self.handle, iteration), "retiring the completed benchmark routing")
+            if self.fixed_order:
+                self._check(self._complete_with_retirement(self.handle, iteration),
+                            "retiring benchmark routing and completing iteration_done")
+            else:
+                self._check(self.retire_routing(self.handle, iteration), "retiring the completed benchmark routing")
             self._pending_retirement = None
         except BaseException:
             self.failed = True
@@ -688,7 +712,7 @@ class BenchmarkMetadataBackend:
             raise RuntimeError("retire the completed benchmark route before generating its successor")
 
     def check_forward_ready(self, iteration):
-        """Check local readers before voting. A rejected vote can retry the same iteration."""
+        """Check local readers before the caller can stage a new forward."""
         self._check_next_iteration(iteration)
         self._check(self._check_metadata_ready(self.handle, iteration), "checking metadata reuse before call agreement")
 
@@ -698,6 +722,8 @@ class BenchmarkMetadataBackend:
         self._check_next_iteration(iteration)
         if self.reuse_after_agreement:
             if self.agreed_forward != iteration:
+                if self.fixed_order:
+                    raise RuntimeError("metadata submission requires a staged fixed-order forward")
                 raise RuntimeError("metadata submission requires call agreement for this forward")
             self.agreed_forward = None
         split = split_staging_wait or on_metadata_installed is not None
@@ -719,8 +745,11 @@ class BenchmarkMetadataBackend:
                             "retiring the previous benchmark routing")
                 reuse_start = time.perf_counter_ns() if self.collect_statistics else 0
             if self.reuse_after_agreement:
-                # Every rank validated retirement before admitting this forward.
+                # In fixed order the startup collective covers route zero.
+                # Successive routes rely on the previous completion barrier.
                 reuse_barrier = "call_agreement"
+                if self.fixed_order:
+                    reuse_barrier = "iteration_done" if iteration else "setup"
                 exchange_start = reuse_start
             else:
                 if (self.uniform_iterations or iteration > 0) and self.exchange_metadata_reuse is not None:

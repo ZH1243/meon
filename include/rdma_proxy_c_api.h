@@ -623,6 +623,14 @@ RDMA_PROXY_C_API int rdma_proxy_run_backward_payload(RdmaProxyHandle* handle, ui
 RDMA_PROXY_C_API int rdma_proxy_start_backward_returns(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_finish_backward_returns(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_complete_iteration(RdmaProxyHandle* handle, uint64_t iteration);
+/* Optional forward-only alternative to complete_iteration followed by
+ * retire_borrowed_benchmark_routing. All ranks must select this protocol at
+ * setup and follow the same call order. After run_iteration_payload, join all
+ * external readers before calling. Drains this rank's borrowed route before
+ * publishing iteration_done. Success advances the handle and permits the next
+ * metadata exchange without a separate reuse barrier. On failure, tear down
+ * without reusing the buffers. */
+RDMA_PROXY_C_API int rdma_proxy_complete_iteration_with_retirement(RdmaProxyHandle* handle, uint64_t iteration);
 /* Report whether iteration_done includes a barrier across this node's local ranks. */
 RDMA_PROXY_C_API int rdma_proxy_local_iteration_done_enabled(RdmaProxyHandle* handle, int32_t* enabled);
 

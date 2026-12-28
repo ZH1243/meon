@@ -46,6 +46,15 @@ struct IterationBarrierTestAccess {
         proxy.payload_state_ = Proxy::PayloadState::ReadyForDone;
         proxy.dynamic_payload_active_ = true;
     }
+    static void arm_borrowed_forward(Proxy& proxy, uint64_t iteration) {
+        arm_forward_done(proxy, iteration, iteration);
+        proxy.routing_iteration_ = iteration;
+        proxy.benchmark_expert_lists_borrowed_ = true;
+    }
+    static bool retired(const Proxy& proxy) {
+        auto reader = proxy.lock_forwarding_routes();
+        return !proxy.benchmark_expert_lists_borrowed_ && !proxy.dynamic_payload_active_;
+    }
     static bool saved_successfully(const Proxy& proxy) {
         return proxy.payload_state_ == Proxy::PayloadState::ForwardDone && !proxy.dynamic_payload_active_;
     }
@@ -158,8 +167,12 @@ void check_legacy_peer(int updated_rank, uint16_t port) {
     legacy_peer.get();
 }
 
-void check_metadata_launch_with_late_peer(uint16_t port, bool call_agreement) {
+enum class MetadataGate { PeerMarker, CallAgreement, FixedOrder };
+
+void check_metadata_launch_with_late_peer(uint16_t port, MetadataGate gate) {
     constexpr int gpus = 8, world = 2 * gpus;
+    const bool call_agreement = gate == MetadataGate::CallAgreement;
+    const bool fixed_order = gate == MetadataGate::FixedOrder;
     std::array<std::unique_ptr<Proxy>, world> ranks;
     std::array<std::atomic<uint64_t>, world> launch_arrivals;
     for (int rank = 0; rank < world; ++rank) {
@@ -171,12 +184,19 @@ void check_metadata_launch_with_late_peer(uint16_t port, bool call_agreement) {
         config.local_iteration_sync_run_id = "metadata-votes-" + std::to_string(port);
         config.num_iterations = 3;
         ranks[rank] = std::make_unique<Proxy>(config);
-        if (call_agreement) Access::map_local(*ranks[rank]);
+        if (call_agreement || fixed_order) Access::map_local(*ranks[rank]);
         launch_arrivals[rank].store(0);
     }
     for (int gpu = 0; gpu < gpus; ++gpu) negotiate(*ranks[gpu], *ranks[gpus + gpu]);
 
     for (uint64_t iteration = 0; iteration < 3; ++iteration) {
+        if (fixed_order) {
+            for (auto& rank : ranks) {
+                if (!iteration) Access::reserve_first(*rank);
+                rank->check_benchmark_metadata_ready(iteration);
+                Access::arm_borrowed_forward(*rank, iteration);
+            }
+        }
         const int late = iteration % 2 == 0 ? world - 1 : 0;
         const auto sequence = iteration + 1;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -186,6 +206,10 @@ void check_metadata_launch_with_late_peer(uint16_t port, bool call_agreement) {
         };
         auto submit = [&](int rank) {
             auto& proxy = *ranks[rank];
+            if (fixed_order) {
+                proxy.complete_iteration_step(iteration, /*retire_before_done=*/true);
+                return;
+            }
             Access::before_metadata(proxy, iteration);
             if (iteration == 0) {
                 bool rejected = false;
@@ -216,17 +240,23 @@ void check_metadata_launch_with_late_peer(uint16_t port, bool call_agreement) {
         std::array<std::future<void>, world> launches;
         for (int rank = 0; rank < world; ++rank)
             if (rank != late) launches[rank] = std::async(std::launch::async, submit, rank);
-        // With separate peer markers the late rank's peer cannot reach the local gate.
-        for (int rank = 0; rank < world; ++rank)
-            if (call_agreement ? rank != late : rank % gpus != late % gpus)
+        for (int rank = 0; rank < world; ++rank) {
+            if (fixed_order) {
+                // Even the late rank's TCP peer must retire before waiting
+                // for its reply. No rank may then reuse a record until all do.
+                if (rank != late) while (!Access::retired(*ranks[rank])) pause();
+            } else if (call_agreement ? rank != late : rank % gpus != late % gpus) {
+                // With separate peer markers the late rank's peer cannot reach the local gate.
                 while (launch_arrivals[rank].load() < sequence) pause();
+            }
+        }
         for (auto& launch : launches)
             if (launch.valid())
                 require(launch.wait_for(std::chrono::seconds(0)) == std::future_status::timeout,
                         "a node launched metadata while the opposite node still held a route");
         submit(late);
         for (auto& launch : launches) if (launch.valid()) launch.get();
-        if (call_agreement) continue;
+        if (gate != MetadataGate::PeerMarker) continue;
         bool duplicate = false;
         try { ranks.front()->exchange_benchmark_metadata_ready(iteration); }
         catch (const std::runtime_error& e) { duplicate = std::string(e.what()).find("already exchanged") != std::string::npos; }
@@ -374,8 +404,8 @@ void check_invalid_marker(uint16_t port, const std::string& wrong) {
 void test_proxy_iteration_barrier(uint16_t port) {
     check_repeated_barriers(port);
     check_backward_barrier(port);
-    check_metadata_launch_with_late_peer(port, false);
-    check_metadata_launch_with_late_peer(port, true);
+    for (auto gate : {MetadataGate::PeerMarker, MetadataGate::CallAgreement, MetadataGate::FixedOrder})
+        check_metadata_launch_with_late_peer(port, gate);
     check_vote_layout_compatibility(port, &ProxyConfig::router_delayed_backward_enabled);
     check_vote_layout_compatibility(port, &ProxyConfig::router_call_agreement_enabled);
     for (auto scenario : {VoteScenario::Save, VoteScenario::Disconnect, VoteScenario::Epoch,

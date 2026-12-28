@@ -2232,6 +2232,15 @@ def shutdown_embedded_proxy(library, handle, buffers, initialized, success, retu
     error = None
     backend_error = None
     payload_stopped = False
+    if not success and getattr(benchmark_metadata, "fixed_order", False) and benchmark_metadata.exposed:
+        # A local staging failure has no rejection vote. Wake peers already
+        # waiting for this metadata before payload shutdown waits for their
+        # IPC imports to close. An unclean close retains the exported arenas.
+        try:
+            benchmark_metadata.close(clean=False)
+        except Exception as exc:
+            print(f"fixed-order metadata abort failed: {exc}", file=sys.stderr, flush=True)
+        benchmark_metadata = None
     try:
         # A partially initialized proxy can already have exported its pool.
         if initialized or pools:
@@ -2577,6 +2586,7 @@ def proxy_iterations(
     if down_options is not None:
         down_options.score_returns = delayed_backward
     persistent = training is not None and training.persistent
+    fixed_order = getattr(training, "fixed_order", False)
     legacy_statistics = training is not None and training._legacy_statistics
     collect_statistics = training is None or training.statistics_mode != "disabled"
     report_timings = collect_statistics and (not legacy_statistics or trace_up_launch or down_options.trace_down_ready)
@@ -2659,7 +2669,8 @@ def proxy_iterations(
             if benchmark_metadata is None:
                 raise RuntimeError("the embedded API requires native benchmark metadata exchange")
             benchmark_metadata.collect_statistics = collect_statistics
-            benchmark_metadata.agree_backward_mode(training.enable_backward, persistent=persistent)
+            benchmark_metadata.agree_backward_mode(training.enable_backward, persistent=persistent,
+                                                   fixed_order=fixed_order)
             if delayed_backward:
                 benchmark_metadata._setup_step("checking native backward support", check_backward_api)
         elif backward_enabled:
@@ -2732,7 +2743,9 @@ def proxy_iterations(
             if node_rank == 0 and local_gpu_index == 0:
                 transport = "native_shm" if world_size == 8 else "native_tcp_shm"
                 print("meon training_control=" + (transport if control.native is not None else "gloo"), flush=True)
-                if getattr(benchmark_metadata, "reuse_after_agreement", False):
+                if fixed_order:
+                    print("meon metadata_reuse=iteration_done fixed_order=true", flush=True)
+                elif getattr(benchmark_metadata, "reuse_after_agreement", False):
                     print("meon metadata_reuse=call_agreement", flush=True)
         if dynamic:
             if (down_options.down_projection2 and down_options.cpu_scatter_preparation
@@ -3219,7 +3232,7 @@ def proxy_iterations(
                                            validate=down_options.check_projections) if save else None
                 saved = control.complete_forward(iteration, save_context, partial(backward_call, "complete_forward"),
                                                  join_after_save=join_after_save)
-            elif complete_iteration is not None:
+            elif complete_iteration is not None and not fixed_order:
                 # Both final-combine schedules have joined their GPU reads.
                 if backward is not None:
                     backward_call("complete_forward", iteration)
@@ -3335,7 +3348,11 @@ def proxy_iterations(
                 # unrelated CUDA work, including on its original stream.
                 if not defer_completion:
                     torch.cuda.synchronize(cuda_device_id)
-                benchmark_metadata.retire_completed(iteration)
+                # Fixed order moves iteration_done here, after the optional
+                # checks/replay and native retirement, before any peer can
+                # overwrite this generation's metadata.
+                with control.scope("meon/control/iteration_done") if fixed_order else nullcontext():
+                    benchmark_metadata.retire_completed(iteration)
                 if report_timings:
                     stats["tail_retire_ns"] = time.perf_counter_ns() - retire_started_ns
                     pipeline_ms += stats["tail_retire_ns"] / 1e6

@@ -209,6 +209,9 @@ void check_dynamic_rank(int gpu, const std::string& run_id, const std::string& p
             require(rdma_proxy_run_iteration(handle, i) != 0);
             require(rdma_proxy_finish(handle) != 0);
             require(rdma_proxy_complete_iteration(handle, i + 1) != 0);
+            // Combined completion must reject owned routes without advancing
+            // the iteration or dropping the caller's live assignment view.
+            require(rdma_proxy_complete_iteration_with_retirement(handle, i) != 0 && *rdma_proxy_last_error());
             require(rdma_proxy_get_outgoing_token_indices(handle, source_node, outgoing.data(), capacity,
                         &outgoing_rows, &original_tokens) == 0);
             require(rdma_proxy_complete_iteration(handle, i) == 0);
@@ -326,6 +329,8 @@ int main(int argc, char** argv) {
         rdma_proxy_complete_benchmark_staging(nullptr, 1) == 0 ||
         rdma_proxy_complete_benchmark_staging(handle, 1) == 0 ||
         rdma_proxy_retire_borrowed_benchmark_routing(nullptr, 0) == 0 ||
+        rdma_proxy_complete_iteration_with_retirement(nullptr, 0) == 0 ||
+        rdma_proxy_complete_iteration_with_retirement(handle, 0) == 0 ||
         rdma_proxy_retire_borrowed_benchmark_routing(handle, 0) == 0) {
         std::cerr << "invalid benchmark metadata query, install or retirement accepted\n";
         return 1;

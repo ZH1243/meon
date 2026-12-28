@@ -69,7 +69,7 @@ public:
     void prepare_iteration_step(uint64_t iteration);
     void run_iteration_step(uint64_t iteration);
     void run_iteration_payload(uint64_t iteration);
-    void complete_iteration_step(uint64_t iteration);
+    void complete_iteration_step(uint64_t iteration, bool retire_before_done = false);
     void complete_forward_step(uint64_t iteration);
     bool training_vote_available() const;
     int32_t training_vote(uint32_t call, uint64_t operation, uint64_t generation, bool failed);
@@ -474,6 +474,7 @@ private:
     bool uses_borrowed_local_forwarding_masks() const;
     TokenMaskView local_forwarding_masks() const;
     bool routing_install_required(uint64_t iteration) const;
+    void retire_benchmark_route_readers();
     enum class BenchmarkBorrow { None, ExpertLists, RouteViews };
     void install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBenchmarkRouting& routing,
                                        BenchmarkBorrow borrow, const RdmaProxyBenchmarkHostRoute* host_route,

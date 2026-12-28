@@ -473,8 +473,8 @@ class CallerExampleTests(unittest.TestCase):
         import run_forward4
         import run_meon4
 
-        for example in (run_forward4, run_meon4):
-            with self.subTest(example=example.__name__), ExitStack() as stack:
+        for example, fixed in ((run_forward4, False), (run_forward4, True), (run_meon4, False)):
+            with self.subTest(example=example.__name__, fixed=fixed), ExitStack() as stack:
                 now = 0
                 closed = False
 
@@ -506,12 +506,23 @@ class CallerExampleTests(unittest.TestCase):
                 ep.forward_pass = advance
                 ep.backward_pass = lambda *args, **kwargs: advance(*args, **kwargs)[0]
                 argv = [example.__file__, "--num_iterations=1", "--report-timings", "--report-peak-memory"]
+                if fixed:
+                    argv.append("--fixed-order")
                 stack.enter_context(patch.dict(os.environ, RANK="1", LOCAL_RANK="1"))
                 stack.enter_context(patch.object(sys, "argv", argv))
-                stack.enter_context(patch.object(example, "initialize_proxy", return_value=ep))
+                initialize = stack.enter_context(patch.object(example, "initialize_proxy", return_value=ep))
                 stack.enter_context(patch.object(example.time, "perf_counter_ns", lambda: now * 1_000_000))
                 init = stack.enter_context(patch.object(example.dist, "init_process_group"))
                 destroy = stack.enter_context(patch.object(example.dist, "destroy_process_group"))
+                stack.enter_context(patch.object(example.dist, "get_world_size", return_value=16))
+
+                def gather(schedules, schedule):
+                    ep.__enter__.assert_called_once()
+                    self.assertEqual(now, 0)
+                    self.assertEqual(schedule, (1, False, True))
+                    schedules[:] = [schedule] * 16
+
+                vote = stack.enter_context(patch.object(example.dist, "all_gather_object", side_effect=gather))
                 waits = stack.enter_context(patch.object(example.dist, "barrier", side_effect=barrier))
                 stack.enter_context(patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()))
                 stack.enter_context(patch.multiple(torch.cuda, set_device=Mock(), reset_peak_memory_stats=Mock(),
@@ -521,15 +532,40 @@ class CallerExampleTests(unittest.TestCase):
                 example.main()
                 init.assert_called_once_with("gloo")
                 destroy.assert_called_once_with()
-                # The initial timing barrier precedes the clock. Each pass adds
-                # two milliseconds of waiting outside its own return latency.
-                self.assertEqual(waits.call_count, 1 + (3 if example is run_forward4 else 6))
+                # Fixed order retains the initial timing barrier only.
+                self.assertEqual(vote.call_count, int(fixed))
+                passes = 3 if example is run_forward4 else 6
+                self.assertEqual(waits.call_count, 1 if fixed else 1 + passes)
                 if example is run_forward4:
-                    timing = "meon_forward_timing rank=1 end_to_end_ms=19.0000 return_ms=1.0000,1.0000,1.0000"
+                    self.assertIs(initialize.call_args.kwargs["fixed_order"], fixed)
+                    elapsed = 13 if fixed else 19
+                    timing = f"meon_forward_timing rank=1 end_to_end_ms={elapsed:.4f} return_ms=1.0000,1.0000,1.0000"
                 else:
                     timing = "meon_training_timing rank=1 end_to_end_ms=128.0000"
                 report.assert_has_calls([call(timing, flush=True),
                                          call("rank=1 peak_allocated_bytes=1 peak_reserved_bytes=2", flush=True)])
+
+    def test_fixed_order_schedule_mismatch_closes_before_any_forward(self):
+        import run_forward4
+
+        ep = MagicMock()
+        ep.__enter__.return_value = ep
+
+        def disagree(schedules, schedule):
+            schedules[:] = [schedule, (schedule[0] + 1, *schedule[1:])]
+
+        argv = [run_forward4.__file__, "--fixed-order", "--num_iterations=2"]
+        with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(sys, "argv", argv), \
+                patch.object(torch.cuda, "set_device"), patch.object(run_forward4, "dist") as dist, \
+                patch.object(run_forward4, "initialize_proxy", return_value=ep):
+            dist.get_world_size.return_value = 2
+            dist.all_gather_object.side_effect = disagree
+            with self.assertRaisesRegex(ValueError, "fixed-order ranks must agree"):
+                run_forward4.main()
+        ep.forward_pass.assert_not_called()
+        ep.__exit__.assert_called_once()
+        dist.barrier.assert_not_called()
+        dist.destroy_process_group.assert_called_once()
 
     def test_routing_shapes_and_empty_odd_ranks(self):
         from stack_routes import layer_route
@@ -578,6 +614,11 @@ class CallerExampleTests(unittest.TestCase):
                 run_meon4.training_step(ep, parameters, training_buffers, step, False)
         self.assertEqual(calls, [(kind, i) for i, kind in enumerate("FFFFFFBBB" * 2, 1)])
         self.assertEqual(waits.call_count, 18)
+        options = SimpleNamespace(num_iterations=2, check=False, report_timings=False)
+        run_forward4.agree_fixed_schedule(options)
+        options.report_timings = dist.get_rank() == 0
+        with self.assertRaisesRegex(ValueError, "fixed-order ranks must agree"):
+            run_forward4.agree_fixed_schedule(options)
 
     def test_forward_sleep_only_between_consecutive_forwards(self):
         import run_forward3
@@ -623,6 +664,8 @@ class CallerExampleTests(unittest.TestCase):
                                  else dict(num_forward_calls=6))
                     if example in (run_forward3, run_forward4):
                         init_args["enable_backward"] = False
+                    if example is run_forward4:
+                        init_args["fixed_order"] = False
                     initialize.assert_called_once_with(worker_args, caller_allocated_outputs=True, **init_args)
                     ep.__exit__.assert_called_once_with(None, None, None)
                     self.assertEqual(events, schedule if ms else [event for event in schedule if event != pause])

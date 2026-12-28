@@ -342,6 +342,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             has_score_slot_views = bool(training_driver and weighted_routes and has_reservation_api)
             supports_metadata_before_staging = metadata_before_staging
             reuse_after_agreement = proxy is not None and benchmark_peer_reuse
+            fixed_order = False
             agreed_forward = None
             uniform_iterations = False
             config = SimpleNamespace(num_tokens=8192)
@@ -367,6 +368,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 return True
 
             def retire_completed(self, epoch):
+                if self.fixed_order:
+                    if iteration_done:
+                        iteration_done(epoch)
+                    events.append(("retire-and-complete", epoch))
                 events.append(("retire", epoch))
 
             def check_forward_ready(self, epoch):
@@ -383,14 +388,17 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 test.assertEqual(concurrent_compute, compute)
                 test.assertEqual(weighted, weighted_routes)
 
-            def agree_backward_mode(self, enabled, *, persistent=False):
+            def agree_backward_mode(self, enabled, *, persistent=False, fixed_order=False):
                 test.assertNotIn(("init",), events)
                 test.assertIs(enabled, backward)
                 test.assertEqual(persistent, bool(proxy and proxy.persistent))
+                test.assertIs(fixed_order, bool(proxy and proxy.fixed_order))
+                self.fixed_order = fixed_order
                 events.append(("mode", enabled))
 
             def connect(self, peer_reuse):
                 test.assertEqual(peer_reuse, benchmark_peer_reuse)
+                self.exposed = True
                 events.append(("provider",))
 
             def enable_handoff_trace(self):
@@ -854,6 +862,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     up_gemm_workspace_capacity_factor=up_gemm_workspace_capacity_factor)
                 if training_driver:
                     training = proxy or Mock(close_request=object(), enable_backward=backward, persistent=False,
+                                             fixed_order=False,
                                              _legacy_statistics=True, statistics_mode="full",
                                              caller_allocated_outputs=False)
                     training.bind_runtime.return_value = ("warm-w1", "warm-w2")
@@ -1139,7 +1148,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
     def run_forward_session(self, scenario, *, defer=True, wait_clear=None, backward=False, native=True,
                             caller_allocated_outputs=False, persistent=False, statistics_mode=None,
-                            statistics_capacity=1024, **kwargs):
+                            statistics_capacity=1024, fixed_order=False, **kwargs):
         """Use real admission, staging and owned CPU tensors with the worker's mock transports."""
         try:
             import torch
@@ -1148,7 +1157,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         from meon import Proxy
 
         ep = Proxy(torch, 0, None, enable_backward=backward, caller_allocated_outputs=caller_allocated_outputs,
-                   persistent=persistent, statistics_mode=statistics_mode, statistics_capacity=statistics_capacity)
+                   persistent=persistent, statistics_mode=statistics_mode, statistics_capacity=statistics_capacity,
+                   fixed_order=fixed_order)
         ep.device = torch.device("cpu")
         bind = ep.bind_runtime
 
@@ -1202,6 +1212,122 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 down_factory=lambda events: self.down_factory(events, wait_clear=wait_clear),
                 training_driver=drive, proxy=ep, native_training_control=native, combine_per_group=True, backward=backward,
                 prebind_combine_output=True, defer_completion=defer, **kwargs)
+
+    def test_fixed_order_waits_for_inputs_and_previous_completion_but_votes_only_at_close(self):
+        from meon.control import CLOSE
+
+        for native, defer in itertools.product((False, True), repeat=2):
+            release = threading.Event()
+
+            def hold(epoch):
+                if defer and epoch == 0:
+                    self.assertTrue(release.wait(5), "dispatch did not join deferred completion")
+
+            def scenario(ep, forward, events):
+                stream = ep._torch.cuda.current_stream(ep.device)
+
+                def record():
+                    epoch = ep._iteration
+                    return SimpleNamespace(synchronize=lambda: events.append(("wait-inputs", epoch)))
+
+                stream.record_event.side_effect = record
+                with patch.object(ep._metadata, "_all", wraps=ep._metadata._all) as gather:
+                    out = ep._torch.empty(2, 4)
+                    forward(0, out=out)
+                    if defer:
+                        pending = ep._pending_completion
+                        wait = pending.result
+
+                        def join():
+                            self.assertNotIn(("stage", 1), events)
+                            self.assertFalse(pending.done())
+                            release.set()
+                            return wait()
+
+                        with patch.object(pending, "result", join):
+                            forward(1, out=out)  # Empty local route.
+                    else:
+                        forward(1, out=out)
+                    forward(2, out=out)
+                    gather.assert_not_called()
+                    self.assertNotIn(("range-start", "meon/control/call_agreement"), events)
+                    ep.close()
+                    if native:
+                        gather.assert_not_called()
+                    else:
+                        gather.assert_called_once_with(("close", 3, None))
+
+            with self.subTest(native=native, defer=defer):
+                try:
+                    events, report = self.run_forward_session(
+                        scenario, native=native, defer=defer, persistent=True, fixed_order=True,
+                        caller_allocated_outputs=True, iteration_done=hold, trace_up_launch=True)
+                finally:
+                    release.set()
+                self.assertIn("meon metadata_reuse=iteration_done fixed_order=true", report)
+                votes = [e[1:] for e in events if e[0] == "call-vote"]
+                self.assertEqual(votes, [(CLOSE, 3, 0, False)] if native else [])
+                self.assertFalse(any(e[0] == "iteration-done" for e in events))
+                self.assertEqual(events.count(("range-end", "meon/control/iteration_done")), 3)
+                self.assertEqual([e[1] for e in events if e[0] == "retire-and-complete"], [0, 1, 2])
+                for i in range(3):
+                    order = [("check-reuse", i), ("stage", i), ("wait-inputs", i), ("exchange-submitted", i),
+                             ("inter-finish", i), ("retire-and-complete", i),
+                             ("check-reuse", i + 1) if i < 2 else ("range-start", "meon/control/call_agreement")]
+                    self.assertEqual(sorted(order, key=events.index), order)
+                self.assertIn(("close", True), events)
+
+    def test_fixed_order_finite_waits_for_projection_readers_before_retirement(self):
+        def scenario(ep, forward, events):
+            for i in range(3):
+                forward(i)
+                self.assertIsNone(ep._pending_completion)
+            self.assertIsNone(ep._engine)
+
+        events, _ = self.run_forward_session(scenario, world_size=8, fixed_order=True, worker_check="check_projections")
+        self.assertFalse(any(e[0] in ("iteration-done", "call-vote") for e in events))
+        for i in range(3):
+            order = [("inter-finish", i), ("intra-node-done", i), ("check-projections", i),
+                     (f"projections-checked-{i}",), ("retire-and-complete", i), ("returned", i)]
+            self.assertEqual(sorted(order, key=events.index), order)
+        self.assertEqual(events.count(("finish",)), 1)
+        self.assertLess(events.index(("retire-and-complete", 2)), events.index(("finish",)))
+        self.assertIn(("close", True), events)
+
+    def test_fixed_order_failure_aborts_without_retry_or_collective_close(self):
+        for failure in ("validation", "staging", "completion"):
+            def complete(epoch):
+                if failure == "completion":
+                    raise RuntimeError("retirement failed")
+
+            def scenario(ep, forward, events):
+                stream = ep._torch.cuda.current_stream(ep.device)
+                if failure == "completion":
+                    forward(0)
+                    with self.assertRaisesRegex(RuntimeError, "retirement failed"):
+                        forward(1)
+                elif failure == "staging":
+                    stream.record_event.return_value.synchronize.side_effect = RuntimeError("staging failed")
+                    with self.assertRaisesRegex(RuntimeError, "staging failed"):
+                        forward(0)
+                    stream.synchronize.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(ValueError, "save_for_backward"):
+                        forward(0, save_for_backward=True)
+                self.assertIsNone(ep._engine)
+                ep.close()
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    forward(0)
+
+            with self.subTest(failure=failure):
+                events, _ = self.run_forward_session(scenario, persistent=True, fixed_order=True, iteration_done=complete)
+                self.assertNotIn(("stage", 1), events)
+                self.assertEqual([e[1] for e in events if e[0] == "exchange-submitted"],
+                                 [0] if failure == "completion" else [])
+                self.assertFalse(any(e[0] == "call-vote" for e in events))
+                self.assertEqual(events.count(("close", False)), 1)
+                self.assertLess(events.index(("close", False)), events.index(("shutdown",)))
+                self.assertEqual(events.count(("destroy",)), 1)
 
     def test_persistent_exhaustion_preserves_reverse_backward_and_votes_close_once(self):
         from meon.control import CLOSE

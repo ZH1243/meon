@@ -762,7 +762,7 @@ extern "C" int rdma_proxy_get_num_iterations(
 
 enum class IterationAction { Run, RunPayload, ForwardDone, BeginSaved, BeginUnsaved, ReleaseForward, ActivateSaved,
                              PrepareReceivers, AcceptReceivers, RejectReceivers, PrepareBackward, RunBackward,
-                             StartBackwardReturns, FinishBackwardReturns, Complete };
+                             StartBackwardReturns, FinishBackwardReturns, Complete, CompleteWithRetirement };
 
 static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, IterationAction action,
                              uint64_t* backward_rows = nullptr, uint64_t operation = 0) {
@@ -842,8 +842,8 @@ static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, Iterat
             handle->proxy.finish_backward_returns(iteration);
             return 0;
         }
-        if (action == IterationAction::Complete)
-            handle->proxy.complete_iteration_step(iteration);
+        if (action == IterationAction::Complete || action == IterationAction::CompleteWithRetirement)
+            handle->proxy.complete_iteration_step(iteration, action == IterationAction::CompleteWithRetirement);
         else
             handle->proxy.run_iteration_step(iteration);
         if (!selected) ++handle->next_iteration;
@@ -925,6 +925,10 @@ extern "C" int rdma_proxy_finish_backward_returns(RdmaProxyHandle* handle, uint6
 
 extern "C" int rdma_proxy_complete_iteration(RdmaProxyHandle* handle, uint64_t iteration) {
     return execute_iteration(handle, iteration, IterationAction::Complete);
+}
+
+extern "C" int rdma_proxy_complete_iteration_with_retirement(RdmaProxyHandle* handle, uint64_t iteration) {
+    return execute_iteration(handle, iteration, IterationAction::CompleteWithRetirement);
 }
 
 extern "C" int rdma_proxy_local_iteration_done_enabled(RdmaProxyHandle* handle, int32_t* enabled) {

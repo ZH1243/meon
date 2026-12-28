@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python"))
 
 import meon
-from rdma_proxy_worker import ForwardCall
+from rdma_proxy_worker import ForwardCall, worker_parser
 from meon.config import resolve_config
 from meon.control import BACKWARD, CLOSE_ALL, DIAGNOSE, FINISH_SAVED, PROCEED, SAVED_FORWARD, TrainingControl
 
@@ -143,7 +143,8 @@ class ConfigurationTests(unittest.TestCase):
             base, training = Path(tmp) / "fabric.args", Path(tmp) / "workload.args"
             base.write_text((ROOT / "config/two_node_torchrun.args").read_text()
                             + "\n--no-check-router-inputs\n--down-sm-count=119\n")
-            training.write_text((ROOT / "config/h800_training.args").read_text()
+            # Let the base file (or parser default) select input checking.
+            training.write_text((ROOT / "config/h800_training.args").read_text().replace("--no-check-router-inputs\n", "")
                                 + "\n--num_tokens=4096\n--down-sm-count=120\n")
             for backward in (True, False):
                 for first, second, checks, sms, tokens in (
@@ -271,9 +272,11 @@ class ConfigurationTests(unittest.TestCase):
     def test_backward_dx_use_forward_w1_is_a_worker_option(self):
         env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
         flag = "--backward-dx-use-forward-w1"
+        self.assertFalse(worker_parser().get_default("backward_dx_use_forward_w1"))
         with patch.dict(os.environ, env):
             for cli, overrides, expected in [
-                ([], {}, False), ([flag], {}, True), ([], {"backward_dx_use_forward_w1": True}, True),
+                ([], {}, True), (["--no-backward-dx-use-forward-w1"], {}, False),
+                ([flag], {}, True), ([], {"backward_dx_use_forward_w1": True}, True),
                 ([flag], {"backward_dx_use_forward_w1": False}, False),
             ]:
                 args, native, _ = resolve_config(cli, overrides)
@@ -295,6 +298,8 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(values["peer_host"], "peer.example")
             self.assertEqual(values["nvlink_forward_prepared_batch_chunks"], "32")
             self.assertEqual(values["router_benchmark_metadata_validation_enabled"], "true")
+            self.assertFalse(args.check_router_inputs)
+            self.assertTrue(args.inter_node_combine_per_group and args.defer_iteration_completion)
             self.assertEqual((args.expert_gemm_dimension, args.down_sm_count, args.trace_up_launch),
                              (2048, 120, False))
 
@@ -318,7 +323,7 @@ class ConfigurationTests(unittest.TestCase):
             profiles = Path(tmp) / "config"
             profiles.mkdir()
             for name in ("two_node_torchrun.args", "h800_training.args"):
-                (profiles / name).write_text((ROOT / "config" / name).read_text())
+                (profiles / name).write_text((ROOT / "config" / name).read_text().replace("--no-check-router-inputs\n", ""))
             for backward in (False, True):
                 args, native, _ = resolve_config([], {}, enable_backward=backward)
                 self.assertTrue(args.check_router_inputs)
@@ -334,7 +339,8 @@ class ConfigurationTests(unittest.TestCase):
             with self.assertRaisesRegex(TypeError, "check_router_inputs requires a boolean"):
                 meon.initialize_proxy(check_router_inputs="false")
 
-    def test_defer_iteration_completion_is_opt_in_and_worker_only(self):
+    def test_defer_iteration_completion_follows_h800_profile_and_is_worker_only(self):
+        self.assertFalse(worker_parser().get_default("defer_iteration_completion"))
         flag = "--defer-iteration-completion"
         common = ["--inter-node-combine-per-group", "--down-output-reset=end-of-iteration"]
         for rank in (0, 15):
@@ -342,7 +348,7 @@ class ConfigurationTests(unittest.TestCase):
                        WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
             with patch.dict(os.environ, env):
                 for flags, overrides, expected in (
-                    ([], {}, False), ([flag], {}, True), ([flag, "--no-defer-iteration-completion"], {}, False),
+                    ([], {}, True), ([flag], {}, True), ([flag, "--no-defer-iteration-completion"], {}, False),
                     ([], {"defer_iteration_completion": True}, True),
                     ([flag], {"defer_iteration_completion": False}, False),
                 ):
@@ -353,7 +359,7 @@ class ConfigurationTests(unittest.TestCase):
                         self.assertFalse(any("defer_iteration_completion" in arg.replace("-", "_") for arg in native))
                 with self.assertRaisesRegex(TypeError, "requires a boolean"):
                     meon.initialize_proxy(common, enable_backward=False, defer_iteration_completion="false")
-                for flags in ([], [common[0], "--down-output-reset=before-down"]):
+                for flags in (["--no-inter-node-combine-per-group"], [common[0], "--down-output-reset=before-down"]):
                     for backward in (False, True):
                         with self.assertRaisesRegex(ValueError, "end-of-iteration"):
                             meon.initialize_proxy(flags, enable_backward=backward, defer_iteration_completion=True)

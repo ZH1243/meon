@@ -1,6 +1,6 @@
 # Use meon from a PyTorch process
 
-Each torchrun rank owns one GPU, one proxy and a contiguous range of experts. Launch eight ranks on one Hopper node or 16 across two, with eight GPUs per node. The default training profile uses 128 global experts and top-8 SwiGLU routing. It defaults to five forward calls per rank with 8,192 tokens per call, model width 7,168 and expert intermediate width 2,048. [Base launcher settings](../config/two_node_torchrun.args) · [H800 overrides](../config/h800_training.args)
+Each torchrun rank owns one GPU, one proxy and a contiguous range of experts. Launch eight ranks on one Hopper node or 16 across two, with eight GPUs per node. The default training profile uses 256 global experts and top-8 SwiGLU routing. It defaults to five forward calls per rank with 8,192 tokens per call, model width 7,168 and expert intermediate width 2,048. [Base launcher settings](../config/two_node_torchrun.args) · [H800 overrides](../config/h800_training.args)
 
 ## Install on both hosts
 
@@ -44,7 +44,7 @@ For a smaller dense-reference check, append `--check --num_iterations=2 --num_to
 
 The eight sources exchange routing records over CUDA IPC and move payloads over NVLink. `--inter-node-combine-per-group` produces token-order outputs and score gradients from the local sums using their local ready count. With `--defer-iteration-completion`, the caller can overlap work with the remaining local completion vote and route retirement. The next call, close or final shutdown joins that work. There is no reverse RDMA tail to overlap. Native call agreement logs `meon training_control=native_shm`. Gloo still handles setup, diagnostics and fallback.
 
-With the default 128 experts and top-8, each GPU owns 16 experts. The two reusable BF16 dense buffers still take 224 MiB per GPU. Unchecked training adds dW1 `[16,7168,4096]` (896 MiB), dW2 `[16,2048,7168]` (448 MiB) and FP32 dScores `[8192,8]` (0.25 MiB), for **1,568.25 MiB** of reusable outputs per GPU. Parameters, saved slots, input tensors and internal workspaces are separate. `--num_experts=64` gives eight local experts on one node and changes the global model.
+With 128 experts and top-8, each GPU owns 16 experts. The two reusable BF16 dense buffers still take 224 MiB per GPU. Unchecked training adds dW1 `[16,7168,4096]` (896 MiB), dW2 `[16,2048,7168]` (448 MiB) and FP32 dScores `[8192,8]` (0.25 MiB), for **1,568.25 MiB** of reusable outputs per GPU. Parameters, saved slots, input tensors and internal workspaces are separate. `--num_experts=64` gives eight local experts on one node and changes the global model.
 
 ## Call the layer
 
@@ -145,7 +145,7 @@ The training file takes precedence over the base file. Worker arguments or a map
 
 ### Expert count and top-k
 
-On one or two Hopper nodes with eight GPUs each, choose **64, 128 or 256 global experts** and **top-4, top-8 or top-16** independently. All nine combinations use `--benchmark-metadata-exchange`. The defaults remain 128 and 8. Rebuild both shared libraries and update Python on every host before changing the shape. The [installation command](#install-on-both-hosts) builds both libraries.
+On one or two Hopper nodes with eight GPUs each, choose **64, 128 or 256 global experts** and **top-4, top-8 or top-16** independently. All nine combinations use `--benchmark-metadata-exchange`. The H800 profile selects 256 and 8. Rebuild both shared libraries and update Python on every host before changing the shape. The [installation command](#install-on-both-hosts) builds both libraries.
 
 Use the same values on all ranks. A session fixes the routing shape at initialization. The application can change the selected experts and scores every forward. For example, to use 64 global experts with sixteen selected experts per token, run
 
@@ -206,13 +206,36 @@ with initialize_proxy(enable_backward=False, num_forward_calls=3) as ep:
 | `enable_backward=True` (default) | `(output, ctx)` | `(output, None)` | `(output, ctx)` |
 | `enable_backward=False` | `(output, None)` | `(output, None)` | Collective error |
 
-The module-level `forward_pass(ep, ...)` follows the same defaults. A forward-only proxy rejects `ep.backward_pass(...)` and the autograd entry point `ep.moe(...)`. Use `forward_pass` even if a caller's weights require gradients. The returned output belongs to the caller and has no autograd history. In either mode only successful forward calls consume the budget. A rejected call leaves the budget available for a retry.
+The module-level `forward_pass(ep, ...)` follows the same defaults. A forward-only proxy rejects `ep.backward_pass(...)` and the autograd entry point `ep.moe(...)`. Use `forward_pass` even if a caller's weights require gradients. The returned output belongs to the caller and has no autograd history. In either mode only successful forward calls consume the budget. With the default call agreement, a rejected call leaves the budget available for a retry.
 
 Set the initialization keyword on every rank. The ranks agree on the mode over Gloo before native transport initialization. With `MEON_TRAINING_CONTROL=auto` (the default), forward-only sessions use shared memory for forward and early-close votes when all ranks report support. Two-node sessions also exchange votes over TCP. Rank 0 prints `meon training_control=native_shm` or `meon training_control=native_tcp_shm` at startup. A rank requesting `MEON_TRAINING_CONTROL=gloo`, an older library or worker without forward-only votes, or an unavailable native channel selects Gloo for everyone. Validation errors and call mismatches use Gloo to report details before a retry.
 
 The forward-only proxy runs the caller's weighted routing, up-GEMM, activated SwiGLU output, down-GEMM, payload returns and token-order combine. The token-order combine finishes before each rank signals native iteration completion. The worker joins the remaining GPU work before retiring the borrowed route.
 
 The single keyword overrides the H800 profile's benchmark backward setting. It skips all three saved packed X/H slots, the shared preactivation store, gradient buffers and scratch, score-slot packing and score returns, backward warmup, and native backward dispatch and combine. The shared up-GEMM workspace capacity still applies to the activated output. [H800 comparison commands](#check-and-profile-forward-only-execution-on-h800)
+
+### Fixed-order forwards
+
+Use `initialize_proxy(enable_backward=False, fixed_order=True, ...)` when every rank will issue the same sequence of valid forwards and close at the same boundary. Finite and persistent sessions both support this option. The selected experts, scores, tokens and local workloads can still change every call. The default is `fixed_order=False`.
+
+Rebuild `rdma_cpu_proxy_shared` and update Python on all hosts. Setup rejects mixed modes, backward-enabled sessions, `--no-benchmark-peer-reuse` and workers without the required native support. Rank 0 prints `meon metadata_reuse=iteration_done fixed_order=true` on the fixed-order path.
+
+- **Startup and reuse.** Setup authorizes the first forward. Each rank finishes the previous route's readers and retires the route before signaling `iteration_done`. The next forward joins any pending completion, checks local readiness, stages inputs and waits for its CUDA event. No forward vote, separate reuse exchange or graph launch barrier is needed. [Ordering](architecture.md#processes-storage-and-setup)
+- **Errors and close.** Each rank still checks its own arguments. A failed call ends the local session. Other ranks may have started exchanging metadata and can fail or time out. Stop the whole job on failure. Use the default mode when you need collective validation, retries or coordinated early exit with different requests. Explicit close remains collective and drains the last forward.
+- **Example.** `run_forward4.py --fixed-order` also removes the example's per-layer `dist.barrier()`. Use the same `--check` setting on all ranks to select the default process group. The example compares step counts, check mode and timing mode once at startup. Timing runs retain one initial barrier. Dense checks still run their own collectives.
+
+After [installation](#install-on-both-hosts), set `NODE_RANK` to 0 or 1 and use the existing fabric and rendezvous exports. Run these commands on both Hopper hosts in the same order.
+
+```bash
+launch=(torchrun --nnodes=2 --nproc_per_node=8 --node_rank="${NODE_RANK:?}"
+        --master_addr="${MASTER_ADDR:?}" --master_port="${MASTER_PORT:-29500}"
+        examples/run_forward4.py --forward-sleep-ms=1.0)
+"${launch[@]}" --fixed-order --check --num_iterations=2 --num_tokens=1024 --token_dimension=1024
+"${launch[@]}" --report-timings --trace-up-launch
+"${launch[@]}" --fixed-order --report-timings --trace-up-launch
+```
+
+Compare the slowest rank's `end_to_end_ms` across the two timing runs. This includes the final drain and any example barriers. The per-call `return_ms` excludes the example barriers. In a fixed-order trace, expect no `meon/forward/barrier` or `meon/control/call_agreement` inside the forward loop. The close vote can still appear after it. Look for `meon/control/iteration_done` on the coordinator with deferral enabled. A `meon/control/join_pending` interval can still contain time waiting for slower peers.
 
 ### Deferring forward and backward completion
 
@@ -230,7 +253,7 @@ with initialize_proxy(enable_backward=True, num_forward_calls=3,
         consume_gradients(dx, dw1, dw2, dscores)
 ```
 
-`defer_iteration_completion` defaults to `False`. The embedded worker accepts `--defer-iteration-completion` and `--no-defer-iteration-completion` in the launch profiles or after either example's script name. It requires `--inter-node-combine-per-group --down-output-reset=end-of-iteration`. With just these two settings, the clear can overlap reverse RDMA and each call waits for its completion barrier and retirement.
+The worker parser defaults to synchronous completion. The bundled H800 profile enables deferral. The embedded worker accepts `--defer-iteration-completion` and `--no-defer-iteration-completion` in the launch profiles or after either example's script name. It requires `--inter-node-combine-per-group --down-output-reset=end-of-iteration`. With just these two settings, the clear can overlap reverse RDMA and each call waits for its completion barrier and retirement.
 
 With deferral enabled, each intermediate call returns ready tensors. The local `reset_end` event follows the producer GEMM and final combine. Outgoing RDMA sends read separate node sums. The coordinator continues running even if the caller stays idle.
 
@@ -239,6 +262,7 @@ With deferral enabled, each intermediate call returns ready tensors. The local `
 | Saved training forward | Local clear and `save_for_backward` complete. Returns `(output, ctx)`. | Finish transport, vote on capture at `forward_done`, release the forward and retire borrowed metadata. |
 | Unsaved training forward | Local clear completes. Returns `(output, None)`. | Finish transport, enter `forward_done` and release the route. |
 | Forward with `enable_backward=False` | Local clear completes. Returns `(output, None)`. | Finish transport, enter `iteration_done` and retire the route. |
+| Forward with `fixed_order=True` | Local clear completes. Returns `(output, None)`. | Finish transport, retire the route and enter `iteration_done`. |
 | Backward | Local clear completes. Returns `dX`, `dW1`, `dW2` and `dScores`. | Finish reverse transport, enter `iteration_done` and retire the selected route. |
 
 The next forward, backward or `close()` joins the previous pass **before** staging inputs, validating a context or voting on the call. A backward consumes its context immediately. Its storage remains reserved until the join. For finite sessions, automatic shutdown drains the final operation once all budgeted forwards and outstanding backwards have finished. The last saved forward can therefore still return early. Use the context manager or `close()` if you stop early.
@@ -332,11 +356,11 @@ Here `T` is the configured local token count, `D` the model width, `I` the inter
 | `w2`, `dw2` | `[E, I, D]` | Down projection. Contiguous storage supplies the native weight layout directly. Both parameter gradients use the model dtype and include routes from all source ranks. |
 | `ctx.saved_h` | `[local assignments, 2*I]` | Optional owned copy before backward. Rows follow the local packed expert order. Columns interleave gate and up values. |
 
-Meon checks router values on every forward by default. If your router guarantees **K distinct IDs in `[0, ep.num_experts)` per token and finite, nonnegative scores**, you can pass `initialize_proxy(check_router_inputs=False)` or add `--no-check-router-inputs` to the example command or `config/h800_training.args`. Use `--check-router-inputs` to restore checks. This applies to training, forward-only sessions and autograd. Invalid values can reach GPU routing unchecked and produce incorrect results or execution failures.
+The worker parser enables router value checks. The bundled H800 profile disables them. If your router guarantees **K distinct IDs in `[0, ep.num_experts)` per token and finite, nonnegative scores**, you can pass `initialize_proxy(check_router_inputs=False)` or add `--no-check-router-inputs` to the example command or `config/h800_training.args`. Use `--check-router-inputs` to restore checks. This applies to training, forward-only sessions and autograd. Invalid values can reach GPU routing unchecked and produce incorrect results or execution failures.
 
 Disabling these checks skips the validation sort, comparisons, reductions and two `.item()` calls. Meon still checks tensor shape, layout, dtype and device and stages tokens, expert IDs and scores in original slot order. Native `--benchmark-metadata-validation` and the examples' `--check` remain independent. [H800 comparison](#compare-router-input-checks-on-h800)
 
-In training and forward-only sessions, GPU input staging automatically overlaps native or Gloo call agreement when work is available. Each forward records a CUDA event after its copies on the caller stream. Meon waits for the event after the vote and before submitting metadata or starting transport. Rejected calls and peer close drain pending copies first. A CUDA error during the post-vote wait aborts the session. This behavior is independent of `--defer-iteration-completion`.
+With the default admission protocol, GPU input staging automatically overlaps native or Gloo call agreement when work is available. Each forward records a CUDA event after its copies on the caller stream. Meon waits for the event after the vote and before submitting metadata or starting transport. Rejected calls and peer close drain pending copies first. A CUDA error during the post-vote wait aborts the session. This behavior is independent of `--defer-iteration-completion`.
 
 `ep.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward=True)` returns `(output, ctx)` after combine and activation capture. The module-level `forward_pass(ep, ...)` accepts the same flag. Each saved forward owns its live packed input rows, preactivations and route, and retains the weight buffers used by its projections. Keep each layer's parameters unchanged until its backward finishes. `ep.backward_pass(grad_output, ctx)` consumes that context once and returns `(dx, dw1, dw2, dscores)`. The session can hold multiple contexts at once. On every rank, select the context from the same forward call. Explicit and autograd calls use the same transport and compute paths.
 
@@ -944,7 +968,7 @@ The [SQL report](../scripts/caller_output_profile.sql) emits one row per rank an
 
 [run_forward4.py](../examples/run_forward4.py) and [run_meon4.py](../examples/run_meon4.py) use persistent sessions with internal statistics disabled. The v3 scripts are the finite baselines. Both versions run three forwards per outer `--num_iterations` step. Forward-only alternates two dense buffers and sleeps between consecutive forwards, including across steps. Training runs F1 → F2 → F3 → B3 → B2 → B1 and sleeps only before F2 and F3. Unchecked training reuses the gradient buffers and submits each layer's SGD immediately. Checked training retains all results and delays updates until the independent reference passes.
 
-Both v4 examples call `dist.barrier()` across all 8 or 16 ranks immediately before every pass. Forward barriers follow route generation and any host sleep. Training also waits before B3, B2 and B1. The examples own the default process group so these waits stay separate from Meon's deferred collectives. Unchecked runs use Gloo to align host entry without synchronizing the CUDA stream. Checked runs use the existing NCCL group.
+By default both v4 examples call `dist.barrier()` across all 8 or 16 ranks immediately before every pass. Forward barriers follow route generation and any host sleep. Training also waits before B3, B2 and B1. The examples own the default process group so these waits stay separate from Meon's deferred collectives. Unchecked runs use Gloo to align host entry without synchronizing the CUDA stream. Checked runs use the existing NCCL group.
 
 The `meon/forward/barrier` and `meon/backward/barrier` NVTX ranges contribute to step and end-to-end time. Individual pass ranges and forward `return_ms` exclude them. Allow for three extra barriers per forward-only step and six per training step when comparing with v3. Ranks can still enter a call at slightly different times after the barrier releases.
 
@@ -1019,6 +1043,26 @@ for ranks in 8 16; do
     torchrun --nnodes=1 --nproc_per_node="$ranks" --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_delayed_backward.CallerExampleTests.test_v4_pass_barriers_across_gloo || exit 1
 done
 ```
+
+### Fixed-order checks on the Mac
+
+The Apple M1 Max host ran macOS 15.6.1 arm64, Python 3.9.12 and CPU PyTorch 1.13.1. The Debug proxy build had CUDA and verbs disabled. Native tests passed 50 with 8 CUDA skips, the GPU exchange host suite passed 11, Python discovery passed 339 with 22 skips, and the shared metadata suite passed 5. Separate loopback Gloo runs passed on eight ranks for mixed session modes and two ranks for the example schedule. The native two-node mock held one rank back across three iterations to check that no participant could finish before every rank retired its route.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake -S benchmarks/router_metadata_exchange2 -B build/rme2-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/rme2-host -j4
+ctest --test-dir build/rme2-host --output-on-failure
+OMP_NUM_THREADS=1 QUACK_ROOT="$PWD/../quack_for_communication_overlap" MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -v
+OMP_NUM_THREADS=1 QUACK_ROOT="$PWD/../quack_for_communication_overlap" MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s metadata -p test_metadata_cute.py -q
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 torchrun --nnodes=1 --nproc_per_node=8 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_benchmark_metadata_backend.ProviderTests.test_mode_disagreement_across_same_index_pairs_on_gloo
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_delayed_backward.CallerExampleTests.test_v4_pass_barriers_across_gloo
+git diff --check
+```
+
+CUDA compilation, live IPC and RDMA, numerical validation and latency measurements remain outstanding on the [two Hopper nodes](#fixed-order-forwards).
 
 ### Persistent sessions on the Mac
 

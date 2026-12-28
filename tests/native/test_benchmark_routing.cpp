@@ -1233,7 +1233,7 @@ void initialize_ranks(ProxyConfig config, std::array<Rank, gpus>& ranks, bool ev
 
 // The same 128 experts and top-8 now span eight ranks. Rotate the destinations
 // through NVLink peers, pairs sharing one GPU (empty odd ranks), then self.
-void run_local_stack(bool backward) {
+void run_local_stack(bool backward, bool fixed_order = false) {
     constexpr int local = 16, k = 8;
     ProxyConfig c;
     c.num_nodes = 1;
@@ -1273,7 +1273,7 @@ void run_local_stack(bool backward) {
         auto& proxy = *rank.proxy;
         uint64_t op = 0;
         const auto call = backward ? RDMA_PROXY_TRAINING_SAVED_FORWARD : RDMA_PROXY_TRAINING_FORWARD;
-        if (proxy.training_vote(call, 0, 0, gpu == 7) != RDMA_PROXY_TRAINING_DIAGNOSE)
+        if (!fixed_order && proxy.training_vote(call, 0, 0, gpu == 7) != RDMA_PROXY_TRAINING_DIAGNOSE)
             throw std::runtime_error("local rejection did not reach all ranks");
         const auto destination = [](int epoch, int src) {
             return epoch % 3 == 0 ? (src + 1) % gpus : epoch % 3 == 1 ? (src & ~1) : src;
@@ -1292,7 +1292,7 @@ void run_local_stack(bool backward) {
         for (int epoch = 0; epoch < 6; ++epoch) {
             const auto dest = [epoch, destination](int src) { return destination(epoch, src); };
             proxy.check_benchmark_metadata_ready(epoch);
-            if (proxy.training_vote(call, op++, epoch, false) != RDMA_PROXY_TRAINING_PROCEED)
+            if (!fixed_order && proxy.training_vote(call, op++, epoch, false) != RDMA_PROXY_TRAINING_PROCEED)
                 throw std::runtime_error("single-node forward rejected");
             if (backward) proxy.begin_training_forward(epoch, true);
             rank.source_offsets = {0, tokens};
@@ -1354,9 +1354,12 @@ void run_local_stack(bool backward) {
             if (count != tokens || rank.inter_rows[1] != 1 || rank.combine_rows[dest(gpu)*(tokens+2)+1] != 1)
                 throw std::runtime_error("incorrect local return map");
             proxy.prepare_iteration_step(epoch);
+            expect_error([&] { proxy.complete_iteration_step(epoch, true); });
             proxy.run_iteration_payload(epoch);
             check_rows(epoch, false);
+            expect_error([&] { proxy.complete_iteration_step(epoch + 1, true); });
             if (backward) {
+                expect_error([&] { proxy.complete_iteration_step(epoch, true); });
                 auto& saved = rank.forwards[epoch%3];
                 saved.local_x3 = {0, 1};
                 const auto& pub = proxy.router_notification_publication_buffers();
@@ -1365,8 +1368,12 @@ void run_local_stack(bool backward) {
                 if (proxy.training_vote(RDMA_PROXY_TRAINING_FINISH_SAVED, 0, epoch, false) != RDMA_PROXY_TRAINING_PROCEED)
                     throw std::runtime_error("local save failed");
                 proxy.release_forward(epoch);
-            } else proxy.complete_iteration_step(epoch);
-            proxy.retire_borrowed_benchmark_routing(epoch);
+            } else proxy.complete_iteration_step(epoch, fixed_order);
+            if (!fixed_order) proxy.retire_borrowed_benchmark_routing(epoch);
+            expect_error([&] { proxy.retire_borrowed_benchmark_routing(epoch); });
+            expect_error([&] { proxy.complete_iteration_step(epoch, true); });
+            expect_error([&] { (void)proxy.router_expert_metadata_for_source(0, 0); });
+            expect_error([&] { (void)proxy.outgoing_token_indices(0); });
             rank.poison_source_route();
             rank.poison_expert_records();
             if (backward && epoch%3 == 2) {
@@ -1869,6 +1876,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
 int main() {
     Logger::instance().set_level(LogLevel::kError);
     for (bool backward : {false, true}) run_local_stack(backward);
+    run_local_stack(false, /*fixed_order=*/true);
     for (bool validate : {false, true}) check_split_receive_copy(validate);
     for (bool prepared : {false, true}) run(prepared, true, false);
     run(false, true, true);

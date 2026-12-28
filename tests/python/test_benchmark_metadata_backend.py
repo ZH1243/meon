@@ -51,6 +51,55 @@ class ProviderTests(unittest.TestCase):
                 p.agree_backward_mode(True, persistent=persistent)
             p._all.assert_called_once()
 
+    def test_fixed_order_is_unanimous_forward_only_and_opt_in(self):
+        for persistent, fixed in itertools.product((False, True), repeat=2):
+            p = self.provider()
+            p.torch, p._open_group = MagicMock(), MagicMock()
+            common = ("persistent", False) if persistent else False
+            other = common if fixed else ("fixed_order", common)
+            p._all = lambda mode: [mode] * 15 + [other]
+            with self.assertRaisesRegex(ValueError, "agree.*fixed_order"):
+                p.agree_backward_mode(False, persistent=persistent, fixed_order=fixed)
+            p._all = lambda mode: [mode] * 8
+            with self.assertRaisesRegex(ValueError, "enable_backward=False"):
+                p.agree_backward_mode(True, fixed_order=True)
+            with self.assertRaisesRegex(ValueError, "bool"):
+                p.agree_backward_mode(False, fixed_order=1)
+            p.agree_backward_mode(False, persistent=persistent, fixed_order=fixed)
+            self.assertIs(p.fixed_order, fixed)
+            self.assertFalse(p.score_slots)
+
+    def test_fixed_order_requires_combined_completion_on_every_rank_before_capture(self):
+        for peer_reuse, symbol, peer_level in itertools.product((False, True), (False, True), (5, 6)):
+            with self.subTest(peer_reuse=peer_reuse, symbol=symbol, peer_level=peer_level):
+                p = self.provider()
+                p.fixed_order = p.caller_inputs = True
+                p.library, p.session = MagicMock(), MagicMock()
+                p.install_device_indices = p.install_before_staging = MagicMock()
+                if not symbol:
+                    del p.library.rdma_proxy_complete_iteration_with_retirement
+                p._all = lambda value: [value] * 7 + [peer_level if value else value]
+                if not (peer_reuse and symbol and peer_level == 6):
+                    with self.assertRaisesRegex(RuntimeError, "fixed_order requires"):
+                        p._enable_device_indices(peer_reuse)
+                    p.session.enable_device_indices.assert_not_called()
+                    continue
+                self.assertTrue(p._enable_device_indices(peer_reuse))
+                self.assertTrue(p.reuse_after_agreement)
+                fn = p.library.rdma_proxy_complete_iteration_with_retirement
+                self.assertEqual(fn.argtypes, [C.c_void_p, C.c_uint64])
+                self.assertIs(fn.restype, C.c_int)
+                p._pending_retirement = 0
+                fn.return_value = -1
+                p.library.rdma_proxy_last_error.return_value = b"completion failed"
+                with self.assertRaisesRegex(RuntimeError, "completion failed"):
+                    p.retire_completed(0)
+                fn.assert_called_once_with(p.handle, 0)
+                self.assertEqual(p._pending_retirement, 0)
+                self.assertTrue(p.failed)
+                with self.assertRaisesRegex(RuntimeError, "active session"):
+                    p.check_forward_ready(1)
+
     def test_shape_agreement_and_capture_before_exchange(self):
         for experts, k in ((64, 4), (64, 16), (256, 16)):
             p = self.provider()
@@ -229,7 +278,13 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(p._all.call_count, 3)  # Level, slot setup and capture.
 
     def test_agreement_admits_exactly_one_matching_graph_and_requires_retirement(self):
+        for fixed_order in (False, True):
+            with self.subTest(fixed_order=fixed_order):
+                self.check_graph_admission(fixed_order)
+
+    def check_graph_admission(self, fixed_order):
         p = self.provider()
+        p.fixed_order = fixed_order
         p.caller_inputs = p.first_compute_reserved = p.uniform_iterations = p.reuse_after_agreement = True
         p.plan, p.stream, p.session = object(), MagicMock(), MagicMock()
         p.library = SimpleNamespace(rdma_proxy_get_routing_extents=MagicMock(return_value=0))
@@ -239,27 +294,30 @@ class ProviderTests(unittest.TestCase):
         p._install = MagicMock()
         p._check_metadata_ready = MagicMock(return_value=0)
         p.retire_routing = MagicMock(return_value=0)
+        p._complete_with_retirement = MagicMock(return_value=0)
+        retire = p._complete_with_retirement if fixed_order else p.retire_routing
         p._barrier = p.exchange_metadata_reuse = MagicMock(side_effect=AssertionError("extra reuse barrier"))
         for i in range(3):
             p.check_forward_ready(i)
             p._check_metadata_ready.assert_called_with(p.handle, i)
             for wrong in (None, i - 1):
                 p.agreed_forward = wrong
-                with self.assertRaisesRegex(RuntimeError, "requires call agreement"):
+                with self.assertRaisesRegex(RuntimeError, "fixed-order forward" if fixed_order else "requires call agreement"):
                     p.prepare(i)
             self.assertEqual(p.session.submit.call_count, i)
             p.agreed_forward = i
             p.prepare(i, split_staging_wait=i != 1)
             self.assertIsNone(p.agreed_forward)
             p.session.submit.assert_called_with(i + 1, p.plan, p.stream)
-            self.assertEqual(p.last_stats["reuse_barrier"], "call_agreement")
+            expected = ("setup" if i == 0 else "iteration_done") if fixed_order else "call_agreement"
+            self.assertEqual(p.last_stats["reuse_barrier"], expected)
             self.assertEqual(p.last_stats["reuse_barrier_ns"], 0)
             self.assertEqual(p.last_stats["metadata_before_staging"], i != 1)
             with self.assertRaisesRegex(RuntimeError, "retire the completed"):
                 p.check_forward_ready(i + 1)
             p.retire_completed(i)
         self.assertEqual(p.session.submit.call_count, 3)
-        self.assertEqual(p.retire_routing.call_count, 3)
+        self.assertEqual(retire.call_count, 3)
         self.assertEqual(p.session.wait_stats.call_count, 2)
         p.collect_statistics = False
         p._last_stats = {}
@@ -272,7 +330,8 @@ class ProviderTests(unittest.TestCase):
                 p.retire_completed(i)
         self.assertFalse(p.last_stats)
         self.assertEqual(p.session.wait_stats.call_count, 4)
-        self.assertEqual(p.retire_routing.call_count, 5)
+        self.assertEqual([call.args for call in retire.call_args_list], [(p.handle, i) for i in range(5)])
+        (p.retire_routing if fixed_order else p._complete_with_retirement).assert_not_called()
 
     def test_compute_reservation_accepts_publication_votes_and_propagates_oom(self):
         p = self.provider()
@@ -1070,22 +1129,24 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(len(module.Proxy.call_args.kwargs["weights"]), 2)
         self.assertEqual([call.args[0] for call in p.torch.empty.call_args_list], [(20, 8), 160])
 
-    @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "16", "requires sixteen torchrun ranks")
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") in ("8", "16"), "requires eight or sixteen torchrun ranks")
     def test_mode_disagreement_across_same_index_pairs_on_gloo(self):
         import torch
         import torch.distributed as dist
 
         dist.init_process_group("gloo")
         self.addCleanup(dist.destroy_process_group)
-        p = self.provider()
-        p.torch = torch
-        try:
-            # Every same-index inter-node pair agrees. The full set of ranks differs.
-            with self.assertRaisesRegex(ValueError, "all ranks must agree on enable_backward"):
-                p.agree_backward_mode(dist.get_rank() % 2 == 0)
-        finally:
-            p.close(clean=False)
-        dist.barrier()  # The application's default group survives the rejected setup.
+        # Every same-index inter-node pair agrees. The full set of ranks differs.
+        even = dist.get_rank() % 2 == 0
+        for enabled, fixed in ((even, False), (False, even)):
+            p = self.provider()
+            p.torch = torch
+            try:
+                with self.assertRaisesRegex(ValueError, "all ranks must agree on enable_backward.*fixed_order"):
+                    p.agree_backward_mode(enabled, fixed_order=fixed)
+            finally:
+                p.close(clean=False)
+            dist.barrier()  # The application's default group survives the rejected setup.
 
     def test_communication_only_installs_epoch_without_querying_compute_extents(self):
         p = self.provider()

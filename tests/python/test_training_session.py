@@ -206,12 +206,13 @@ class ConfigurationTests(unittest.TestCase):
             env = dict(RANK=str(rank), GROUP_RANK=str(rank // 8), LOCAL_RANK=str(rank % 8),
                        WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
             with patch.dict(os.environ, env):
-                for config in ([], ["--benchmark-backward", "--backward-dx-use-forward-w1",
+                for config in ([], ["--benchmark-backward", "--backward-dx-use-forward-w1", "--backward-down-act-pingpong",
                                     "--router_backward_dispatch_enabled=true", "--router_backward_combine_enabled=true",
                                     "--router_delayed_backward_enabled=true"]):
                     args, native, _ = resolve_config(config, {"num_iterations": 3}, enable_backward=False)
                     flags = dict(arg[2:].split("=", 1) for arg in native if arg.startswith("--") and "=" in arg)
-                    self.assertFalse(args.benchmark_backward or args.backward_dx_use_forward_w1)
+                    self.assertFalse(args.benchmark_backward or args.backward_dx_use_forward_w1
+                                     or args.backward_down_act_pingpong)
                     self.assertEqual(args.reserve_saved_forward_slots, 3)
                     self.assertEqual(flags["num_iterations"], "3")
                     for key in ("router_backward_dispatch", "router_backward_combine", "router_delayed_backward"):
@@ -269,6 +270,31 @@ class ConfigurationTests(unittest.TestCase):
             for value in (0, -1, float("inf"), float("nan")):
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, "finite and positive"):
                     resolve_config([], {key: value})
+
+    def test_backward_down_act_pingpong_changes_only_backward_geometry(self):
+        flag = "--backward-down-act-pingpong"
+        self.assertFalse(worker_parser().get_default("backward_down_act_pingpong"))
+        for rank in (0, 15):
+            env = dict(RANK=str(rank), GROUP_RANK=str(rank // 8), LOCAL_RANK=str(rank % 8),
+                       WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+            with patch.dict(os.environ, env):
+                for cli, overrides, enabled in (
+                    ([], {}, False), ([flag], {}, True), ([flag, "--no-backward-down-act-pingpong"], {}, False),
+                    ([], {"backward_down_act_pingpong": True}, True),
+                    ([flag], {"backward_down_act_pingpong": False}, False),
+                ):
+                    args, native, _ = resolve_config(cli, overrides, persistent=True)
+                    self.assertIs(args.backward_down_act_pingpong, enabled)
+                    self.assertEqual((args.expert_gemm_n_tile, args.down_tile_n, args.down_pingpong), (256, 128, None))
+                    self.assertIn("--expert_gemm_n_tile=256", native)
+                    self.assertIn(f"--expert_gemm_backward_n_tile={128 if enabled else 0}", native)
+                    self.assertNotIn(flag, native)
+                with self.assertRaisesRegex(ValueError, "grouped-gemm-m-tile"):
+                    resolve_config([flag, "--grouped-gemm-m-tile=256"], {})
+                with self.assertRaisesRegex(ValueError, "grouped-gemm-n-tile"):
+                    resolve_config([flag, "--grouped-gemm-n-tile=512"], {})
+                with self.assertRaisesRegex(ValueError, "requires --benchmark-backward"):
+                    resolve_config([flag], {"benchmark_backward": False})
 
     def test_backward_dx_use_forward_w1_is_a_worker_option(self):
         env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")

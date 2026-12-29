@@ -1017,7 +1017,9 @@ static void test_packed_score_codes(uint8_t top_k) {
             uint64_t addresses[8];
             std::memcpy(codes, destination.data() + layout.score_code_offset, routes * sizeof(uint16_t));
             std::memcpy(addresses, destination.data(), 2 * routes * sizeof(uint64_t));
-            const unsigned columns = shorter ? 3 : 8, stride = 2 * top_k + 11;
+            // The H800 gradient emits 8 partials with N=256 and 16 with N=128.
+            const unsigned columns = shorter ? 3 : (epoch == 1 ? 16 : 8);
+            const unsigned stride = 2 * top_k + 11;
             std::vector<float> partials(columns * routes), scores(sources * stride, -1.0f);
             auto reference = scores;
             RdmaProxyScoreGradients g{sizeof(g), routes, sources, 2, top_k, stride, 2, 4, columns,

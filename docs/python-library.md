@@ -408,6 +408,26 @@ Before voting, each rank joins pending completion and checks that its previous r
 
 If a worker or library lacks support, the session keeps the separate reuse check and local launch barrier. To force a separate Gloo reuse barrier and the local launch barrier, pass `--no-benchmark-peer-reuse` or `initialize_proxy(benchmark_peer_reuse=False)`. Selecting `MEON_TRAINING_CONTROL=gloo` only changes how ranks agree on the call.
 
+### Ping-pong for the down-projection activation gradient
+
+Add `--backward-down-act-pingpong` to `examples/run_meon4.py` on every rank, or pass `backward_down_act_pingpong=True` to `initialize_proxy`. Omit it or use `--no-backward-down-act-pingpong` for the default cooperative schedule. This switch affects only the pooled `dO @ W2[e].T` GEMM with fused SwiGLU backward. The forward GEMMs and dX retain their own settings.
+
+The H800 profile keeps the forward up tile at 128 × 256. Rank 0 reports `tile=(128,128) pingpong=True` for the activation gradient with the flag enabled. QuACK's SM90 ping-pong limit at M=128 is N=208. Meon keeps a compatible up tile or halves N for backward when needed, preserving the saved M intervals and descriptor capacity. For M=64, 128 and 192, the respective N limits are 256, 208 and 128. The selected N must be a multiple of 16. Incompatible choices fail during setup.
+
+Update Python and [rebuild the native library](#install-on-both-hosts) on both hosts so the proxy publishes the matching number of N groups. After setting the usual two-node environment, run each command on both hosts with the same options.
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+launch=(torchrun --nnodes=2 --nproc_per_node=8 --node_rank="$NODE_RANK"
+        --master_addr="$MASTER_ADDR" --master_port="${MASTER_PORT:-29500}" examples/run_meon4.py)
+for mode in --no-backward-down-act-pingpong --backward-down-act-pingpong; do
+    "${launch[@]}" "$mode" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+    "${launch[@]}" "$mode" --report-timings --num_iterations=5
+done
+```
+
+The default comparison changes both scheduling and the activation-gradient tile width. To isolate scheduling, add `--grouped-gemm-n-tile=128` to **both** runs. This keeps the up GEMM and activation gradient at 128 × 128 throughout the comparison. Compare steady-state `GemmMod_dgated_epi` durations separately from whole-step times.
+
 ### Backward start at call agreement
 
 Rebuild `rdma_cpu_proxy_shared` and update the Python package on both hosts. With the default H800 training profile, rank 0 prints `meon backward_start=call_agreement` when all ranks support the combined vote. It works with native or Gloo control, with or without deferred completion. No additional flag is required. Older workers and libraries, configurations without native local publication or packed return maps, and the standalone synthetic backward benchmark retain their separate `backward_start`.
@@ -1184,6 +1204,21 @@ for ranks in 8 16; do
     torchrun --nnodes=1 --nproc_per_node="$ranks" --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_delayed_backward.CallerExampleTests.test_v4_pass_barriers_across_gloo || exit 1
 done
 ```
+
+### Backward ping-pong checks on the Mac
+
+On macOS 15.6.1 arm64 with Python 3.9.12 and CPU PyTorch 1.13.1, the Debug build disabled CUDA and verbs. The native suite passed 50 tests with eight CUDA skips. Python discovery passed 365 with 23 skips. The pooled gather tests cover immediate and delayed replay, retry and cancellation with both N tile widths. The Python tests check QuACK arguments, plan reuse and score workspace sizes.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+ctest --test-dir build/mock -R '^test_(config|pooled_gather|cpu_scatter|dynamic_gather)$' --output-on-failure
+OMP_NUM_THREADS=1 QUACK_ROOT="$PWD/../quack_for_communication_overlap" MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+OMP_NUM_THREADS=1 QUACK_ROOT="$PWD/../quack_for_communication_overlap" MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" PYTHONPATH=tests/python /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest -q test_backward_activation test_training_session test_delayed_backward
+```
+
+Hopper execution remains outstanding. Run `PYTHONPATH=tests/python python -m unittest -v test_backward_activation.HopperBackwardTests` with `QUACK_ROOT` exported, then the [two-node H800 checks](#ping-pong-for-the-down-projection-activation-gradient). The GPU regression caps the ping-pong launch at four SMs to exercise repeated warpgroup handoffs and checks the partials for each N tile.
 
 ### Fixed-order checks on the Mac
 

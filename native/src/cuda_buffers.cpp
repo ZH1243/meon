@@ -2948,7 +2948,9 @@ std::size_t CudaBuffers::build_backward_table(int32_t* table, std::size_t table_
                                               std::size_t index_count, std::vector<std::size_t>& required) const {
     const auto& p = router_notification_publication_buffers_;
     const auto width = config_.expert_gemm_dimension / 2;
-    const auto n_tiles = (width + config_.expert_gemm_n_tile - 1) / config_.expert_gemm_n_tile;
+    const auto tile_n = config_.expert_gemm_backward_n_tile
+        ? config_.expert_gemm_backward_n_tile : config_.expert_gemm_n_tile;
+    const auto n_tiles = width / tile_n + (width % tile_n != 0);
     const auto swizzle = std::min(n_tiles, config_.expert_gemm_max_swizzle_size);
     if (!swizzle || n_tiles % swizzle || !p.n_groups_per_m_cluster ||
         table_rows % p.n_groups_per_m_cluster)

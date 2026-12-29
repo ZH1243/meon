@@ -278,6 +278,48 @@ class BackwardActivationTests(unittest.TestCase):
                 self.assertEqual(gradients.dw1.count_nonzero().item(), 0)
                 self.assertEqual(gradients.dw2.count_nonzero().item(), 0)
 
+    def test_pingpong_uses_backward_tile_for_replay_and_score_partials(self):
+        for pingpong, up_n, act_n in ((False, 256, 256), (True, 256, 128), (True, 128, 128)):
+            with self.subTest(pingpong=pingpong, up_n=up_n):
+                # Two N tiles per descriptor. Rebind a second M interval after warmup.
+                fwd_groups, act_groups = 4096 // up_n // 2, 2048 // act_n // 2
+                up = SimpleNamespace(
+                    tile_m=128, tile_n=up_n, tile_k=64, cluster_m=2, sm_count=4, max_swizzle_size=2,
+                    gemm_dimension=4096, saved_h=torch.empty(5, 4096), output=torch.empty(5, 2048),
+                    x_pool=torch.empty(5, 64), ready_rows=torch.zeros(1, dtype=torch.int32),
+                    pooled_a_idx=torch.arange(5, dtype=torch.int32), weight_storage=torch.ones(5),
+                    pooled_table_storage=torch.empty(2 * fwd_groups, 4, dtype=torch.int32))
+                up.work_table = up.pooled_table_storage[:fwd_groups]
+                up.output_storage, up.pooled_index_storage = up.output, up.pooled_a_idx
+                down = SimpleNamespace(routes=3, weights=torch.empty(2, 2048, 64), route_weights=up.weight_storage)
+                meta = SimpleNamespace(staging=SimpleNamespace(source=up.x_pool))
+                run_plan = Mock()
+                with patch.dict(sys.modules, {"quack.epilogue.library": SimpleNamespace(dgated_mod=Mock()),
+                                               "quack.gemm_runtime.host": SimpleNamespace(run_gemm_epi_plan=run_plan)}), \
+                        patch.object(torch.cuda, "stream", contextlib.nullcontext), \
+                        patch.object(torch.cuda, "device", contextlib.nullcontext):
+                    model = BackwardActivation(torch, meta, up, outputs=(None,) * 4, pingpong=pingpong)
+                    rows, launch = model.bind(down)
+                    self.assertEqual(rows, act_groups)
+                    launch()
+                    for count in (0, 5, 4):
+                        saved = SimpleNamespace(w2=down.weights, weights=up.weight_storage[:count],
+                                                h=up.saved_h[:count], table_rows=2 * fwd_groups if count else 0)
+                        rows, launch = model.bind_saved(None, saved)
+                        if not count:
+                            self.assertEqual((rows, launch), (0, None))
+                            continue
+                        self.assertEqual(rows, 2 * act_groups)
+                        launch()
+                        self.assertEqual(run_plan.call_args.kwargs["gather_table"].shape, (rows, 4))
+                        self.assertEqual(run_plan.call_args.args[-1]["mColVecReduce"].shape, (count, 2048 // act_n))
+                    model.mod.gemm.assert_called_once()
+                    opts = model.mod.gemm.call_args.kwargs
+                    self.assertIs(opts["pingpong"], pingpong)
+                    self.assertEqual((opts["tile_M"], opts["tile_N"], opts["tile_K"]), (128, act_n, 64))
+                    self.assertEqual((opts["cluster_M"], opts["max_swizzle_size"], opts["sm_count"]), (2, 2, 4))
+                    self.assertEqual(up.tile_n, up_n)
+
     def test_backward_binding_uses_live_extents_and_overwrites_forward_a(self):
         run_plan, dgated_mod = Mock(), Mock()
         up = SimpleNamespace(
@@ -710,6 +752,11 @@ class HopperBackwardTests(unittest.TestCase):
             del launch, stage
 
     def test_prepared_forward_streams_activation_backward_and_runs_both_weight_gradients(self):
+        for pingpong in (False, True):
+            with self.subTest(pingpong=pingpong):
+                self._check_streamed_backward(pingpong)
+
+    def _check_streamed_backward(self, pingpong):
         root = Path(os.environ.get("QUACK_ROOT", Path(__file__).resolve().parents[3] / "quack_for_communication_overlap"))
         sys.path.insert(0, str(root))
         from quack.gemm_config import GemmConfig
@@ -721,7 +768,8 @@ class HopperBackwardTests(unittest.TestCase):
         def tensor(*shape):
             return torch.randn(shape, generator=generator, device=device, dtype=dtype)
         m, k, n, tile_n = 159, 384, 2048, 256
-        forward_groups, backward_groups = 2 * n // tile_n, n // tile_n
+        act_tile_n = 128 if pingpong else tile_n
+        forward_groups, backward_groups = 2 * n // tile_n, n // act_tile_n
         x, dy = tensor(311, k), tensor(311, k)
         index = torch.empty(m, device=device, dtype=torch.int32)
         w1 = (tensor(3, 2*n, k) / k**0.5).mT
@@ -757,9 +805,11 @@ class HopperBackwardTests(unittest.TestCase):
             torch.testing.assert_close(a[lo:hi].float(), torch.nn.functional.silu(gate)*other, atol=.01, rtol=.012)
         up = SimpleNamespace(x_pool=x, pooled_a_idx=index, pooled_table_storage=table, work_table=table,
                              saved_h=h, output=a, weight_storage=True, gemm_dimension=2*n, tile_m=128,
-                             tile_n=tile_n, tile_k=64, cluster_m=2, max_swizzle_size=1, ready_rows=ready, sm_count=None)
+                             tile_n=tile_n, tile_k=64, cluster_m=2, max_swizzle_size=1, ready_rows=ready,
+                             sm_count=4 if pingpong else None)  # Force repeated handoffs within each CTA.
         outputs = (torch.empty_like(dy), torch.empty_like(w1), torch.empty_like(w2), torch.empty_like(p))
-        model = BackwardActivation(torch, SimpleNamespace(staging=SimpleNamespace(source=dy)), up, outputs)
+        model = BackwardActivation(torch, SimpleNamespace(staging=SimpleNamespace(source=dy)), up, outputs,
+                                   pingpong=pingpong)
         offsets = torch.tensor([0, 19, 19, m], dtype=torch.int32, device=device)
         down = SimpleNamespace(routes=m, weights=w2, route_weights=p,
                                inputs=SimpleNamespace(cu_seqlens_m=offsets))
@@ -807,8 +857,10 @@ class HopperBackwardTests(unittest.TestCase):
             sig, scale = gate.sigmoid(), p[lo:hi, None]
             unscaled_da = dy[indices[lo:hi].to(device)].float() @ w2[expert].float().T
             da = unscaled_da * scale
-            expected_ds = (gate * sig * other * unscaled_da).sum(dim=1)
-            torch.testing.assert_close(model.score_partials[lo:hi].sum(dim=1), expected_ds, atol=.002, rtol=.002)
+            products = gate * sig * other * unscaled_da
+            expected_partials = products.view(hi - lo, backward_groups, act_tile_n).sum(dim=2)
+            torch.testing.assert_close(model.score_partials[lo:hi], expected_partials, atol=.002, rtol=.002)
+            torch.testing.assert_close(model.score_partials[lo:hi].sum(dim=1), products.sum(dim=1), atol=.002, rtol=.002)
             torch.testing.assert_close(model.dh[lo:hi, ::2].float(), da*other*sig*(1 + gate*(1-sig)), atol=.012, rtol=.018)
             torch.testing.assert_close(model.dh[lo:hi, 1::2].float(), da*gate*sig, atol=.012, rtol=.018)
             torch.testing.assert_close(model.weighted_a[lo:hi].float(), scale*gate*sig*other, atol=.012, rtol=.018)

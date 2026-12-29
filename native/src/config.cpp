@@ -530,6 +530,9 @@ void apply_arg(ProxyConfig& config, const std::string& key, const std::string& v
     else if (key == "expert_gemm_n_tile") {
         config.expert_gemm_n_tile = static_cast<std::size_t>(std::stoull(value));
     }
+    else if (key == "expert_gemm_backward_n_tile") {
+        config.expert_gemm_backward_n_tile = static_cast<std::size_t>(std::stoull(value));
+    }
     else if (key == "expert_gemm_dimension") {
         config.expert_gemm_dimension = static_cast<std::size_t>(std::stoull(value));
     }
@@ -915,6 +918,8 @@ static ProxyConfig parse_config_file(const std::string& path) {
         object, "expert_gemm_device_capacity", config.expert_gemm_device_capacity);
     config.expert_gemm_n_tile = number_as<std::size_t>(
         object, "expert_gemm_n_tile", config.expert_gemm_n_tile);
+    config.expert_gemm_backward_n_tile = number_as<std::size_t>(
+        object, "expert_gemm_backward_n_tile", config.expert_gemm_backward_n_tile);
     config.expert_gemm_dimension = number_as<std::size_t>(
         object, "expert_gemm_dimension", config.expert_gemm_dimension);
     config.expert_gemm_cluster_m = number_as<std::size_t>(
@@ -1658,6 +1663,7 @@ std::string config_summary(const ProxyConfig& config) {
         << " expert_gemm_m_tile=" << config.expert_gemm_m_tile
         << " expert_gemm_device_capacity=" << config.expert_gemm_device_capacity
         << " expert_gemm_n_tile=" << config.expert_gemm_n_tile
+        << " expert_gemm_backward_n_tile=" << config.expert_gemm_backward_n_tile
         << " expert_gemm_dimension=" << config.expert_gemm_dimension
         << " expert_gemm_cluster_m=" << config.expert_gemm_cluster_m
         << " expert_gemm_max_swizzle_size=" << config.expert_gemm_max_swizzle_size

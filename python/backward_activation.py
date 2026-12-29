@@ -10,6 +10,21 @@ from backward_weights import WeightGradients, check_packed_x, check_weight_gradi
 from backward_input import InputGradient, bind_input_gradient, check_input_gradient
 
 
+def pingpong_tile_n(tile_m, tile_n):
+    """Select a QuACK SM90 ping-pong tile that fits the forward descriptor allocation."""
+    max_n = {64: 256, 128: 208, 192: 128}.get(tile_m)
+    if max_n is None:
+        raise ValueError("--backward-down-act-pingpong requires --grouped-gemm-m-tile=64, 128 or 192")
+    # SwiGLU halves the backward GEMM width. Halving N as well keeps exactly
+    # the forward number of descriptors, including a possible partial tile.
+    if tile_n > max_n and tile_n % 32 == 0:
+        tile_n //= 2
+    if not 0 < tile_n <= max_n or tile_n % 16:
+        raise ValueError(f"--backward-down-act-pingpong requires an N tile divisible by 16 and <= {max_n} "
+                         f"for M={tile_m} using the forward tile or half of it. Try --grouped-gemm-n-tile=128")
+    return tile_n
+
+
 def source_token_order(torch, experts, source_gpu, node, gpu, per_gpu):
     """Reconstruct this receiver's x3/x4 row order from the original top-k."""
     owners = experts // per_gpu
@@ -105,20 +120,22 @@ class BackwardActivation:
     saved_forward_pool = None
     _forward_slot = None
 
-    def __init__(self, torch, metadata, up, outputs=None, *, dx_use_forward_w1=False):
+    def __init__(self, torch, metadata, up, outputs=None, *, dx_use_forward_w1=False, pingpong=False):
         from quack.epilogue.library import dgated_mod
 
         self.torch = torch
         self.metadata = metadata
         self.collect_statistics = getattr(metadata, "collect_statistics", True)
         self.up = up
+        self.pingpong = pingpong
+        self.tile_n = pingpong_tile_n(up.tile_m, up.tile_n) if pingpong else up.tile_n
         self.send = metadata.staging.source
         self.mod = dgated_mod("swiglu", has_scale=up.weight_storage is not None, has_reduce=outputs is not None)
         self.score_partials = None
         self.score_launch = None
         if outputs is not None:
             # One FP32 partial per packed route and activation-gradient N tile, before score scaling.
-            n_tiles = math.ceil(up.output.shape[1] / up.tile_n)
+            n_tiles = math.ceil(up.output.shape[1] / self.tile_n)
             self.score_partials = self.send.new_empty((0, n_tiles), dtype=torch.float32)
             if self.send.is_cuda:
                 from meon.score_gradients import bind_score_gradients
@@ -234,15 +251,15 @@ class BackwardActivation:
         if route_weights is not None:
             args["mColVecBroadcast"] = route_weights[:routes]
 
-        def n_groups(width):
-            tiles = math.ceil(width / up.tile_n)
+        def n_groups(width, tile_n):
+            tiles = math.ceil(width / tile_n)
             swizzle = min(tiles, up.max_swizzle_size)
             if tiles % swizzle:
                 raise ValueError("backward N tiles must be divisible by the effective swizzle")
             return tiles // swizzle
 
-        tiles, remainder = divmod(table_rows, n_groups(up.gemm_dimension))
-        rows = tiles * n_groups(weights.shape[1])
+        tiles, remainder = divmod(table_rows, n_groups(up.gemm_dimension, up.tile_n))
+        rows = tiles * n_groups(weights.shape[1], self.tile_n)
         if remainder or not rows or rows > len(up.pooled_table_storage):
             raise ValueError("invalid backward gather table extent")
         table = up.pooled_table_storage[:rows]
@@ -256,14 +273,15 @@ class BackwardActivation:
             shape = tensor.shape[1:] if dynamic else tensor.shape
             return tensor.device, tensor.dtype, shape, tensor.stride()
 
-        key = (up.tile_m, up.tile_n, up.tile_k, up.cluster_m, up.max_swizzle_size, up.sm_count,
+        key = (up.tile_m, self.tile_n, up.tile_k, up.cluster_m, up.max_swizzle_size, up.sm_count, self.pingpong,
                layout(up.x_pool), layout(weights), layout(up.ready_rows), layout(table, True),
                layout(idx, True), layout(self.dh, True), layout(h, True),
                tuple((name, layout(value, True)) for name, value in args.items()))
         if key != self._plan_key:
             self._plan = self.mod.gemm(
                 up.x_pool, weights, self.dh, h, epi_args=args, A_idx=idx, gather_work_table=table,
-                gather_work_table_ready=up.ready_rows, tile_M=up.tile_m, tile_N=up.tile_n, tile_K=up.tile_k,
+                gather_work_table_ready=up.ready_rows, tile_M=up.tile_m, tile_N=self.tile_n, tile_K=up.tile_k,
+                pingpong=self.pingpong,
                 cluster_M=up.cluster_m, max_swizzle_size=up.max_swizzle_size, sm_count=up.sm_count, _launch=False)
             self._plan_key = key
         return rows, partial(run_gemm_epi_plan, self._plan, up.x_pool, weights, self.dh, h, args,

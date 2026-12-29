@@ -552,6 +552,8 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     Use the same num_experts (64, 128 or 256) and top_k (4, 8 or 16) on all
     8 or 16 ranks. Each GPU owns num_experts // WORLD_SIZE consecutive experts.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
+    Set backward_down_act_pingpong=True to enable Hopper warpgroup ping-pong for
+    the down-projection activation gradient. This halves its N tile if needed.
     With enable_backward=False, fixed_order=True skips per-forward votes. All
     ranks must issue the same valid forwards and close at the same boundary.
     epoch_receivers=True skips payload start handshakes and backward votes.

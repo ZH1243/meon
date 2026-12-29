@@ -12,7 +12,7 @@ using namespace rdma_proxy;
 
 // Simulate the four-column kernel at each visible prefix. Expected routes
 // below are computed from source arrivals, independently of either work table.
-static void check_stream(int nodes, bool per_entry, bool delayed) {
+static void check_stream(int nodes, bool per_entry, bool delayed, bool halve_backward_tile) {
     ProxyConfig config;
     config.mock_mode = true;
     config.num_nodes = nodes;
@@ -32,9 +32,11 @@ static void check_stream(int nodes, bool per_entry, bool delayed) {
     config.token_dimension = 1;
     config.dtype = DataType::kFP32;
     config.expert_gemm_m_tile = 3;
-    config.expert_gemm_n_tile = 128;
-    config.expert_gemm_dimension = 512;
+    config.expert_gemm_n_tile = 256;
+    config.expert_gemm_backward_n_tile = halve_backward_tile ? 128 : 0;
+    config.expert_gemm_dimension = 1024;
     config.expert_gemm_max_swizzle_size = 2;
+    const int groups = halve_backward_tile ? 2 : 1;
     CudaBuffers buffers(config);
     buffers.initialize();
     const int a = 1, b = sources / 2, c = sources - 1;
@@ -128,7 +130,7 @@ static void check_stream(int nodes, bool per_entry, bool delayed) {
         CudaBuffers::SavedGather saved;
         if (delayed) {
             saved = buffers.save_backward_gather(iteration);
-            assert(saved.groups == 1 && saved.table.size() == 12 && saved.indices == expected);
+            assert(saved.groups == groups && saved.table.size() == 12 * groups && saved.indices == expected);
             assert(saved.required.size() == 3u * sources);
             assert(saved.required[a] == (iteration == 0 ? 5 : 0));
             assert(saved.required[b] == (iteration == 0 ? 1 : 7));
@@ -137,7 +139,7 @@ static void check_stream(int nodes, bool per_entry, bool delayed) {
             check(expected, 6);
             // Refuse a vote, then overwrite both pinned slabs before retry.
             const auto attempted_rows = buffers.enqueue_backward_gather(iteration, &saved);
-            assert(attempted_rows == 3);
+            assert(attempted_rows == 3 * groups);
             buffers.synchronize_router_notification_stream();
             buffers.discard_backward_gather(iteration);
             std::fill_n(static_cast<int32_t*>(pub.host_pooled_table.ptr), 24, -1);
@@ -146,30 +148,34 @@ static void check_stream(int nodes, bool per_entry, bool delayed) {
         }
         const auto replay_rows = buffers.enqueue_backward_gather(iteration, delayed ? &saved : nullptr);
         buffers.synchronize_router_notification_stream();
-        assert(replay_rows == 3 && *ready == 0);
+        assert(replay_rows == 3 * groups && *ready == 0);
         const auto complete = [&](int source, int start, int count) {
             buffers.ingest_backward_completion(source / 8, source % 8, iteration, start, count);
             buffers.publish_backward_gather(iteration);
         };
-        // Same route, different arrival order, and two forward N groups per backward group.
+        // A visible M interval publishes all its backward N groups together.
         complete(c, 0, 11);
         assert(*ready == 0);
         complete(b, 0, 1);
         assert(*ready == 0);
         if (iteration == 0) {
             complete(a, 0, 11);
-            assert(*ready == 1 && table[0] == 0 && table[1] == 0 && table[2] == 3 && table[3] == 0);
+            assert(*ready == groups && table[0] == 0 && table[1] == 0 && table[2] == 3 && table[3] == 0);
             complete(b, 1, 10);
-            assert(*ready == 3 && std::equal(expected.begin(), expected.end(), flat));
-            assert(table[4] == 0 && table[5] == 3 && table[6] == 5 && table[7] == 0);
-            assert(table[8] == 1 && table[9] == 5 && table[10] == 8 && table[11] == 0);
+            assert(*ready == 3 * groups && std::equal(expected.begin(), expected.end(), flat));
+            if (halve_backward_tile) {
+                check(expected, 6);  // The same N bases now cover the narrower activation gradient.
+            } else {
+                assert(table[4] == 0 && table[5] == 3 && table[6] == 5 && table[7] == 0);
+                assert(table[8] == 1 && table[9] == 5 && table[10] == 8 && table[11] == 0);
+            }
             buffers.finish_backward_gather(iteration, false);
         } else {
             complete(b, 1, 10);
-            assert(*ready == 1);
+            assert(*ready == groups);
             buffers.finish_backward_gather(iteration, true);
-            assert(*ready == 3 && table[2] == 3);
-            assert(std::all_of(table + 4, table + 12, [](int32_t d) { return d == 0; }));
+            assert(*ready == 3 * groups && table[2] == 3 && table[4 * groups - 1] == 2 * (groups - 1));
+            assert(std::all_of(table + 4 * groups, table + 12 * groups, [](int32_t d) { return d == 0; }));
             complete(a, 0, 11); // A late completion cannot resurrect cancelled descriptors.
         }
     }
@@ -292,6 +298,7 @@ int main(int argc, char** argv) {
     }
     for (int nodes : {1, 2})
         for (bool per_entry : {false, true})
-            for (bool delayed : {false, true}) check_stream(nodes, per_entry, delayed);
+            for (bool delayed : {false, true})
+                for (bool halve_tile : {false, true}) check_stream(nodes, per_entry, delayed, halve_tile);
     check_disjoint_packed_ranges(true);
 }

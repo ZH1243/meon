@@ -115,6 +115,7 @@ def resolve_config(config, overrides, *, enable_backward=True, base_args_file=No
         # benchmark_backward controls native dispatch. Override the other native
         # backward switches too, including values inherited from a node JSON.
         _apply_options(argv, {"benchmark_backward": False, "backward_dx_use_forward_w1": False,
+                              "backward_down_act_pingpong": False,
                               "router_backward_combine_enabled": False, "router_delayed_backward_enabled": False}, parser)
     args, native_args, rank = worker.parse_worker_options(argv, parser)
     if (args.dry_run or not args.benchmark_metadata_exchange or not args.pooled_up_gemm

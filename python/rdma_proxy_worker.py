@@ -2006,6 +2006,12 @@ def build_proxy_argv(
     generated_args.append("--router_backward_dispatch_enabled=" + str(getattr(args, "benchmark_backward", False)).lower())
     if getattr(args, "benchmark_backward", False):
         generated_args.append("--router_backward_combine_enabled=true")
+        # Native replay and QuACK must agree on the N bases in every descriptor.
+        backward_tile_n = 0
+        if getattr(args, "backward_down_act_pingpong", False):
+            from backward_activation import pingpong_tile_n
+            backward_tile_n = pingpong_tile_n(args.expert_gemm_m_tile, args.expert_gemm_n_tile)
+        generated_args.append(f"--expert_gemm_backward_n_tile={backward_tile_n}")
     if getattr(args, "trace_up_launch", False):
         generated_args.append("--router_benchmark_staging_release_nvtx_enabled=true")
     if getattr(args, "trace_return_tail", False):
@@ -2601,6 +2607,7 @@ def proxy_iterations(
     # hardware-aware cluster capacity; this is not physical SM reservation.
     validate_up_sm_count(up_sm_count, expert_gemm_cluster_m)
     backward_enabled = getattr(down_options, "benchmark_backward", False)
+    backward_down_act_pingpong = getattr(down_options, "backward_down_act_pingpong", False)
     trace_return_tail = getattr(down_options, "trace_return_tail", False)
     prebind_combine_output = getattr(down_options, "prebind_combine_output", False)
     combine_per_group = getattr(down_options, "inter_node_combine_per_group", False)
@@ -2770,7 +2777,7 @@ def proxy_iterations(
             # The exchange setup already checked the token shape and dtype across peers.
             geometry = (num_iterations.value, num_experts, expert_gemm_dimension, expert_gemm_m_tile,
                         expert_gemm_n_tile, down_options.down_tile_m, down_options.down_tile_n,
-                        down_options.down_max_swizzle_size)
+                        down_options.down_max_swizzle_size, backward_down_act_pingpong)
             if len(set(benchmark_metadata._all(geometry))) != 1:
                 raise ValueError("training ranks disagree on iteration count or layer geometry")
             from meon.control import TrainingControl
@@ -2828,7 +2835,11 @@ def proxy_iterations(
             backward = BackwardActivation(
                 torch, benchmark_metadata, grouped_gemm,
                 outputs=training.take_backward_warmup_outputs() if training is not None else None,
+                pingpong=backward_down_act_pingpong,
                 dx_use_forward_w1=getattr(down_options, "backward_dx_use_forward_w1", False))
+            if node_rank == 0 and local_gpu_index == 0:
+                print(f"Backward down-proj act grad: tile=({expert_gemm_m_tile},{backward.tile_n}) "
+                      f"pingpong={backward.pingpong}", flush=True)
             if delayed_backward:
                 backward.scope = control.scope
 
@@ -3909,6 +3920,9 @@ def worker_parser(parser_class=argparse.ArgumentParser):
                         help="after forward combine and output reset, dispatch synthetic dO on the same "
                              "route and run the Hopper down-projection activation gradient followed "
                              "by both weight gradients and the up-projection input gradient with overlapped combine")
+    parser.add_argument("--backward-down-act-pingpong", action=argparse.BooleanOptionalAction, default=False,
+                        help="enable SM90 ping-pong only for the backward down-projection activation gradient. "
+                             "Halve the up N tile if needed (256 to 128 on H800). Default: off")
     parser.add_argument("--backward-dx-use-forward-w1", action=argparse.BooleanOptionalAction, default=False,
                         help="read forward W1 directly in the Hopper input-gradient GEMM "
                              "(default: pack interleaved backward weights)")
@@ -4024,6 +4038,7 @@ def parse_worker_options(argv, parser):
         args.concurrent_kernel = False
         args.pooled_up_gemm = False
         args.benchmark_backward = False
+        args.backward_down_act_pingpong = False
         args.backward_dx_use_forward_w1 = False
         args.benchmark_ready_up_gemm = False
         args.trace_up_launch = False
@@ -4038,6 +4053,8 @@ def parse_worker_options(argv, parser):
     try:
         validate_saved_forward_reservation(args.reserve_saved_forward_slots, args.saved_for_backward_slot_capacity_factor)
         validate_up_gemm_workspace_capacity_factor(args.up_gemm_workspace_capacity_factor)
+        if args.backward_down_act_pingpong and not args.benchmark_backward:
+            raise ValueError("--backward-down-act-pingpong requires --benchmark-backward")
         if args.backward_dx_use_forward_w1 and not args.benchmark_backward:
             raise ValueError("--backward-dx-use-forward-w1 requires --benchmark-backward")
         if args.benchmark_backward:

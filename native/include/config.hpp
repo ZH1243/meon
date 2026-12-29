@@ -159,6 +159,8 @@ struct ProxyConfig {
     std::size_t expert_gemm_m_tile{128};
     int expert_gemm_device_capacity{9};
     std::size_t expert_gemm_n_tile{256};
+    // Zero inherits the forward up-projection tile. Only backward replay uses this width.
+    std::size_t expert_gemm_backward_n_tile{0};
     std::size_t expert_gemm_dimension{8192};
     std::size_t expert_gemm_cluster_m{1};
     std::size_t expert_gemm_max_swizzle_size{8};

@@ -296,20 +296,34 @@ class BackwardActivation:
             self._forward_slot.in_use = False
             self._forward_slot = None
 
-    def save_forward(self, stream, down, *, validate):
+    def save_forward(self, stream, down, *, validate, enqueue_iteration=None):
+        """Capture now, or enqueue on the down stream for a later event join."""
         from meon.saved_forward import SavedForward
         with self.torch.cuda.stream(stream), self.torch.cuda.nvtx.range("meon/forward/save_for_backward"):
             try:
                 if self.saved_forward_pool is not None and self._forward_slot is None:
                     raise RuntimeError("saved forward has no reserved H destination")
-                saved = SavedForward(self.metadata, down, validate=validate, slot=self._forward_slot)
+                local_x3_bounds = None
+                if enqueue_iteration is not None:
+                    # The combine streams already waited on this upload. The
+                    # compute stream is now an independent reader of the slab.
+                    maps = down.return_exchange.return_maps
+                    maps.wait(enqueue_iteration, stream)
+                    # Return domains are in node order. Their host counts are
+                    # consecutive differences of this route's x3 offsets.
+                    node = self.metadata.node
+                    start = sum(maps.outgoing_counts[:node])
+                    local_x3_bounds = (start, start + maps.outgoing_counts[node])
+                saved = SavedForward(self.metadata, down, validate=validate, slot=self._forward_slot,
+                                     local_x3_bounds=local_x3_bounds)
             except BaseException:
                 # Even a partial capture may have enqueued reads of the receive
                 # pool. Join them before the collective save vote or teardown.
                 stream.synchronize()
                 self.discard_forward()
                 raise
-            stream.synchronize()
+            if enqueue_iteration is None:
+                stream.synchronize()
             self._forward_slot = None  # The context now owns the slot through backward retirement.
             return saved
 

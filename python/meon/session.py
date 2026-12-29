@@ -564,6 +564,8 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     top_k distinct expert IDs in [0, num_experts) and finite, nonnegative scores.
     Tensor shape, dtype and device checks remain enabled.
     With inter_node_combine_per_group=True and down_output_reset="end-of-iteration",
+    overlap_save_for_backward=True queues saved X and metadata after down GEMM
+    when native maps and packed score codes are available and worker checks are off.
     defer_iteration_completion=True lets unchecked passes return after the local
     clear and any forward capture. By default calls wait for transport and retirement.
     The next operation, close(), or final automatic shutdown joins deferred work.

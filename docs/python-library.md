@@ -366,7 +366,9 @@ With the default admission protocol, GPU input staging automatically overlaps na
 
 `ep.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward=True)` returns `(output, ctx)` after combine and activation capture. The module-level `forward_pass(ep, ...)` accepts the same flag. Each saved forward owns its live packed input rows, preactivations and route, and retains the weight buffers used by its projections. Keep each layer's parameters unchanged until its backward finishes. `ep.backward_pass(grad_output, ctx)` consumes that context once and returns `(dx, dw1, dw2, dscores)`. The session can hold multiple contexts at once. On every rank, select the context from the same forward call. Explicit and autograd calls use the same transport and compute paths.
 
-With `--inter-node-combine-per-group --down-output-reset=end-of-iteration` and worker result checks off, saving starts as soon as the local clear finishes. It can overlap outstanding reverse RDMA sends. Training waits for capture, transport, `forward_done` and route release by default. [Deferring completion](#deferring-forward-and-backward-completion) allows the call to return after capture.
+The H800 profile enables `--overlap-save-for-backward`. The compute stream gathers X and saves metadata after down GEMM while the intra-node combine and returns can continue. Final combine waits for both the save and the local reduction. The worker uses the existing PyTorch gather with the same combine CTA budget. The saved context and output are ready at the local clear event. [Deferring completion](#deferring-forward-and-backward-completion) allows the call to return there while the coordinator finishes transport and retirement.
+
+Use `--no-overlap-save-for-backward` or `initialize_proxy(overlap_save_for_backward=False)` to restore capture after the clear. Early capture requires per-group inter-node combine, end-of-iteration reset, native return maps, packed score codes and worker result checks off. The example's `--check` compares returned tensors and can exercise the overlap. Worker checks and older libraries keep their existing capture order. [Two-node checks and profiling](#check-saved-forward-overlap-on-h800)
 
 Pass `save_for_backward=False` on all ranks to receive `(output, None)`. This call skips the packed-X gather, the H store and the context snapshot. It can run while previous layers have outstanding contexts. Outputs, copied activations and returned gradients belong to the caller and survive later calls and teardown. Submit tensors ready on the caller's current CUDA stream. The API waits for the GPU work producing the returned tensors before returning.
 
@@ -631,7 +633,7 @@ for example in run_forward2 run_meon2; do
 done
 ```
 
-On a steady nonempty forward and backward, locate the compact zero fills on the reset stream. Their GPU execution starts after both the producer GEMM and final combine end. Compare the first fill with the last `meon/return_tail/send_cq` marker for the same rank and transport epoch to measure overlap with outstanding sends. On a saved forward, compare the end of the last fill with the start of `meon/forward/save_for_backward`. The local reset-event wait completes before the API call returns. [Buffer ownership and completion](architecture.md#return-reduce-and-retire)
+On a steady nonempty forward and backward, locate the compact zero fills on the reset stream. Their GPU execution starts after both the producer GEMM and final combine end. Compare the first fill with the last `meon/return_tail/send_cq` marker for the same rank and transport epoch to measure overlap with outstanding sends. With early capture enabled, the saved X gather finishes before final combine starts. The local reset-event wait completes before the API call returns. [Buffer ownership and completion](architecture.md#return-reduce-and-retire)
 
 Host verification used an Apple M1 Max on macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build. The worker tests held transport and completion barriers open across API returns, replayed nonempty and empty routes in reverse order and exercised cancellation, peer checks, late errors and automatic shutdown. The saved-map tests overwrote the shared tables between forwards, checked map contents and registered addresses on replay, and exercised cleanup after a failed restore. The native suite passed 49 tests with eight skips, and the Python suite passed 290 with 18 skips. The dX, score-slot and three-layer dense-reference checks also passed on two local Gloo ranks. The [two-node Hopper numerical check and Nsight measurement](#check-saved-forward-overlap-on-h800) remain outstanding.
 
@@ -841,10 +843,45 @@ To exercise different initial capacities, run this command in the same shells on
 
 ### Check saved-forward overlap on H800
 
+Run this comparison on both hosts with the same fabric environment as above. The checked calls compare outputs and gradients against dense autograd. The unchecked captures isolate the schedule change. For the epoch-receiver variant, add `--epoch-receivers` to both modes on both hosts and use fresh report names.
+
+```bash
+train4=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
+        --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" examples/run_meon4.py)
+for flag in --no-overlap-save-for-backward --overlap-save-for-backward; do
+    "${train4[@]}" "$flag" --check --num_iterations=3 --num_tokens=1024 \
+        --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
+    nsys profile --trace=cuda,nvtx --sample=none -o "save${flag}-node${NODE_RANK}" \
+        "${train4[@]}" "$flag" --num_iterations=5 --trace-up-launch --forward-sleep-ms=2.0 || exit 1
+done
+```
+
+Check rank 0 for `meon forward_save=after_down` with overlap on and `meon forward_save=after_reset` for the baseline. Worker checks can select `after_join`. With overlap on, `meon/forward/save_for_backward` measures host submission. Follow its CUDA launches to GPU time. On each nonempty rank expect one packed-X gather after down GEMM, no 8-byte node-offset readback and seven metadata copies in the usual unchecked profile. Final combine must start after the last save copy and the local combine. The clear follows final combine. Compare the time from down-GEMM end to the last NVLink return, local combine end, final combine end and forward return. Compare full steps across all ranks to detect memory contention. The change does not reserve SMs or limit the gather grid.
+
+Host verification used macOS 15.6.1 arm64, Python 3.9.12, CPU PyTorch 1.13.1 and a Debug mock build without CUDA or verbs. The native suite passed 50 tests with eight CUDA skips. Python discovery passed 363 tests with 23 skips. The composed autograd reference and admission tests passed on eight local Gloo ranks. The score gradient test passed on two ranks. The two-node GPU checks and measurements above remain outstanding.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap \
+    MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" PYTHONPATH=tests/python \
+    /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+torchrun --nnodes=1 --nproc_per_node=8 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 \
+    --module unittest -q test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph \
+    test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 \
+    --module unittest -q test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
+git diff --check
+```
+
+#### Compare deferred completion with capture after the clear
+
 Use the `launch` array for `examples/run_meon2.py` above on both nodes. The example's `--check` validates returned tensors and exercises deferral. Worker checks for return copies, RDMA returns, either combine or projections keep synchronous completion.
 
 ```bash
-training=(--backward-dx-use-forward-w1 --inter-node-combine-per-group
+training=(--backward-dx-use-forward-w1 --inter-node-combine-per-group --no-overlap-save-for-backward
           --down-output-reset=end-of-iteration --reserve-saved-forward-slots=3
           --saved-for-backward-slot-capacity-factor=1.5 --up-gemm-workspace-capacity-factor=1.5)
 for mode in off on; do

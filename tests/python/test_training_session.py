@@ -340,6 +340,20 @@ class ConfigurationTests(unittest.TestCase):
             with self.assertRaisesRegex(TypeError, "check_router_inputs requires a boolean"):
                 meon.initialize_proxy(check_router_inputs="false")
 
+    def test_saved_forward_overlap_is_an_h800_worker_option(self):
+        self.assertFalse(worker_parser().get_default("overlap_save_for_backward"))
+        for rank in (0, 15):
+            with patch.dict(os.environ, RANK=str(rank), GROUP_RANK=str(rank // 8), LOCAL_RANK=str(rank % 8),
+                            WORLD_SIZE="16", LOCAL_WORLD_SIZE="8"):
+                args, native, _ = resolve_config([], {})
+                self.assertTrue(args.overlap_save_for_backward)
+                self.assertEqual((args.down_sm_count, args.intra_node_combine_ctas), (124, 8))
+                for flags, overrides in ((["--no-overlap-save-for-backward"], {}),
+                                         ([], {"overlap_save_for_backward": False})):
+                    other, native_other, _ = resolve_config(flags, overrides)
+                    self.assertFalse(other.overlap_save_for_backward)
+                    self.assertEqual(native, native_other)
+
     def test_defer_iteration_completion_follows_h800_profile_and_is_worker_only(self):
         self.assertFalse(worker_parser().get_default("defer_iteration_completion"))
         flag = "--defer-iteration-completion"

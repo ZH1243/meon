@@ -1291,6 +1291,42 @@ class SavedBufferTests(unittest.TestCase):
             self.assertEqual(slots, [self.pointers(slot) for slot in pool.slots])
             self.assertFalse(any(slot.in_use for slot in pool.slots))
 
+    def test_queued_save_uses_current_map_counts_without_a_host_wait(self):
+        maps = self.down.return_exchange.return_maps = SimpleNamespace(
+            slab=torch.empty(12, dtype=torch.int32), wait=Mock(),
+            intra_counts=(4, 3), outgoing_counts=(0, 0))
+        self.meta.plan.node_offsets = None  # Any device offset read is a failure.
+        capture = self.capture.save_forward
+        for slots in (0, 1):
+            self.start_proxy(slots, 1.5, num_forward_calls=3)
+            entries = []
+            for generation, (node, outgoing, rows) in enumerate(((1, (3, 4), 6), (0, (2, 5), 0), (1, (7, 0), 3))):
+                self.meta.node = node
+                maps.outgoing_counts = (ctypes.c_uint64 * 2)(*outgoing)
+                maps.slab.fill_(-1)
+                maps.wait.reset_mock()
+                maps.wait.side_effect = lambda epoch, stream: maps.slab.fill_(epoch)
+                self.meta.plan.x3.copy_(torch.arange(8).roll(generation))
+                start = sum(outgoing[:node])
+                expected = self.meta.plan.x3[start:start + outgoing[node]].clone()
+
+                def enqueue(stream, down, *, validate):
+                    with patch.object(stream, "synchronize", side_effect=AssertionError("early stream join")):
+                        return capture(stream, down, validate=validate, enqueue_iteration=generation)
+
+                with patch.object(self.capture, "save_forward", enqueue):
+                    _, entry = self.checked_forward(rows)
+                maps.wait.assert_called_once_with(generation, self.stream)
+                entries.append((entry, expected, generation))
+            maps.slab.fill_(-1)
+            self.meta.plan.x3.fill_(-1)
+            for entry, expected, generation in reversed(entries):
+                saved = entry[0]._saved
+                torch.testing.assert_close(saved.local_x3, expected)
+                self.assertTrue((saved.return_maps.slab == generation).all())
+                self.checked_backward(entry, torch.randn(8, 3))
+            self.ep.close()
+
     def test_saved_combine_maps_survive_overwrite_empty_routes_and_slot_reuse(self):
         from inter_node_combine import InterNodeCombine
         from intra_node_combine import IntraNodeCombine
@@ -1476,6 +1512,8 @@ class SavedBufferTests(unittest.TestCase):
         self.checked_backward(entry, torch.randn(8, 3))
 
     def test_partial_growth_and_capture_failure(self):
+        self.down.return_exchange.return_maps = SimpleNamespace(
+            wait=Mock(), outgoing_counts=(8, 0), intra_counts=(3, 0), slab=torch.empty(4))
         pool = self.start_proxy(2, 0.05)
         _, live = self.checked_forward(3)
         initial = [self.pointers(slot) for slot in pool.slots]
@@ -1496,6 +1534,17 @@ class SavedBufferTests(unittest.TestCase):
             self.capture.save_forward(self.stream, self.down, validate=False)
         self.stream.synchronize.assert_called_once()
         self.assertFalse(pool.slots[1].in_use)
+        # A submission failure after the queued gather must drain the compute
+        # stream before returning the failed checkout to the pool.
+        self.up.saved_h = self.capture.reserve_saved_h(3)
+        self.stream.reset_mock()
+        self.stream.synchronize.side_effect = lambda: self.assertTrue(pool.slots[1].in_use)
+        with patch("meon.saved_forward.replace", side_effect=RuntimeError("late snapshot")), \
+                self.assertRaisesRegex(RuntimeError, "late snapshot"):
+            self.capture.save_forward(self.stream, self.down, validate=False, enqueue_iteration=1)
+        self.stream.synchronize.assert_called_once()
+        self.assertFalse(pool.slots[1].in_use)
+        self.stream.synchronize.side_effect = None
         self.checked_backward(live, torch.randn(8, 3))
 
 

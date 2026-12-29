@@ -824,6 +824,9 @@ def add_down_arguments(parser):
                         help="return from embedded passes after the local clear and any forward capture, "
                              "joining transport and retirement at the next call or close (requires "
                              "per-group inter-node combine and end-of-iteration reset)")
+    parser.add_argument("--overlap-save-for-backward", action=argparse.BooleanOptionalAction, default=False,
+                        help="queue saved X and metadata after down GEMM when per-group combine, "
+                             "native return maps and packed score codes are available")
     parser.add_argument("--inter-node-combine-ctas", type=int, default=None,
                         help="positive CTA count for inter-node combine; defaults to GPU SM count")
     parser.add_argument("--prebind-combine-output", action="store_true",
@@ -3446,7 +3449,7 @@ def proxy_iterations(
                         raise RuntimeError(f"{message} (combine cancellation failed: {abort_error})") from error
                 raise RuntimeError(message) from error
 
-        def defer_until_reset(operation, generation, runner, join, complete, *, captured=None):
+        def defer_until_reset(operation, generation, runner, join, complete, *, captured=None, queued_save=None):
             nonlocal pending_completion
             # Start transport completion before the event wait. A failed
             # receive must be able to cancel the polling GPU consumer now.
@@ -3460,7 +3463,10 @@ def proxy_iterations(
                 if caller_allocated_outputs:
                     runner.intra_node_combine.inter_node_combine.release_after_reset()
                 if captured is not None:
-                    context = backward.save_forward(kernel_stream, runner, validate=False)
+                    # reset_end covers the final combine's wait for the queued
+                    # save. Only now hand its result to the caller and voter.
+                    context = (queued_save.result() if queued_save is not None else
+                               backward.save_forward(kernel_stream, runner, validate=False))
                     captured.set_result(context)
                     return context
             except BaseException as error:
@@ -3477,8 +3483,16 @@ def proxy_iterations(
 
         # The early clear covers the producer and final combine. Preserve the
         # existing transport/check order for validation of the node sums and O.
-        overlap_save = (delayed_backward and reset_stream is not None
-                        and not (down_options.check_rdma_return_token_results or down_options.check_inter_node_combine))
+        save_before_transport_join = (delayed_backward and reset_stream is not None
+                                      and not down_options.check_rdma_return_token_results
+                                      and not down_options.check_inter_node_combine)
+        # Native map jobs provide ready host counts, and the threaded scatter
+        # path packs the score slots without reading back any GPU metadata.
+        save_after_down = (save_before_transport_join and down_options.overlap_save_for_backward
+                           and down_options.pack_score_codes and return_maps is not None)
+        if delayed_backward and node_rank == 0 and local_gpu_index == 0:
+            save_mode = "after_down" if save_after_down else "after_reset" if save_before_transport_join else "after_join"
+            print(f"meon forward_save={save_mode}", flush=True)
         initial_weights = None
         if caller_allocated_outputs:
             down.release_warmup_weights()
@@ -3652,6 +3666,7 @@ def proxy_iterations(
             log_startup("proxy released; up GEMM launch begin")
 
             kernel_error: BaseException | None = None
+            queued_save = None
             try:
                 if early_up_iteration is None:
                     with torch.cuda.stream(kernel_stream):
@@ -3683,6 +3698,17 @@ def proxy_iterations(
                             if async_returns else None)
                     if return_exchange is not None and not async_returns:
                         return_exchange.arm(iteration)
+                    if save_after_down and save and async_returns:
+                        # Down and the return-copy arm have already recorded
+                        # their events. Intra-node combine runs independently.
+                        queued_save = Future()
+                        try:
+                            queued_save.set_result(backward.save_forward(
+                                kernel_stream, down, validate=False, enqueue_iteration=iteration))
+                        except BaseException as error:
+                            # Complete returns and participate in the normal
+                            # save-error protocol, including interrupted captures.
+                            queued_save.set_exception(error)
                     kernel_finished.record(kernel_stream)
             except BaseException as error:
                 kernel_error = error
@@ -3699,6 +3725,9 @@ def proxy_iterations(
                     combine_output = combine.inter_node_combine.prepare_output(combine_output)
                 if combine_per_group and kernel_error is None:
                     inter = combine.inter_node_combine
+                    if queued_save is not None:
+                        # This generation's compute event now includes capture.
+                        inter.stream.wait_event(kernel_finished)
                     inter.enqueue(local_finished=combine.finished, output=combine_output)
                     if reset_stream is not None:
                         down.enqueue_reset_after_combine(reset_stream, down.end, inter.end)
@@ -3713,18 +3742,18 @@ def proxy_iterations(
                                           # capture its destination in the transport job.
                                           partial(join_forward, iteration, payload, None),
                                           partial(finish_iteration, iteration, routing_stats, captured=captured),
-                                          captured=captured)
+                                          captured=captured, queued_save=queued_save)
                 del captured
-            elif overlap_save and save and kernel_error is None:
-                # Outgoing RDMA reads the node sums. Capture packed X and
-                # the route on the compute stream while those sends finish.
+            elif save_before_transport_join and save and kernel_error is None:
+                # The clear covers a queued save. On the fallback path we can
+                # still capture after reset while outgoing RDMA reads node sums.
                 wait_for_save_reset(payload, down.reset_end, combine)
-                saved = finish_iteration(iteration, routing_stats,
+                saved = finish_iteration(iteration, routing_stats, captured=queued_save,
                                          join_after_save=partial(join_forward, iteration, payload, combine_output))
             else:
                 join_forward(iteration, payload, combine_output)
                 saved = finish_iteration(iteration, routing_stats)
-            del combine_output
+            del combine_output, queued_save
             if training is not None:
                 results.append((output, saved))
                 del output, saved

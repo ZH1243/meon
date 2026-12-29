@@ -78,7 +78,7 @@ class SavedForwardPool:
 
 
 class SavedForward:
-    def __init__(self, metadata, down, *, validate, slot=None):
+    def __init__(self, metadata, down, *, validate, slot=None, local_x3_bounds=None):
         up, rows = down.up, down.routes
         self.slot = slot
 
@@ -106,11 +106,12 @@ class SavedForward:
                 self.packed_x = slot.packed_x[:rows]
                 up.torch.index_select(up.x_pool, 0, indices, out=self.packed_x)
         self.table_rows = len(up.work_table)
-        start, end = metadata.plan.node_offsets[metadata.node:metadata.node + 2].tolist()
+        if local_x3_bounds is None:
+            local_x3_bounds = metadata.plan.node_offsets[metadata.node:metadata.node + 2].tolist()
+        start, end = local_x3_bounds
         self.local_x3 = snapshot(metadata.plan.x3[start:end], "local_x3")
         self.counts = snapshot(down.return_exchange.rows_host, "counts")
-        # Both combine readers have passed the forward upload event. Even an
-        # empty expert rank may need to reduce contributions from its peers.
+        # An empty expert rank can still reduce contributions from its peers.
         maps = getattr(down.return_exchange, "return_maps", None)
         self.return_maps = None
         if maps is not None:

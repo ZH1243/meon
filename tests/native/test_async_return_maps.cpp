@@ -2,6 +2,7 @@
 #include "cuda_buffers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <future>
 #include <limits>
 #include <stdexcept>
@@ -32,7 +33,9 @@ const std::vector<int32_t> expected = {
     -1, 0,-1,-1, 1, 0,
 };
 
-void exercise(bool mock, int32_t* pinned, int32_t* destination, void* publication, uintptr_t consumer) {
+using Readers = std::array<uintptr_t, 3>;
+
+void exercise(bool mock, int32_t* pinned, int32_t* destination, void* publication, const Readers& readers) {
     const auto words = intra_return_map_words(2, 4, 2) + inter_return_map_words(2, 4);
     require(expected.size() == words, "wrong packed map size");
     const std::vector<uint8_t> a{1,3,2}, b{2};
@@ -44,6 +47,12 @@ void exercise(bool mock, int32_t* pinned, int32_t* destination, void* publicatio
     const auto device = reinterpret_cast<uintptr_t>(destination);
     std::atomic<bool> failed{false};
     ReturnMapWorker worker(2, 4, 2, 0, true, pinned, device, words, 0, mock, publication, failed);
+    const auto consumer = readers.front();
+    const auto join_readers = [&](uint64_t epoch) {
+        // Intra, final and saved-forward streams all wait on the same upload.
+        for (auto stream : readers) worker.wait(epoch, stream, 5000);
+        for (auto stream : readers) synchronize_cuda_stream(reinterpret_cast<void*>(stream), mock);
+    };
     std::fill_n(destination, words + 1, -91);
     worker.start(1, live, false);
     worker.final_gather(0);  // A stale prefix must never release the packed maps.
@@ -51,8 +60,7 @@ void exercise(bool mock, int32_t* pinned, int32_t* destination, void* publicatio
     require(std::all_of(destination, destination + words + 1, [](int32_t x) { return x == -91; }),
             "return map uploaded before final gather");
     worker.final_gather(1);
-    worker.wait(1, consumer, 5000);
-    synchronize_cuda_stream(reinterpret_cast<void*>(consumer), mock);
+    join_readers(1);
     require(std::equal(expected.begin(), expected.end(), destination), "incorrect packed return map");
     require(destination[words] == -91, "return map crossed the destination boundary");
     rejects([&] { worker.start(2, empty, true); });  // Current generation still owns the slab.
@@ -61,8 +69,8 @@ void exercise(bool mock, int32_t* pinned, int32_t* destination, void* publicatio
     rejects([&] { worker.start(1, live, true); });
 
     worker.start(2, empty, true);
-    worker.wait(2, consumer, 5000);
-    synchronize_cuda_stream(reinterpret_cast<void*>(consumer), mock);
+    rejects([&] { worker.wait(1, readers.back(), 1); });
+    join_readers(2);
     for (std::size_t i = 0; i < 4; ++i) {
         const auto* row = destination + 10*i;
         require(row[8] == 0 && row[9] == 0, "stale intra-node counts on an empty route");
@@ -119,9 +127,10 @@ int main(int argc, char** argv) {
             cudaMallocManaged(reinterpret_cast<void**>(&device), (expected.size() + 1) * sizeof(int32_t)) != cudaSuccess)
             throw std::runtime_error("could not reserve return-map test storage");
         void* publication = create_cuda_stream(0, true, false);
-        void* consumer = create_cuda_stream(0, true, false);
-        exercise(false, host, device, publication, reinterpret_cast<uintptr_t>(consumer));
-        destroy_cuda_stream(consumer, false);
+        Readers readers{};
+        for (auto& stream : readers) stream = reinterpret_cast<uintptr_t>(create_cuda_stream(0, true, false));
+        exercise(false, host, device, publication, readers);
+        for (auto stream : readers) destroy_cuda_stream(reinterpret_cast<void*>(stream), false);
         destroy_cuda_stream(publication, false);
         cudaFree(device);
         cudaFreeHost(host);
@@ -131,6 +140,6 @@ int main(int argc, char** argv) {
 #endif
     }
     std::vector<int32_t> pinned(expected.size()), device(expected.size() + 1);
-    exercise(true, pinned.data(), device.data(), nullptr, 1);
+    exercise(true, pinned.data(), device.data(), nullptr, {1, 2, 3});
     errors_and_optional_inter();
 }

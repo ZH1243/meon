@@ -163,7 +163,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False,
                    prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None,
                    worker_check=None, defer_completion=None, iteration_done=None, proxy=None, abort_event=None,
-                   hold_payload_until_save=(), on_phase=None, receiver_support="all", world_size=16, score_launch=None):
+                   hold_payload_until_save=(), on_phase=None, receiver_support="all", world_size=16, score_launch=None,
+                   overlap_save=False):
         events, output = [], io.StringIO()
         saving = {epoch: threading.Event() for epoch in hold_payload_until_save}
 
@@ -619,9 +620,16 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 if native_publication:
                     events.append(("exit-stream", main, selected.cuda_stream))
 
+        def record_compute(selected):
+            self.assertIs(selected, stream)
+            if current_stream(0) is stream:
+                compute_done.epoch = epoch_installed
+                events.append(("compute-record", epoch_installed))
+
+        compute_done = SimpleNamespace(record=record_compute, synchronize=lambda: None)
         torch = SimpleNamespace(inference_mode=contextlib.nullcontext, cuda=SimpleNamespace(
             get_device_capability=lambda _: (9, 0), Stream=lambda **_: next(streams),
-            Event=lambda **_: SimpleNamespace(record=lambda _: None, synchronize=lambda: None),
+            Event=lambda **_: compute_done,
             device=lambda _: contextlib.nullcontext(), stream=use_stream, current_stream=current_stream,
             synchronize=lambda _: events.append(("device-sync",)),
             nvtx=SimpleNamespace(range=nvtx_range, mark=lambda name: events.append(("mark", name)))))
@@ -638,6 +646,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   down_gather_table_publish_ready=True, return_token_results=native_returns,
                                   intra_node_combine=native_returns, inter_node_combine=inter_combine,
                                   inter_node_combine_per_group=combine_per_group,
+                                  overlap_save_for_backward=overlap_save,
                                   rdma_return_token_results=inter_combine and world_size > 8,
                                   trace_return_tail=trace_return_tail, prebind_combine_output=prebind_combine_output,
                                   return_token_timeout=2, down_output_reset=down_output_reset,
@@ -720,8 +729,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     stack.enter_context(patch.dict(sys.modules, {"meon.score_gradients": SimpleNamespace(
                         packed_score_slots=Mock(return_value=(0, 0)), scatter_score_gradients=Mock(),
                         launch_score_gradients=launch_scores)}))
-                def save_forward(stream, down, *, validate):
+                def save_forward(stream, down, *, validate, enqueue_iteration=None):
                     test.assertIs(threading.current_thread(), main_thread)
+                    if enqueue_iteration is not None:
+                        test.assertIs(current_stream(0), stream)
+                        test.assertEqual(enqueue_iteration, epoch_installed)
+                        test.assertFalse(validate)
+                        events.append(("enqueue-save", enqueue_iteration))
                     events.append(("save", epoch_installed))
                     if epoch_installed in saving:
                         saving[epoch_installed].set()
@@ -803,6 +817,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                         events.append(("inter-gpu-finished",))
                     inter.run.side_effect = run_inter
                     if combine_per_group:
+                        def wait_save(done):
+                            self.assertIs(done, compute_done)
+                            self.assertEqual(done.epoch, epoch_installed)
+                            events.append(("inter-wait-save", done.epoch))
+                        inter.stream.wait_event.side_effect = wait_save
+
                         def enqueue(*, local_finished, output, scores=None):
                             self.assertIs(local_finished, intra.finished)
                             if scores is not None:
@@ -2115,6 +2135,39 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
         self.run_forward_session(scenario, backward=True, caller_allocated_outputs=True, native=False)
 
+    def test_save_after_down_orders_final_combine_on_each_saved_generation(self):
+        def scenario(ep, forward, events):
+            contexts = []
+            for epoch, rows in enumerate((2, 0, 1)):
+                save = epoch != skip
+                output, ctx = forward(epoch, save_for_backward=save)
+                if save:
+                    contexts.append(ctx)
+                early = save and not check and enabled
+                self.assertEqual(events.count(("save", epoch)), int(save))
+                self.assertEqual(events.count(("inter-wait-save", epoch)), int(early))
+                self.assertEqual(events.count(("enqueue-save", epoch)), int(early))
+                if early:
+                    order = [("down", rows), ("arm-maps", epoch), ("combine", rows),
+                             ("enqueue-save", epoch), ("compute-record", epoch),
+                             ("inter-wait-save", epoch), ("inter-enqueue", epoch),
+                             ("enqueue-reset", rows), ("join-reset", rows), ("returned", epoch)]
+                    self.assertEqual(sorted(order, key=events.index), order)
+                elif save:
+                    self.assertLess(events.index(("inter-enqueue", epoch)), events.index(("save", epoch)))
+            for ctx in reversed(contexts):
+                ep.backward_pass(output, ctx)
+            ep.close()
+
+        for defer, skip, enabled, check in (
+                (True, None, True, None), (False, 1, True, None), (True, 0, True, None),
+                (True, None, False, None), (True, None, True, "check_inter_node_combine")):
+            with self.subTest(defer=defer, skip=skip, enabled=enabled, check=check):
+                _, log = self.run_forward_session(scenario, backward=True, defer=defer, overlap_save=enabled,
+                                                  worker_check=check)
+                mode = "after_join" if check else "after_down" if enabled else "after_reset"
+                self.assertIn(f"meon forward_save={mode}", log)
+
     def test_deferred_training_returns_ready_tensors_and_joins_before_next_call(self):
         # Hold both transport and the actual native barriers across API returns.
         # The final saved forward exhausts the forward budget but still has B2/B1/B0.
@@ -2154,7 +2207,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertEqual(events.count(("save", i)), 1)
                 self.assertNotIn(("release-forward", i), events)
                 self.assertTrue((ctx.saved_h == i + 1).all())
-                self.assertLess(events.index(("join-reset", (2, 0, 1)[i])), events.index(("save", i)))
+                self.assertLess(events.index(("enqueue-save", i)), events.index(("join-reset", (2, 0, 1)[i])))
                 outputs.append(output)
                 contexts.append(ctx)
 
@@ -2185,7 +2238,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             ep.close()
 
         try:
-            self.run_forward_session(scenario, backward=True, on_phase=hold, trace_up_launch=True)
+            self.run_forward_session(scenario, backward=True, on_phase=hold, trace_up_launch=True, overlap_save=True)
         finally:
             for _, release in gates.values():
                 release.set()
@@ -2262,11 +2315,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertIsNone(ep._engine)
                 self.assertIn(("close", False), events)
 
-            with self.subTest(failure=failure, report=report):
-                self.run_forward_session(scenario, backward=True, on_phase=fail)
+            for overlap in (False, True):
+                with self.subTest(failure=failure, report=report, overlap=overlap):
+                    self.run_forward_session(scenario, backward=True, on_phase=fail, overlap_save=overlap)
 
     def test_deferred_training_failed_receive_unblocks_clear_and_skips_completion(self):
-        for direction, caller in itertools.product(("forward", "backward"), (False, True)):
+        for direction, caller, overlap in itertools.product(("forward", "backward"), (False, True), (False, True)):
             aborted = threading.Event()
             waiting_backward = False
 
@@ -2290,15 +2344,16 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     else:
                         ep.backward_pass(output, ctx, out=ep._allocate_gradients() if caller else None)
                 if direction == "forward":
-                    self.assertNotIn(("save", 0), events)
+                    self.assertEqual(("save", 0) in events, overlap)
+                    self.assertNotIn(("returned", 0), events)
                     self.assertNotIn(("saved-forward-done", 0), events)
                 self.assertNotIn(("iteration-done", 0), events)
                 self.assertLess(events.index(("abort-combines",)), events.index(("drain-reset",)))
                 self.assertIsNone(ep._engine)
 
-            with self.subTest(direction=direction, caller=caller):
+            with self.subTest(direction=direction, caller=caller, overlap=overlap):
                 self.run_forward_session(scenario, backward=True, on_phase=fail, wait_clear=wait_clear,
-                                         abort_event=aborted, caller_allocated_outputs=caller)
+                                         abort_event=aborted, caller_allocated_outputs=caller, overlap_save=overlap)
 
     def test_deferred_training_interrupted_capture_releases_the_coordinator(self):
         def interrupt(name, epoch):
@@ -2313,7 +2368,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             self.assertLess(events.index(("inter-finish", 0)), events.index(("shutdown",)))
             self.assertIn(("close", False), events)
 
-        self.run_forward_session(scenario, backward=True, on_phase=interrupt)
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                self.run_forward_session(scenario, backward=True, on_phase=interrupt, overlap_save=overlap)
 
     def test_training_default_and_worker_checks_join_both_phases_inline(self):
         def scenario(ep, forward, events):

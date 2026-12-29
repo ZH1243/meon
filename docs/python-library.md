@@ -17,7 +17,9 @@ cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared -j4
 python -m pip install -e .
 ```
 
-The API loads `librdma_cpu_proxy.so` and its sibling `librouter_metadata_exchange2.so` from the build directory. To use environment-local shared libraries, run `cmake --install "$RDMA_PROXY_BUILD_DIR" --prefix "$CONDA_PREFIX"` and unset `RDMA_PROXY_BUILD_DIR`. The default lookup checks the active environment's `lib` and `lib64` directories, then the checkout's `build-hopper`. Pass `library="/absolute/path/to/librdma_cpu_proxy.so"` to select a specific installation. For two nodes, export the same NIC map, CUDA map, GID, RDMA port and peer address that work with the benchmark. The exchange backend requires CUDA device ID equal to the local rank. [Hopper environment and fabric setup](development.md#hopper-h100-quick-start)
+The API loads `librdma_cpu_proxy.so` and its sibling `librouter_metadata_exchange2.so` from the build directory. To use environment-local shared libraries, run `cmake --install "$RDMA_PROXY_BUILD_DIR" --prefix "$CONDA_PREFIX"` and unset `RDMA_PROXY_BUILD_DIR`. The default lookup checks the active environment's `lib` and `lib64` directories, then the checkout's `build-hopper`. Pass `library="/absolute/path/to/librdma_cpu_proxy.so"` to select a specific installation.
+
+For two nodes, set the peer address, RDMA port and GID for each host. To [select one active NIC per GPU automatically](features.md#automatic-device-maps), run `unset CUDA_DEVICE_MAP RDMA_DEVICE_MAP` on both hosts before torchrun. The default CUDA ordinals 0–7 match local ranks as required by the exchange backend. `initialize_proxy` passes the selected NICs to the native proxy without modifying the environment. [Hopper environment and fabric setup](development.md#hopper-h100-quick-start)
 
 ## Single-node H800
 

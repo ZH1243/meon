@@ -23,6 +23,7 @@ except ImportError:
     torch = None
 
 
+@patch.dict(os.environ, RDMA_DEVICE_MAP="nic0,nic1,nic2,nic3,nic4,nic5,nic6,nic7")
 class ConfigurationTests(unittest.TestCase):
     def test_persistent_profile_budget_and_statistics_options(self):
         env = dict(RANK="0", LOCAL_RANK="0", GROUP_RANK="0", LOCAL_WORLD_SIZE="8", WORLD_SIZE="16")

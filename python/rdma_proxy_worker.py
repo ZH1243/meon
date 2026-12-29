@@ -1889,6 +1889,17 @@ def comma_separated_values(name: str, value: str, expected_count: int) -> list[s
     return values
 
 
+def local_rdma_devices(device_map, local_world_size, local_rank):
+    if device_map is None:
+        return [""]
+    entries = comma_separated_values("--rdma-device-map", device_map, local_world_size)
+    pairs = [[name.strip() for name in entry.split("+")] for entry in entries]
+    for pair in pairs:
+        if len(pair) not in (1, 2) or not all(pair) or len(set(pair)) != len(pair):
+            raise RuntimeError("--rdma-device-map requires one device or two distinct devices joined by '+' per GPU")
+    return pairs[local_rank]
+
+
 def build_proxy_argv(
     args: argparse.Namespace,
     proxy_args: list[str],
@@ -1919,24 +1930,23 @@ def build_proxy_argv(
     if node_rank < 0 or node_rank >= num_nodes:
         raise RuntimeError(f"derived node rank {node_rank} is outside [0, {num_nodes})")
 
-    cuda_devices = comma_separated_values(
-        "--cuda-device-map", args.cuda_device_map, local_world_size
-    )
-    rdma_devices = comma_separated_values(
-        "--rdma-device-map", args.rdma_device_map, local_world_size
-    )
-    # Commas separate GPUs; '+' separates the two devices owned by one GPU.
-    device_pairs = [[name.strip() for name in entry.split("+")] for entry in rdma_devices]
-    for pair in device_pairs:
-        if len(pair) not in (1, 2) or any(not name.strip() for name in pair) or len(set(pair)) != len(pair):
-            raise RuntimeError("--rdma-device-map requires one device or two distinct devices joined by '+' per GPU")
-    local_devices = device_pairs[local_rank]
-    try:
-        cuda_device_id = int(cuda_devices[local_rank])
-    except ValueError as error:
-        raise RuntimeError(
-            f"CUDA device map entry {cuda_devices[local_rank]!r} is not an integer"
-        ) from error
+    if args.cuda_device_map is None:
+        args.cuda_device_map = ",".join(map(str, range(local_world_size)))
+    cuda_devices = []
+    for entry in comma_separated_values("--cuda-device-map", args.cuda_device_map, local_world_size):
+        try:
+            cuda_devices.append(int(entry))
+        except ValueError as error:
+            raise RuntimeError(f"CUDA device map entry {entry!r} is not an integer") from error
+    cuda_device_id = cuda_devices[local_rank]
+    if num_nodes > 1 and args.rdma_device_map is None:
+        from rdma_device_map import discover_rdma_map
+
+        args.rdma_device_map, paths = discover_rdma_map(cuda_devices, proxy_args)
+        if local_rank == 0:
+            print(f"meon auto device map node={node_rank} CUDA_DEVICE_MAP={args.cuda_device_map} "
+                  f"RDMA_DEVICE_MAP={args.rdma_device_map} paths={paths}", flush=True)
+    local_devices = local_rdma_devices(args.rdma_device_map, local_world_size, local_rank)
 
     listen_port = args.listen_port_base + local_rank
     if listen_port < 1 or listen_port > 65535:
@@ -2019,7 +2029,7 @@ def build_proxy_argv(
         "node_rank": node_rank,
         "local_rank": local_rank,
         "cuda_device_id": cuda_device_id,
-        "rdma_device_name": rdma_devices[local_rank],
+        "rdma_device_name": "+".join(local_devices),
         "listen_port": listen_port,
         "world_size": world_size,
         "num_nodes": num_nodes,
@@ -3792,9 +3802,11 @@ def worker_parser(parser_class=argparse.ArgumentParser):
         allow_abbrev=False,
     )
     parser.add_argument("--library", type=Path, required=True)
-    parser.add_argument("--cuda-device-map", required=True)
-    parser.add_argument("--rdma-device-map", required=True,
-                        help="comma-separated GPU entries; use deviceA+deviceB for two devices per GPU")
+    parser.add_argument("--cuda-device-map", default=os.environ.get("CUDA_DEVICE_MAP") or None,
+                        help="comma-separated CUDA ordinals (default: CUDA_DEVICE_MAP or local rank order)")
+    parser.add_argument("--rdma-device-map", default=os.environ.get("RDMA_DEVICE_MAP") or None,
+                        help="comma-separated NICs (default: RDMA_DEVICE_MAP or automatic multi-node selection); "
+                             "use deviceA+deviceB for two devices per GPU")
     parser.add_argument("--listen-port-base", type=int, default=18515)
     parser.add_argument("--local-rank", "--local_rank", dest="launcher_local_rank", type=int)
     parser.add_argument("--num_forward_calls", "--num_iterations", type=int, metavar="N",

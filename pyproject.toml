@@ -13,7 +13,7 @@ dependencies = ["torch"]
 packages = ["meon"]
 package-dir = {"" = "python"}
 py-modules = [
-    "rdma_proxy_worker", "benchmark_metadata_backend", "backward_activation", "backward_input",
+    "rdma_proxy_worker", "rdma_device_map", "benchmark_metadata_backend", "backward_activation", "backward_input",
     "backward_weights", "down_wave_schedule", "empty_down", "inter_node_combine", "intra_node_combine",
     "intra_node_combine_kernel", "projection_validation", "rdma_network_return", "rdma_return_exchange",
     "return_maps", "up_launch_timing", "benchmark_ready_up_gemm",

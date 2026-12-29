@@ -85,7 +85,7 @@ Check that each launcher exits successfully and every worker reports `Projection
 
 ## Hopper H100 quick start
 
-Activate the Hopper Conda environment on each participating host and start in the meon checkout. This example uses CUDA 12.9 with matching CUDA-enabled PyTorch and the external QuACK checkout alongside meon. The map assigns one bonded NIC to each of eight GPUs in the order used by the shipped Hopper launchers. Check the local names with `nvidia-smi topo -m` and `ibv_devinfo`, and adjust the map, port and GID for that host if needed.
+Activate the Hopper Conda environment on each participating host and start in the meon checkout. This example uses CUDA 12.9 with matching CUDA-enabled PyTorch and the external QuACK checkout alongside meon. For two nodes the worker [automatically selects one active NIC per GPU](features.md#automatic-device-maps). Check the port and GID on each host with `ibv_devinfo`. To use an explicit mapping instead, replace the `unset` line with the local overrides.
 
 ```bash
 export PROXY_ROOT="$PWD"
@@ -95,8 +95,7 @@ export PATH="$CONDA_PREFIX/bin:$CUDA_HOME/bin:$PATH"
 export QUACK_CACHE_DIR="$CONDA_PREFIX/var/cache/quack"  # optional
 export RDMA_PROXY_BUILD_DIR="$PROXY_ROOT/build-hopper"
 export RDMA_PROXY_GEMM_ARCH=hopper
-export CUDA_DEVICE_MAP="0,1,2,3,4,5,6,7"
-export RDMA_DEVICE_MAP="mlx5_bond_1,mlx5_bond_4,mlx5_bond_3,mlx5_bond_2,mlx5_bond_7,mlx5_bond_6,mlx5_bond_8,mlx5_bond_5"
+unset CUDA_DEVICE_MAP RDMA_DEVICE_MAP
 export RDMA_GID_INDEX=3
 export RDMA_PORT=1
 ```
@@ -116,6 +115,28 @@ cmake --build "$RDMA_PROXY_BUILD_DIR" -j4
 ```bash
 MASTER_ADDR=127.0.0.1 bash scripts/run_single_node_torchrun.sh \
   --num_tokens=1024 --num_iterations=3 --check-projections
+```
+
+### Checking automatic device maps
+
+On each host, update the Python installation and use the normal [two-node settings](python-library.md#run-the-example-on-both-nodes) for `NODE_RANK`, `MASTER_ADDR`, `PEER_HOST`, port and GID. No native rebuild is needed just for discovery. Run concurrently on both hosts:
+
+```bash
+python -m pip install -e .
+unset CUDA_DEVICE_MAP RDMA_DEVICE_MAP
+torchrun --nnodes=2 --nproc_per_node=8 --node_rank="${NODE_RANK:?}" \
+  --master_addr="${MASTER_ADDR:?}" --master_port="${MASTER_PORT:-29500}" \
+  examples/run_forward4.py --forward-sleep-ms=2.0
+```
+
+Compare each host's `meon auto device map` line with `nvidia-smi topo -m` and `rdma link show`. The host regression replays an eight-GPU, 26-NIC topology and checks all 16 native metadata configurations. With CUDA ordinals in PCI order it selected `mlx5_bond_` suffixes `1,2,4,3,8,7,5,6` on both nodes, all `PIX`. Host checks used macOS 15.6.1 arm64, Python 3.9.12, CPU PyTorch 1.13.1 and a Debug mock build without CUDA or verbs. Live GPU discovery and the two-node forward run remain hardware checks.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -p test_device_map.py -v
+OMP_NUM_THREADS=1 MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
 ```
 
 ### Weighted single-node test on Hopper
@@ -1971,16 +1992,12 @@ Look for execution of `CompositionCudaTests` and the opt-in combine tests. These
 
 ## One node, then two nodes — transfer and complete pipeline
 
-Use eight peer-accessible GPUs for the shipped profiles. Set site overrides in the remote shell. Inspect `nvidia-smi topo -m` and `ibv_devinfo` to select the NIC entry for each CUDA index, the port and the GID. `RDMA_DEVICE_MAP` accepts one device or `nicA+nicB` at each position. The Hopper launcher can supply the original single-NIC map. On Blackwell provide the actual NIC entries explicitly. Each pair of peer NICs must have fabric connectivity. Set site-specific SM counts/geometry through `site_options` below when the profile exceeds the device budget.
+Use eight peer-accessible GPUs for the shipped profiles. Set site overrides in the remote shell. Inspect `nvidia-smi topo -m`, `rdma link show` and `ibv_devinfo` to check the selected NICs, port and GID. Leave `RDMA_DEVICE_MAP` unset for one NIC per GPU, or specify one device or `nicA+nicB` at each position. The dual-NIC Blackwell example requires explicit pairs. Each pair of peer NICs must have fabric connectivity. Set site-specific SM counts/geometry through `site_options` below when the profile exceeds the device budget.
 
 ```bash
 nvidia-smi topo -m
+rdma link show
 ibv_devinfo
-export CUDA_DEVICE_MAP="${CUDA_DEVICE_MAP:-0,1,2,3,4,5,6,7}"
-if [[ "$arch" = 100 ]]; then
-  : "${RDMA_DEVICE_MAP:?supply one NIC entry per local GPU in CUDA map order}"
-fi
-export RDMA_DEVICE_MAP="${RDMA_DEVICE_MAP:-mlx5_bond_1,mlx5_bond_4,mlx5_bond_3,mlx5_bond_2,mlx5_bond_7,mlx5_bond_6,mlx5_bond_8,mlx5_bond_5}"
 export RDMA_PORT="${RDMA_PORT:-1}"
 export RDMA_GID_INDEX="${RDMA_GID_INDEX:?set the valid local GID index, or -1 for no global addressing}"
 site_options=()

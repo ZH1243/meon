@@ -88,9 +88,6 @@ def resolve_config(config, overrides, *, enable_backward=True, base_args_file=No
     argv = [
         "--config", os.environ.get("RDMA_PROXY_CONFIG", str(data / default_config)),
         f"--library={library}",
-        "--cuda-device-map=" + os.environ.get("CUDA_DEVICE_MAP", "0,1,2,3,4,5,6,7"),
-        "--rdma-device-map=" + os.environ.get("RDMA_DEVICE_MAP", ",".join(
-            f"mlx5_bond_{i}" for i in (1, 4, 3, 2, 7, 6, 8, 5))),
         *profiles,
         "--gemm-arch=" + os.environ.get("RDMA_PROXY_GEMM_ARCH", "hopper"),
     ]

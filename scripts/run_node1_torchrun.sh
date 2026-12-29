@@ -14,8 +14,6 @@ source "${script_dir}/torchrun_common.sh"
     --max_restarts=0 \
     "${project_dir}/python/rdma_proxy_worker.py" \
     --library="${build_dir}/librdma_cpu_proxy.so" \
-    --cuda-device-map="${cuda_device_map}" \
-    --rdma-device-map="${rdma_device_map}" \
     --listen-port-base=18515 \
     --config "${RDMA_PROXY_CONFIG:-${project_dir}/config/node1_config.json}" \
     --node_rank=1 \

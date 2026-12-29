@@ -23,7 +23,6 @@ if [[ -n "${RDMA_GID_INDEX:-}" ]]; then site_args+=("--gid_index=${RDMA_GID_INDE
 if [[ -n "${RDMA_PORT:-}" ]]; then site_args+=("--rdma_port=${RDMA_PORT}"); fi
 
 # One node: local staging and NVLink forwarding only (eight GPUs by default).
-# NIC initialization is still required; RDMA_DEVICE_MAP selects the local NICs.
 # Extra arguments override the defaults below.
 
 "${torchrun_bin}" \

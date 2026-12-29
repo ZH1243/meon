@@ -45,7 +45,7 @@ bash ./scripts/run_single_node_torchrun.sh --communication-only
 ```
 
 This exercises local staging and NVLink forwarding without inter-node RDMA
-traffic. The current native library still initializes the configured RDMA NIC.
+traffic. The native library skips NIC setup without peers.
 
 This worker option overrides the scripts' GEMM, down-projection, result-return,
 combine, and associated check/trace options regardless of argument order. It
@@ -57,7 +57,8 @@ imported in this mode; CUDA-enabled PyTorch still owns the proxy buffers.
 Unknown options and invalid argument types/choices remain errors.
 
 No shell-script or JSON edits are needed to select this mode. Append `--dry-run`
-to inspect the effective native arguments without loading CUDA or the library.
+to inspect the effective native arguments without loading the native library.
+For a multi-node dry run without CUDA, supply an explicit `RDMA_DEVICE_MAP`.
 The option itself requires only the updated Python worker, not a native rebuild.
 Moving to another GPU platform still requires compatible native device code,
 CUDA/PyTorch, GPU-memory RDMA registration, peer access, and correct node/NIC maps.
@@ -100,8 +101,8 @@ and the Blackwell worker path; `auto` (the default) and `hopper` retain the
 `build-hopper` library default. `RDMA_PROXY_BUILD_DIR` overrides that directory.
 It accepts `RDMA_GID_INDEX`, `RDMA_PORT`, and `RDMA_PROXY_CONFIG` as well. Use a
 single-node JSON with no peers when overriding the config. Rendezvous defaults
-to `127.0.0.1`; no `PEER_HOST` is required or forwarded. NIC initialization is
-still required even though the run uses only local staging and NVLink.
+to `127.0.0.1`; no `PEER_HOST` is required or forwarded. Single-node runs do
+not probe or open NICs.
 
 For example, on an eight-GPU B300 node using the following NIC names:
 
@@ -1380,13 +1381,14 @@ scripts/run_node0_torchrun.sh
 scripts/run_node1_torchrun.sh
 ```
 
-The default scripts retain the original deployment's eight-GPU CUDA/NIC map
-and rendezvous address. Set `CUDA_DEVICE_MAP`, `RDMA_DEVICE_MAP`, `MASTER_ADDR`,
-`PEER_HOST`, and `RDMA_GID_INDEX` for another deployment. The number of processes
-is inferred from the CUDA map (or overridden by `NPROC_PER_NODE`). `PEER_HOST`
+The default scripts retain the original deployment's rendezvous address.
+Set `MASTER_ADDR`, `PEER_HOST` and `RDMA_GID_INDEX` for another deployment.
+The worker [selects local devices automatically](features.md#automatic-device-maps)
+unless overridden by `CUDA_DEVICE_MAP` and `RDMA_DEVICE_MAP`. The number of processes
+defaults to the CUDA map length or eight (overridden by `NPROC_PER_NODE`). `PEER_HOST`
 overrides the single peer in each node's JSON; `MASTER_ADDR` alone does not.
 `RDMA_PROXY_CONFIG` selects an alternate JSON, and `RDMA_PORT` selects a NIC port.
-For Blackwell, use the explicit environment and staged commands below.
+For dual-NIC Blackwell runs, use the explicit environment and staged commands below.
 
 Set `RDMA_PROXY_BUILD_DIR` if the shared library is in a build directory other
 than `build-hopper`, or `TORCHRUN_BIN` to select a different

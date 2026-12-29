@@ -188,7 +188,8 @@ class DelayedBackwardTests(unittest.TestCase):
         from meon import session
         import run_meon2
 
-        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8",
+                   RDMA_DEVICE_MAP="nic0,nic1,nic2,nic3,nic4,nic5,nic6,nic7")
         cases = (
             ([], (3, 1.5, 1.5)),
             (["--reserve-saved-forward-slots=2", "--saved-for-backward-slot-capacity-factor=0.75",
@@ -915,7 +916,8 @@ class SavedBufferTests(unittest.TestCase):
                     with call.saved.replay(self.down) as down:
                         result = self.backward(call, down)
 
-        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8",
+                   RDMA_DEVICE_MAP="nic0,nic1,nic2,nic3,nic4,nic5,nic6,nic7")
         with patch.dict(os.environ, env), \
                 patch.object(session.worker, "import_torch_for_proxy", return_value=torch), \
                 patch.object(session.worker, "load_proxy_library", return_value=native), \

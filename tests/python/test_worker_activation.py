@@ -48,13 +48,15 @@ class CommunicationOnlyCliTests(unittest.TestCase):
         # An empty optional site-argument array fails under macOS Bash 3 + nounset.
         env = {key: value for key, value in os.environ.items()
                if key not in ("PEER_HOST", "MASTER_ADDR", "CUDA_DEVICE_MAP", "RDMA_DEVICE_MAP",
-                              "RDMA_GID_INDEX", "RDMA_PORT", "RDMA_PROXY_BUILD_DIR")}
+                              "RDMA_GID_INDEX", "RDMA_PORT", "RDMA_PROXY_BUILD_DIR", "NPROC_PER_NODE")}
         env.update(TORCHRUN_BIN="echo", RDMA_PROXY_GEMM_ARCH="auto")
         for node in (0, 1):
             result = subprocess.run(["bash", str(SCRIPTS / f"run_node{node}_torchrun.sh")],
                                     env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             options = shlex.split(result.stdout)
+            self.assertIn("--nproc_per_node=8", options)
+            self.assertFalse(any(arg.startswith(("--cuda-device-map", "--rdma-device-map")) for arg in options))
             self.assertIn("--gemm-arch=auto", options)
             self.assertIn("--router_benchmark_early_forward_rdma_enabled=true", options)
             self.assertIn(f"--library={ROOT}/build-hopper/librdma_cpu_proxy.so", options)

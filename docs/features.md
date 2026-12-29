@@ -9,7 +9,7 @@ The native loader reads JSON and then applies CLI overrides. The launch scripts 
 | Setting | Single-node launcher | Two-node launchers |
 | --- | --- | --- |
 | Ranks and payload | 8 local by default, 20,480 tokens × 4,096 BF16 elements per source, 5 iterations | Same on each node |
-| Router and network | 128 experts, top-8, seed 1234, 32 tokens/chunk, 8 QPs/peer. Staging and NVLink only. NIC initialization still runs. | Same routing, chunk and QP settings, RDMA between matching local ranks |
+| Router and network | 128 experts, top-8, seed 1234, 32 tokens/chunk, 8 QPs/peer. Staging and NVLink only, no NIC required. | Same routing, chunk and QP settings, RDMA between matching local ranks |
 | Prepared forwarding | Sequential peers, local/RDMA overlap, 64 chunks per prepared batch, queue depth 16, submit/epilogue with atomic ring and prepared local staging, stream synchronization | Same |
 | Forward batch-start synchronization | Enabled | Enabled on node 0, disabled on node 1 |
 | Up | SwiGLU, MMA 128 × 128, cluster M 2, swizzle 8, output width 2,048 | Same geometry, output width 512 |
@@ -32,9 +32,17 @@ The first command lists Python worker options. The launcher previews show the ar
 | `RDMA_PROXY_GEMM_ARCH`, `RDMA_PROXY_BUILD_DIR` | `auto` and `hopper` select `build-hopper/`; `blackwell` selects `build-blackwell/`. The directory override selects a specific build in either case. Only the device can resolve `auto` geometry. |
 | `RDMA_PROXY_CONFIG`, `TORCHRUN_BIN` | Override the profile's `config/{single_node,node0,node1}_config.json` and torchrun executable. Single-node requires a configuration with no peers. |
 | `MASTER_ADDR`, `MASTER_PORT`, `PEER_HOST` | Rendezvous defaults to loopback on a single node and the checked-in Hopper node-0 address on two nodes. Port defaults to 29500. Two-node `PEER_HOST` overrides the peer's proxy address. Single-node does not use it. |
-| `CUDA_DEVICE_MAP`, `RDMA_DEVICE_MAP`, `NPROC_PER_NODE` | Ordered, comma-separated lists. Defaults are CUDA indices 0–7 and the Hopper bonded NIC map in the launchers. Local process count defaults to CUDA map length. Both maps must match local world size. |
-| `RDMA_GID_INDEX`, `RDMA_PORT` | Override the local fabric GID/port from JSON. A GID of −1 disables global addressing. Two-node Blackwell profiles require explicit rendezvous address, peer host, both maps and GID. |
+| `CUDA_DEVICE_MAP`, `RDMA_DEVICE_MAP`, `NPROC_PER_NODE` | Lists in local rank order, one entry per process. Default: CUDA ordinal = local rank and [automatic NIC selection](#automatic-device-maps) on multiple nodes. The launchers default to the CUDA map length or eight processes. |
+| `RDMA_GID_INDEX`, `RDMA_PORT` | Override the local fabric GID/port from JSON. A GID of −1 disables global addressing. Two-node Blackwell launchers require explicit rendezvous address, peer host and GID. |
 | `QUACK_ROOT` | Full communication-overlap checkout. Default is `quack_for_communication_overlap/` alongside this repository. `--quack-root` takes precedence. |
+
+## Automatic device maps
+
+For one NIC per GPU, leave both maps unset on each host. The Python API and torchrun worker resolve them at startup, before opening peers. Each map can be overridden independently. Worker arguments override the environment. An explicit RDMA map bypasses discovery, including for `nicA+nicB` pairs. Single-node runs skip discovery.
+
+On multiple nodes, the worker matches CUDA device UUIDs to `nvidia-smi --query-gpu=index,uuid --format=csv,noheader` so a reordered CUDA view still selects the correct rows in `nvidia-smi topo -m`. It uses the NIC legend and `rdma link show` to consider only active devices on the configured port. For up to eight ranks it assigns distinct NICs across the whole node, minimizing the worst path first (`PIX`, `PXB`, `PHB`, `NODE`, `SYS` from nearest to farthest), then breaking ties by device name. Local rank zero prints both maps and the selected paths. [Selection code](../python/rdma_device_map.py)
+
+Discovery needs CUDA-enabled PyTorch with GPU UUIDs, `nvidia-smi` and `rdma`, even for a multi-node worker `--dry-run`. If discovery cannot form a complete map, set `RDMA_DEVICE_MAP` explicitly. PCIe distance does not verify fabric connectivity, GIDs or bandwidth. Use explicit maps for dual-NIC operation and when network rails constrain which NICs can communicate.
 
 ## Worker CLI
 
@@ -42,7 +50,7 @@ All stage, check and trace switches below default to off for a direct invocation
 
 | Option | Behavior and dependencies |
 | --- | --- |
-| `--library`, `--cuda-device-map`, `--rdma-device-map` | All required. A comma entry `nicA+nicB` uses independent registrations for the same buffers and splits an even total QP count between devices. Remote endpoints must match device count, fabric pairing and total QPs. |
+| `--library`, `--cuda-device-map`, `--rdma-device-map` | Only `--library` is required. A comma entry `nicA+nicB` uses independent registrations for the same buffers and splits an even total QP count between devices. Remote endpoints must match device count, fabric pairing and total QPs. |
 | `--listen-port-base`, `--local-rank` / `--local_rank` | Listen port = base (18515) + logical local rank. Explicit rank must match `LOCAL_RANK`. Requires torchrun's `LOCAL_WORLD_SIZE`, `WORLD_SIZE`, `RANK`. `GROUP_RANK` supplies the node rank when set. |
 | `--quack-root`, `--dry-run`, `--communication-only` | Dry run resolves rank/map settings without native initialization. Communication-only overrides projection, return, combine and related check flags in any argument order. Routing, staging and forwarding use their configured settings. |
 | `--concurrent-kernel`, `--num-experts` / `--num_experts` | Start the readiness-gated up GEMM with each proxy iteration. Supply an expert count divisible by total GPUs and a finite, positive iteration count. The worker enables local staging and forwarded computation inputs. |

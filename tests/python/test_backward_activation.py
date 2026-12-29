@@ -683,6 +683,28 @@ class BackwardActivationTests(unittest.TestCase):
 @unittest.skipUnless(torch is not None and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
                      "requires Hopper")
 class HopperBackwardTests(unittest.TestCase):
+    def test_packed_gather_reuses_grid_across_live_prefixes_and_outputs(self):
+        from benchmark_metadata_backend import load_metadata_cute
+
+        module = load_metadata_cute()
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            for width, ctas in ((136, 2), (7168, 124)):
+                # Use arbitrary BF16 bit patterns, including NaNs, and repeated pool rows.
+                source = torch.randint(-32768, 32768, (127, width), dtype=torch.int16, device="cuda").view(torch.bfloat16)
+                indices = torch.empty(1025, dtype=torch.int32, device="cuda")
+                gather = module.compile_packed_gather(source, indices, ctas, stream)
+                for rows in (1, 1025, 0, 33, 7):
+                    indices.fill_(-1)
+                    indices[:rows].random_(0, len(source))
+                    out = source.new_full((rows + 1, width), 17)
+                    gather(source, indices[:rows], out[:rows])
+                    expected = source.index_select(0, indices[:rows])
+                    self.assertTrue(torch.equal(out[:rows].view(torch.int16), expected.view(torch.int16)))
+                    self.assertTrue((out[rows] == 17).all().item())
+                with self.assertRaisesRegex(ValueError, "storage"):
+                    gather(source, indices[1:2], out[:1])
+
     def test_input_gradient_scatter_add_and_wave_publication(self):
         root = Path(os.environ.get("QUACK_ROOT", Path(__file__).resolve().parents[3] / "quack_for_communication_overlap"))
         sys.path.insert(0, str(root))

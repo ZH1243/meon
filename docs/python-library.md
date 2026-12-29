@@ -366,9 +366,11 @@ With the default admission protocol, GPU input staging automatically overlaps na
 
 `ep.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward=True)` returns `(output, ctx)` after combine and activation capture. The module-level `forward_pass(ep, ...)` accepts the same flag. Each saved forward owns its live packed input rows, preactivations and route, and retains the weight buffers used by its projections. Keep each layer's parameters unchanged until its backward finishes. `ep.backward_pass(grad_output, ctx)` consumes that context once and returns `(dx, dw1, dw2, dscores)`. The session can hold multiple contexts at once. On every rank, select the context from the same forward call. Explicit and autograd calls use the same transport and compute paths.
 
-The H800 profile enables `--overlap-save-for-backward`. The compute stream gathers X and saves metadata after down GEMM while the intra-node combine and returns can continue. Final combine waits for both the save and the local reduction. The worker uses the existing PyTorch gather with the same combine CTA budget. The saved context and output are ready at the local clear event. [Deferring completion](#deferring-forward-and-backward-completion) allows the call to return there while the coordinator finishes transport and retirement.
+The H800 profile enables `--overlap-save-for-backward`. The compute stream gathers X and saves metadata after down GEMM while the intra-node combine and returns can continue. Final combine waits for both the save and the local reduction. The saved context and output are ready at the local clear event. [Deferring completion](#deferring-forward-and-backward-completion) allows the call to return there while the coordinator finishes transport and retirement.
 
-Use `--no-overlap-save-for-backward` or `initialize_proxy(overlap_save_for_backward=False)` to restore capture after the clear. Early capture requires per-group inter-node combine, end-of-iteration reset, native return maps, packed score codes and worker result checks off. The example's `--check` compares returned tensors and can exercise the overlap. Worker checks and older libraries keep their existing capture order. [Two-node checks and profiling](#check-saved-forward-overlap-on-h800)
+The overlapped X gather uses a fixed grid of eight-warp CTAs. By default `--save-gather-ctas` follows `--down-sm-count` (124 with eight local combine CTAs on a 132-SM H800). A smaller positive value reduces the grid. CUDA decides which SMs execute the blocks. Set `--save-gather-ctas=0` or `initialize_proxy(save_gather_ctas=0)` to compare with PyTorch. Both paths warm up before the first route.
+
+Use `--no-overlap-save-for-backward` or `initialize_proxy(overlap_save_for_backward=False)` to restore capture after the clear. Early capture requires per-group inter-node combine, end-of-iteration reset, at least one reserved saved-forward slot, native return maps, packed score codes and worker result checks off. The example's `--check` compares returned tensors and can exercise the overlap. Worker checks and older libraries keep their existing capture order. [Two-node checks and profiling](#check-saved-forward-overlap-on-h800)
 
 Pass `save_for_backward=False` on all ranks to receive `(output, None)`. This call skips the packed-X gather, the H store and the context snapshot. It can run while previous layers have outstanding contexts. Outputs, copied activations and returned gradients belong to the caller and survive later calls and teardown. Submit tensors ready on the caller's current CUDA stream. The API waits for the GPU work producing the returned tensors before returning.
 
@@ -863,27 +865,59 @@ To exercise different initial capacities, run this command in the same shells on
 
 ### Check saved-forward overlap on H800
 
-Run this comparison on both hosts with the same fabric environment as above. The checked calls compare outputs and gradients against dense autograd. The unchecked captures isolate the schedule change. For the epoch-receiver variant, add `--epoch-receivers` to both modes on both hosts and use fresh report names.
+Update the Python package and its installed `metadata/metadata_cute.py` together on both hosts. The change requires no native ABI or QuACK update. First check the packed gather and shared row-copy loop on one Hopper GPU.
+
+```bash
+PYTHONPATH=tests/python python3 -m unittest -v \
+    test_backward_activation.HopperBackwardTests.test_packed_gather_reuses_grid_across_live_prefixes_and_outputs
+python3 metadata/benchmark_metadata_cute.py --workload staging --warmup 1 --iters 2 --check-suite
+```
+
+Run this comparison on both hosts with the same fabric environment as above. The checked calls compare outputs and gradients against dense autograd. The unchecked captures compare capture after the clear, the prewarmed PyTorch gather and the fixed grid. For the epoch-receiver variant, add `--epoch-receivers` to each mode on both hosts and use fresh report names.
 
 ```bash
 train4=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
         --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" examples/run_meon4.py)
-for flag in --no-overlap-save-for-backward --overlap-save-for-backward; do
-    "${train4[@]}" "$flag" --check --num_iterations=3 --num_tokens=1024 \
+for mode in after-reset torch 124; do
+    case "$mode" in
+        after-reset) flags=(--no-overlap-save-for-backward) ;;
+        torch) flags=(--overlap-save-for-backward --save-gather-ctas=0) ;;
+        *) flags=(--overlap-save-for-backward --save-gather-ctas="$mode") ;;
+    esac
+    "${train4[@]}" "${flags[@]}" --check --num_iterations=3 --num_tokens=1024 \
         --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
-    nsys profile --trace=cuda,nvtx --sample=none -o "save${flag}-node${NODE_RANK}" \
-        "${train4[@]}" "$flag" --num_iterations=5 --trace-up-launch --forward-sleep-ms=2.0 || exit 1
+    nsys profile --trace=cuda,nvtx --sample=none -o "save-${mode}-node${NODE_RANK}" \
+        "${train4[@]}" "${flags[@]}" --num_iterations=5 --trace-up-launch --forward-sleep-ms=2.0 || exit 1
 done
 ```
 
-Check rank 0 for `meon forward_save=after_down` with overlap on and `meon forward_save=after_reset` for the baseline. Worker checks can select `after_join`. With overlap on, `meon/forward/save_for_backward` measures host submission. Follow its CUDA launches to GPU time. On each nonempty rank expect one packed-X gather after down GEMM, no 8-byte node-offset readback and seven metadata copies in the usual unchecked profile. Final combine must start after the last save copy and the local combine. The clear follows final combine. Compare the time from down-GEMM end to the last NVLink return, local combine end, final combine end and forward return. Compare full steps across all ranks to detect memory contention. The change does not reserve SMs or limit the gather grid.
+Check rank 0 for `meon forward_save=after_down save_gather_ctas=124`, `meon forward_save=after_down save_gather=torch` or `meon forward_save=after_reset`. Worker checks can select `after_join`. Look for `meon/setup/save_gather_warmup` before the first overlapped forward. Follow the CUDA launches in `meon/forward/save_for_backward` to GPU time. On each nonempty rank expect one packed-X gather after down GEMM, no 8-byte node-offset readback and seven metadata copies in the usual unchecked profile. For the fixed grid, look for `gather_packed_rows_128` with 124 blocks of 256 threads. Final combine must start after the last save copy and the local combine. The clear follows final combine. Compare the time from down-GEMM end to the last NVLink return, local combine end, final combine end and forward return. Compare full steps across all ranks to detect memory contention.
 
-Host verification used macOS 15.6.1 arm64, Python 3.9.12, CPU PyTorch 1.13.1 and a Debug mock build without CUDA or verbs. The native suite passed 50 tests with eight CUDA skips. Python discovery passed 363 tests with 23 skips. The composed autograd reference and admission tests passed on eight local Gloo ranks. The score gradient test passed on two ranks. The two-node GPU checks and measurements above remain outstanding.
+For a stall, add `--trace-save-for-backward` on both hosts and leave it off for performance measurements. The line `CPU scatter preparation enabled` reports binding the current route before down submission. It does not confirm upload or gather completion. The trace prints the node, GPU and zero-based forward number. A slow reset wait lists pending events every five seconds. Read the first outstanding dependencies on all ranks.
+
+| Pending events | What to inspect |
+| --- | --- |
+| `down` | Earlier input publication, scatter and wave uploads, and down GEMM. The gather follows these on the compute stream. |
+| `gather` after down completes | The compute stream's map wait and packed-X kernel. Empty ranks skip this kernel. |
+| `save` after gather completes | The remaining metadata copies. |
+| `intra` after save completes | Local return readiness and local reduction. |
+| `final` after save and intra complete | Final combine and incoming RDMA group readiness. |
+
+The successful overlap-off run 7 trace recorded `indexSelectSmallIndex` during backward warmup and `Lazy Function Loading` for the first saved-X `vectorized_gather_kernel` on all eight captured GPUs. [CUDA lazy loading](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/lazy-loading.html) can interfere with kernels waiting for work on another stream. The trace does not identify the cause of the reported stall. To isolate loading on the original revision, start both torchrun commands with `CUDA_MODULE_LOADING=EAGER` and keep the overlap flag enabled.
+
+Host verification used macOS 15.6.1 arm64, Python 3.9.12, CPU PyTorch 1.13.1 and a Debug mock build without CUDA or verbs. The native suite passed 50 tests with eight CUDA skips. Python discovery passed 368 tests with 24 skips. The composed autograd reference and admission tests passed on eight local Gloo ranks. The shared metadata suite passed five tests, the exchange host suite passed 11 tests, and the CPU exchange codec and 38 benchmark tests passed. The Hopper kernel checks, two-node stall reproduction and performance measurements above remain outstanding.
 
 ```bash
 cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/mock -j4
 ctest --test-dir build/mock --output-on-failure
+cmake --build build/exchange-host -j4
+ctest --test-dir build/exchange-host --output-on-failure
+cmake --build build/exchange-cpu -j4
+ctest --test-dir build/exchange-cpu --output-on-failure
+/Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s metadata -p test_metadata_cute.py -q
+ROUTER_METADATA_BENCH_LIBRARY="$PWD/build/exchange-cpu/librouter_metadata_bench.dylib" PYTHONDONTWRITEBYTECODE=1 \
+    /Users/zhuhao/opt/anaconda3/bin/python3 -m unittest discover -s benchmarks/router_metadata_exchange -p test_benchmark.py -v
 OMP_NUM_THREADS=1 QUACK_ROOT=/Users/zhuhao/Desktop/SJTU_Intern/code/quack_for_communication_overlap \
     MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" PYTHONPATH=tests/python \
     /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
@@ -891,8 +925,6 @@ export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDO
 torchrun --nnodes=1 --nproc_per_node=8 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 \
     --module unittest -q test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph \
     test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
-torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 \
-    --module unittest -q test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
 git diff --check
 ```
 

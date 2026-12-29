@@ -1291,6 +1291,44 @@ class SavedBufferTests(unittest.TestCase):
             self.assertEqual(slots, [self.pointers(slot) for slot in pool.slots])
             self.assertFalse(any(slot.in_use for slot in pool.slots))
 
+    def test_warmup_saved_gather_uses_reserved_output_and_joins_on_failure(self):
+        pool = self.start_proxy(1, 1.5)
+        self.up.pooled_index_storage = torch.full((128,), -1, dtype=torch.int32)
+        self.up.pooled_index_storage[0] = 0
+        self.up.x_pool[0].fill_(17)
+        slot = pool.slots[0]
+        with patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(multi_processor_count=132)), \
+                patch("benchmark_metadata_backend.load_metadata_cute") as load:
+            with self.assertRaisesRegex(ValueError, "124"):
+                pool.warmup_gather(self.up, self.stream, 125, 8)
+            trace = Mock()
+            with patch.object(torch.cuda, "Event", Mock):
+                pool.warmup_gather(self.up, self.stream, 0, 8, trace=trace)
+            load.assert_not_called()
+            self.assertTrue((slot.packed_x == 17).all())
+            self.assertTrue((self.up.pooled_index_storage[1:] == -1).all())
+            self.assertFalse(slot.in_use)
+            pool.gather_done.record.assert_not_called()
+            pool.gather(self.up.x_pool, self.up.pooled_index_storage[:1], slot.packed_x[:1])
+            pool.gather_done.record.assert_called_once_with(self.stream)
+            self.assertEqual(trace.call_count, 2)
+            previous = pool.gather
+            compile_gather = load.return_value.compile_packed_gather
+            compile_gather.return_value.side_effect = RuntimeError("gather launch")
+            self.stream.synchronize.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "gather launch"):
+                pool.warmup_gather(self.up, self.stream, 124, 8)
+            self.stream.synchronize.assert_called_once()
+            self.assertIs(pool.gather, previous)
+            compile_gather.return_value.side_effect = None
+            pool.warmup_gather(self.up, self.stream, 124, 8)
+            compile_gather.assert_called_with(self.up.x_pool, self.up.pooled_index_storage, 124, self.stream)
+            self.assertIs(pool.gather, compile_gather.return_value)
+            source, indices, out = pool.gather.call_args.args
+            self.assertIs(source, self.up.x_pool)
+            self.assertEqual(indices.tolist(), [0])
+            self.assertEqual((len(out), out.data_ptr()), (1, slot.packed_x.data_ptr()))
+
     def test_queued_save_uses_current_map_counts_without_a_host_wait(self):
         maps = self.down.return_exchange.return_maps = SimpleNamespace(
             slab=torch.empty(12, dtype=torch.int32), wait=Mock(),
@@ -1298,7 +1336,9 @@ class SavedBufferTests(unittest.TestCase):
         self.meta.plan.node_offsets = None  # Any device offset read is a failure.
         capture = self.capture.save_forward
         for slots in (0, 1):
-            self.start_proxy(slots, 1.5, num_forward_calls=3)
+            pool = self.start_proxy(slots, 1.5, num_forward_calls=3)
+            if pool is not None:
+                pool.gather = Mock(side_effect=lambda source, rows, out: torch.index_select(source, 0, rows, out=out))
             entries = []
             for generation, (node, outgoing, rows) in enumerate(((1, (3, 4), 6), (0, (2, 5), 0), (1, (7, 0), 3))):
                 self.meta.node = node
@@ -1318,6 +1358,10 @@ class SavedBufferTests(unittest.TestCase):
                     _, entry = self.checked_forward(rows)
                 maps.wait.assert_called_once_with(generation, self.stream)
                 entries.append((entry, expected, generation))
+            if pool is not None:
+                self.assertEqual([len(call.args[1]) for call in pool.gather.call_args_list], [6, 3])
+                for launch, index in zip(pool.gather.call_args_list, (0, 2)):
+                    self.assertEqual(launch.args[2].data_ptr(), entries[index][0][0]._saved.packed_x.data_ptr())
             maps.slab.fill_(-1)
             self.meta.plan.x3.fill_(-1)
             for entry, expected, generation in reversed(entries):

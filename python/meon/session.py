@@ -567,7 +567,10 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     Tensor shape, dtype and device checks remain enabled.
     With inter_node_combine_per_group=True and down_output_reset="end-of-iteration",
     overlap_save_for_backward=True queues saved X and metadata after down GEMM
-    when native maps and packed score codes are available and worker checks are off.
+    when slots are reserved, native maps and packed score codes are available
+    and worker checks are off. save_gather_ctas defaults to down_sm_count.
+    Set it to zero to compare with prewarmed PyTorch index_select.
+    trace_save_for_backward=True logs submission and pending GPU events.
     defer_iteration_completion=True lets unchecked passes return after the local
     clear and any forward capture. By default calls wait for transport and retirement.
     The next operation, close(), or final automatic shutdown joins deferred work.

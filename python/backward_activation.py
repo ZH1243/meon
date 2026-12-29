@@ -322,7 +322,10 @@ class BackwardActivation:
                 if self.saved_forward_pool is not None and self._forward_slot is None:
                     raise RuntimeError("saved forward has no reserved H destination")
                 local_x3_bounds = None
+                gather = None
                 if enqueue_iteration is not None:
+                    if self.saved_forward_pool is not None:
+                        gather = self.saved_forward_pool.gather
                     # The combine streams already waited on this upload. The
                     # compute stream is now an independent reader of the slab.
                     maps = down.return_exchange.return_maps
@@ -333,7 +336,7 @@ class BackwardActivation:
                     start = sum(maps.outgoing_counts[:node])
                     local_x3_bounds = (start, start + maps.outgoing_counts[node])
                 saved = SavedForward(self.metadata, down, validate=validate, slot=self._forward_slot,
-                                     local_x3_bounds=local_x3_bounds)
+                                     local_x3_bounds=local_x3_bounds, gather=gather)
             except BaseException:
                 # Even a partial capture may have enqueued reads of the receive
                 # pool. Join them before the collective save vote or teardown.

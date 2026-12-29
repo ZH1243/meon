@@ -164,7 +164,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None,
                    worker_check=None, defer_completion=None, iteration_done=None, proxy=None, abort_event=None,
                    hold_payload_until_save=(), on_phase=None, receiver_support="all", world_size=16, score_launch=None,
-                   overlap_save=False):
+                   overlap_save=False, save_gather_ctas=None, reserve_save=True, trace_save=False):
         events, output = [], io.StringIO()
         saving = {epoch: threading.Event() for epoch in hold_payload_until_save}
 
@@ -646,7 +646,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   down_gather_table_publish_ready=True, return_token_results=native_returns,
                                   intra_node_combine=native_returns, inter_node_combine=inter_combine,
                                   inter_node_combine_per_group=combine_per_group,
-                                  overlap_save_for_backward=overlap_save,
+                                  overlap_save_for_backward=overlap_save, save_gather_ctas=save_gather_ctas,
+                                  trace_save_for_backward=trace_save,
+                                  down_sm_count=124, intra_node_combine_ctas=8,
                                   rdma_return_token_results=inter_combine and world_size > 8,
                                   trace_return_tail=trace_return_tail, prebind_combine_output=prebind_combine_output,
                                   return_token_timeout=2, down_output_reset=down_output_reset,
@@ -919,6 +921,14 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                              _legacy_statistics=True, statistics_mode="full",
                                              caller_allocated_outputs=False)
                     training.bind_runtime.return_value = ("warm-w1", "warm-w2")
+                    if overlap_save and reserve_save:
+                        def warmup_gather(up, compute, ctas, combine_ctas, *, trace):
+                            test.assertIs(compute, stream)
+                            test.assertEqual(trace is not None, trace_save)
+                            events.append(("warmup-gather", ctas, combine_ctas))
+
+                        pool = SimpleNamespace(warmup_gather=warmup_gather, gather_done=Mock())
+                        training.reserve_saved_forwards = Mock(return_value=pool)
                     with contextlib.closing(worker.proxy_iterations(
                             library, ["worker"], 0, training=training, **compute_options)) as engine:
                         training_driver(engine, training, events)
@@ -2137,6 +2147,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
     def test_save_after_down_orders_final_combine_on_each_saved_generation(self):
         def scenario(ep, forward, events):
+            if enabled and not check:
+                self.assertIn(("warmup-gather", 124, 8), events)
+            else:
+                self.assertFalse(any(event[0] == "warmup-gather" for event in events))
             contexts = []
             for epoch, rows in enumerate((2, 0, 1)):
                 save = epoch != skip
@@ -2167,6 +2181,37 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                                   worker_check=check)
                 mode = "after_join" if check else "after_down" if enabled else "after_reset"
                 self.assertIn(f"meon forward_save={mode}", log)
+
+    def test_save_gather_budget_and_unreserved_fallback(self):
+        def scenario(ep, forward, events):
+            output, ctx = forward(0)
+            self.assertEqual(("enqueue-save", 0) in events, reserved)
+            if reserved:
+                self.assertLess(events.index(("warmup-gather", ctas, 8)), events.index(("install", 0)))
+            else:
+                self.assertLess(events.index(("join-reset", 2)), events.index(("save", 0)))
+            ep.backward_pass(output, ctx)
+            ep.close()
+
+        for ctas, reserved in ((0, True), (72, True), (124, False)):
+            with self.subTest(ctas=ctas, reserved=reserved):
+                _, log = self.run_forward_session(scenario, backward=True, overlap_save=True,
+                                                  save_gather_ctas=ctas, reserve_save=reserved, trace_save=True)
+                detail = f"save_gather_ctas={ctas}" if ctas else "save_gather=torch"
+                self.assertIn(detail if reserved else "forward_save=after_reset", log)
+                self.assertEqual("forward=0] reset complete" in log, reserved)
+
+    def test_slow_save_trace_queries_current_forward_events(self):
+        runner, finished, log, packed = Mock(), Mock(), Mock(), Mock()
+        runner.reset_end.query.side_effect = (False, False, True)
+        packed.query.return_value = False
+        finished.query.return_value = False
+        runner.intra_node_combine.inter_node_combine.end.query.return_value = False
+        with patch.object(worker.time, "monotonic", side_effect=(0, 6, 6)), patch.object(worker.time, "sleep"):
+            worker.trace_save_reset(runner, finished, log, packed)
+        self.assertEqual([call.args[0] for call in log.call_args_list],
+                         ["waiting for reset", "pending=gather,save,final,reset", "reset complete"])
+        finished.synchronize.assert_not_called()
 
     def test_deferred_training_returns_ready_tensors_and_joins_before_next_call(self):
         # Hold both transport and the actual native barriers across API returns.

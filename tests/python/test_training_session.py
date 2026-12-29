@@ -373,7 +373,16 @@ class ConfigurationTests(unittest.TestCase):
                             WORLD_SIZE="16", LOCAL_WORLD_SIZE="8"):
                 args, native, _ = resolve_config([], {})
                 self.assertTrue(args.overlap_save_for_backward)
+                self.assertIsNone(args.save_gather_ctas)
+                self.assertFalse(args.trace_save_for_backward)
                 self.assertEqual((args.down_sm_count, args.intra_node_combine_ctas), (124, 8))
+                for flags, overrides, expected in ((["--save-gather-ctas=0"], {}, 0), ([], {"save_gather_ctas": 72}, 72)):
+                    other, native_other, _ = resolve_config([*flags, "--trace-save-for-backward"], overrides)
+                    self.assertEqual(other.save_gather_ctas, expected)
+                    self.assertTrue(other.trace_save_for_backward)
+                    self.assertEqual(native, native_other)
+                with self.assertRaisesRegex(ValueError, "save-gather-ctas"):
+                    resolve_config(["--save-gather-ctas=-1"], {})
                 for flags, overrides in ((["--no-overlap-save-for-backward"], {}),
                                          ([], {"overlap_save_for_backward": False})):
                     other, native_other, _ = resolve_config(flags, overrides)

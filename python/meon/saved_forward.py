@@ -44,6 +44,8 @@ class _SavedForwardSlot:
 class SavedForwardPool:
     """Rank-local storage. Proxy calls serialize checkout, capture and retirement."""
 
+    gather = None
+
     def __init__(self, metadata, down, geometry, inverse, slots, rows, *, validate=False):
         self.torch = down.up.torch
         self.source, self.x3 = metadata.staging.source, metadata.plan.x3
@@ -59,6 +61,46 @@ class SavedForwardPool:
         up = down.up
         self.validation = (up.table_storage, up.index_storage, up.weight_storage, metadata.r) if validate else None
         self.slots = [_SavedForwardSlot(self, rows) for _ in range(slots)]
+
+    def warmup_gather(self, up, stream, ctas, combine_ctas, *, trace=None):
+        """Exercise the selected launch before any readiness-polling kernels run."""
+        torch = self.torch
+        pool, indices = up.x_pool, up.pooled_index_storage
+        out = self.slots[0].packed_x
+        available = torch.cuda.get_device_properties(pool.device).multi_processor_count - combine_ctas
+        if ctas > available:
+            raise ValueError(f"--save-gather-ctas must be <= {available} with {combine_ctas} combine CTAs")
+        stream.wait_stream(torch.cuda.current_stream(pool.device))
+        with torch.cuda.stream(stream), torch.cuda.nvtx.range("meon/setup/save_gather_warmup"):
+            try:
+                if ctas:
+                    from benchmark_metadata_backend import load_metadata_cute
+                    gather = load_metadata_cute().compile_packed_gather(pool, indices, ctas, stream)
+                    # warmup_pooled initialized index zero and the first input row.
+                    # Live row count and destination are runtime kernel arguments.
+                    gather(pool, indices[:1], out[:1])
+                else:
+                    # The tiny backward warmup can dispatch indexSelectSmallIndex.
+                    # Use a large int32 selection and the real out= path as well.
+                    def gather(source, live_indices, destination):
+                        torch.index_select(source, 0, live_indices, out=destination)
+
+                    rows = min(len(indices), len(out))
+                    gather(pool, indices.new_zeros((rows,)), out[:rows])
+            finally:
+                stream.synchronize()
+        if trace is None:
+            self.gather = gather
+        else:
+            done = self.gather_done = torch.cuda.Event()
+
+            def traced_gather(source, live_indices, destination):
+                trace("submitting gather")
+                gather(source, live_indices, destination)
+                done.record(stream)
+                trace("gather submitted, submitting metadata copies")
+
+            self.gather = traced_gather
 
     def acquire(self, rows):
         # Keep a previously grown slot available when a smaller one fits.
@@ -78,7 +120,7 @@ class SavedForwardPool:
 
 
 class SavedForward:
-    def __init__(self, metadata, down, *, validate, slot=None, local_x3_bounds=None):
+    def __init__(self, metadata, down, *, validate, slot=None, local_x3_bounds=None, gather=None):
         up, rows = down.up, down.routes
         self.slot = slot
 
@@ -104,7 +146,10 @@ class SavedForward:
                 self.packed_x = up.x_pool.index_select(0, indices)
             else:
                 self.packed_x = slot.packed_x[:rows]
-                up.torch.index_select(up.x_pool, 0, indices, out=self.packed_x)
+                if gather is None:
+                    up.torch.index_select(up.x_pool, 0, indices, out=self.packed_x)
+                elif rows:
+                    gather(up.x_pool, indices, self.packed_x)
         self.table_rows = len(up.work_table)
         if local_x3_bounds is None:
             local_x3_bounds = metadata.plan.node_offsets[metadata.node:metadata.node + 2].tolist()

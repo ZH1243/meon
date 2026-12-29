@@ -411,12 +411,17 @@ class VectorizedLocalStagingKernel:
     @cute.kernel
     def gather_local_rows_128(self, source: cute.Tensor, destination: cute.Tensor,
                               x3: cute.Tensor, offsets: cute.Tensor):
+        begin = offsets[self.node_rank]
+        rows = offsets[self.node_rank + 1] - begin
+        self.copy_rows(source, destination.iterator, x3, begin, rows)
+
+    @cute.jit
+    def copy_rows(self, source: cute.Tensor, destination: cute.Pointer, x3: cute.Tensor,
+                  begin: cutlass.Int32, rows: cutlass.Int32):
         thread, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
         lane = thread % 32
         warp = thread // 32
-        begin = offsets[self.node_rank]
-        rows = offsets[self.node_rank + 1] - begin
         words = source.shape[1]  # int64 words; two words per 128-bit copy
         atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Int64,
                                    num_bits_per_copy=128)
@@ -440,9 +445,54 @@ class VectorizedLocalStagingKernel:
                     column = first + stripe * 64 + lane * 2
                     if column < words:
                         dst = cute.make_tensor(
-                            destination.iterator + cute.assume(destination_base + column, divby=2),
+                            destination + cute.assume(destination_base + column, divby=2),
                             cute.make_layout((2,)))
                         cute.copy(atom, staged[None, stripe], dst)
+
+
+class PackedRowGatherKernel(VectorizedLocalStagingKernel):
+    """Gather the live pooled A_idx prefix into a different saved slot each call."""
+
+    @cute.jit
+    def __call__(self, source: cute.Tensor, indices: cute.Tensor, address: cutlass.Uint64,
+                 rows: cutlass.Int32, stream: cuda.CUstream):
+        self.gather_packed_rows_128(source, indices, address, rows).launch(
+            grid=(self.num_ctas, 1, 1), block=(32 * self.warps_per_cta, 1, 1), stream=stream)
+
+    @cute.kernel
+    def gather_packed_rows_128(self, source: cute.Tensor, indices: cute.Tensor,
+                               address: cutlass.Uint64, rows: cutlass.Int32):
+        destination = cute.make_ptr(cutlass.Int64, address, cute.AddressSpace.gmem, assumed_align=16)
+        self.copy_rows(source, destination, indices, cutlass.Int32(0), rows)
+
+
+def compile_packed_gather(source, indices, num_ctas, stream):
+    """Bind stable, registered storage. The worker owns each live output through reset."""
+    import torch
+
+    if (not source.is_cuda or source.ndim != 2 or not source.is_contiguous()
+            or source.device != stream.device or source.data_ptr() % 16
+            or source.shape[1] * source.element_size() % 16
+            or indices.device != source.device or indices.dtype != torch.int32
+            or indices.ndim != 1 or not indices.is_contiguous() or num_ctas <= 0):
+        raise ValueError("packed gather requires aligned CUDA rows and contiguous int32 pool indices")
+    kernel = PackedRowGatherKernel(0, 8, num_ctas)
+    args = (from_dlpack(source.view(torch.int64), assumed_align=16), from_dlpack(indices))
+    cu_stream = cuda.CUstream(stream.cuda_stream)
+    compiled = cute.compile(kernel, *args, cutlass.Uint64(0), cutlass.Int32(0), cu_stream)
+
+    def gather(pool, live_indices, out):
+        rows = len(live_indices)
+        if not rows:
+            return
+        if (pool.data_ptr() != source.data_ptr() or live_indices.data_ptr() != indices.data_ptr()
+                or rows > len(indices) or rows >= 2**31 or out.shape != (rows, source.shape[1])
+                or out.device != source.device or out.dtype != source.dtype
+                or not out.is_contiguous() or out.data_ptr() % 16):
+            raise ValueError("invalid packed gather storage or live row count")
+        compiled(*args, cutlass.Uint64(out.data_ptr()), cutlass.Int32(rows), cu_stream)
+
+    return gather
 
 
 class LocalStagingPlan:

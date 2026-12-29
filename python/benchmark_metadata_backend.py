@@ -96,6 +96,10 @@ def _load_module(name, path):
     return module
 
 
+def load_metadata_cute():
+    return _load_module("_meon_metadata_cute", _ROOT / "metadata" / "metadata_cute.py")
+
+
 def _generation_seed(base, global_rank, iteration):
     # Same uint64 Weyl sequence as IterationRouting::generate for this topology.
     return (base + 0x9E3779B97F4A7C15 * (iteration * 16 + global_rank)) & ((1 << 64) - 1)
@@ -618,7 +622,7 @@ class BenchmarkMetadataBackend:
         from cutlass.cute.runtime import from_dlpack
 
         torch = self.torch
-        module = _load_module("_meon_metadata_cute", _ROOT / "metadata" / "metadata_cute.py")
+        module = load_metadata_cute()
         device = torch.device("cuda", self.local)
         self.stream = torch.cuda.Stream(device=device)
         self.stream.wait_stream(torch.cuda.current_stream(device))

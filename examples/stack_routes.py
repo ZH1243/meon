@@ -1,8 +1,21 @@
 """Routing for the three-layer caller-buffer examples."""
 
 import torch
+import torch.distributed as dist
 
 from run_meon2 import NUM_LAYERS
+
+
+def agree_fixed_schedule(options):
+    """Check the example's collective sequence once before the first forward."""
+    schedule = (options.num_iterations, options.check, options.report_timings)
+    if hasattr(options, "backward_barrier"):
+        schedule += (options.backward_barrier,)
+    schedules = [None] * dist.get_world_size()
+    dist.all_gather_object(schedules, schedule)
+    if any(other != schedule for other in schedules):
+        raise ValueError("fixed-order ranks must agree on --num_iterations, --check, --report-timings "
+                         f"and the backward barrier setting (received {schedules})")
 
 
 def layer_route(ep, step, layer, check):

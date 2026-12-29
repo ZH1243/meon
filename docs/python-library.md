@@ -412,6 +412,44 @@ Rebuild `rdma_cpu_proxy_shared` and update the Python package on both hosts. Wit
 
 The native runtime saves the backward descriptors and per-source readiness limits when releasing each saved forward. After joining pending completion and validating a backward call, each rank queues the gradient copy and local x3 gather on the caller stream. The coordinator reuses the Hopper activation-gradient plan with fresh operands while the caller restores the descriptors and prepares NVLink and RDMA transfers. The caller checks both preparations before voting. Each sender waits for a successful vote and its own staging event before dispatch. A validation error, binding failure or mismatched call leaves the context available for retry. Peer close drains staging before teardown. The NVLink batch barriers and final `iteration_done` still apply. [Ordering and recovery](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
 
+### Epoch receivers
+
+Enable `initialize_proxy(epoch_receivers=True)` or pass `--epoch-receivers` to `run_meon4.py` or `run_forward4.py` on **all ranks**. The default is off. Use the H800 profile with first-iteration reservation, native local publication, prepared local staging, NVLink batch synchronization and `complete_round` notification scheduling. Delayed backward also needs packed return maps and prepared receivers. Setup rejects an incompatible library or a mixed mode before the first route.
+
+Use this mode only when every rank will execute the same valid calls, choose the same saved context IDs and close together. Tokens, weights and routing can vary. The examples check their schedules at startup. A local backward failure is terminal and may require stopping the job. Use the default mode if the application needs collective rejection and retry.
+
+| Synchronization | With epoch receivers |
+| --- | --- |
+| Forward payload `iteration_start` | Skipped, including the separate early RDMA and subsequent local start waits |
+| Forward metadata vote | Retained unless using the forward-only `--fixed-order` option |
+| Backward `call_agreement` / `backward_start` | Skipped after local staging and receiver preparation |
+| Completion, NVLink batch synchronization and close | Retained |
+| External barriers in `run_meon4.py` | Unchanged |
+
+The runtime records the next receive counts before signaling completion. A write can arrive while another rank is installing its route. [Receiver state and buffer lifetime](architecture.md#preparing-the-next-receive-epoch)
+
+#### Compare on two H800 nodes
+
+Update Python and rebuild the shared library from the same checkout on each host. In each shell set `NODE_RANK` to 0 or 1 and use the same rendezvous settings as the training example. Run each pair of jobs together, keeping the original sleep and barriers fixed.
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+launch=(torchrun --nnodes=2 --nproc_per_node=8 --node_rank="$NODE_RANK"
+        --master_addr="$MASTER_ADDR" --master_port="${MASTER_PORT:-29500}")
+"${launch[@]}" examples/run_meon4.py --epoch-receivers --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+"${launch[@]}" examples/run_forward4.py --fixed-order --epoch-receivers --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+for mode in baseline epochs; do
+    args=()
+    if [[ "$mode" == epochs ]]; then args+=(--epoch-receivers); fi
+    nsys profile --trace=cuda,nvtx --sample=none -o "meon4-${mode}-node${NODE_RANK}" \
+        "${launch[@]}" examples/run_meon4.py --num_iterations=5 --forward-sleep-ms=2.0 --trace-up-launch "${args[@]}"
+    nsys profile --trace=cuda,nvtx --sample=none -o "forward4-${mode}-node${NODE_RANK}" \
+        "${launch[@]}" examples/run_forward4.py --fixed-order --num_iterations=5 --forward-sleep-ms=2.0 --trace-up-launch "${args[@]}"
+done
+```
+
+Expect `meon forward_start=epoch_receivers` and, for training, `meon backward_start=epoch_receivers`. In the training trace verify each backward contains staging, receiver preparation, binding, the local staging wait, submission and launch, with no `meon/control/call_agreement` inside the backward. Compare steady `meon/forward_pass` and `meon/backward_pass` durations separately from the external barriers. Measure gather end to first GEMM and first outgoing NVLink copy, and check `join_pending` for work carried over from the previous pass. A kernel can start polling before any rows arrive.
+
 ## Run the example on both nodes
 
 Set `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. Set `MASTER_ADDR` to node 0's rendezvous address on both hosts and `PEER_HOST` to the other host's reachable proxy address on each. In both shells, run
@@ -1326,6 +1364,22 @@ for rank in range(16):
             assert (values["num_tokens"], values["token_dimension"], values["top_k"]) == (str(t), str(d), "8")
 print("64 profile configurations passed")
 PY
+```
+
+### Epoch receivers on the Mac
+
+On macOS 15.6.1 arm64 with Python 3.9.12 and CPU PyTorch 1.13.1, the Debug mock suite passed 50 tests and skipped eight CUDA tests. The metadata exchange host suite passed all 11 tests. Python discovery passed 353 tests and skipped 26. Separate Gloo runs passed the mixed-mode test on eight ranks and the example barrier and default backward recovery tests on two ranks.
+
+The mock routing tests held one rank before forward route installation and before backward receiver preparation. In each case another rank posted a payload marker before the delayed rank proceeded. They also checked a write and marker received before route binding, out-of-range early arrivals, empty routes, two three-layer steps, unsaved forwards and reverse-order dispatch. The Python tests checked the local event wait, abort on binding failure, setup rejection, forward-only fixed order, and unchanged example barriers. [Two-node hardware checks and timing](#compare-on-two-h800-nodes) remain outstanding.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug && cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake -S benchmarks/router_metadata_exchange2 -B build/exchange-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build/exchange-host -j4 && ctest --test-dir build/exchange-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -v
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 torchrun --nnodes=1 --nproc_per_node=8 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_benchmark_metadata_backend.ProviderTests.test_mode_disagreement_across_same_index_pairs_on_gloo
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_delayed_backward.CallerExampleTests.test_v4_pass_barriers_across_gloo test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_backward_gloo_disagreement_retry_and_peer_close
+git diff --check
 ```
 
 ### Saved backward descriptors and concurrent binding on the Mac

@@ -11,22 +11,12 @@ import torch.distributed as dist
 from meon import initialize_proxy
 from run_forward import check_forward
 from run_meon2 import make_parameters
-from stack_routes import layer_route
+from stack_routes import agree_fixed_schedule, layer_route
 
 
 def allocate_buffers(ep):
     return tuple(torch.empty(ep.num_tokens, ep.token_dimension, dtype=ep.dtype, device=ep.device)
                  for _ in range(2))
-
-
-def agree_fixed_schedule(options):
-    """Check the example's collective sequence once before the first forward."""
-    schedule = (options.num_iterations, options.check, options.report_timings)
-    schedules = [None] * dist.get_world_size()
-    dist.all_gather_object(schedules, schedule)
-    if any(other != schedule for other in schedules):
-        raise ValueError("fixed-order ranks must agree on --num_iterations, --check and --report-timings "
-                         f"(received {schedules})")
 
 
 @torch.no_grad()
@@ -66,6 +56,8 @@ def main():
     parser.add_argument("--num_iterations", type=int, default=5, help="number of complete three-layer steps")
     parser.add_argument("--fixed-order", action="store_true",
                         help="skip per-forward barriers and votes for an identical schedule on every rank")
+    parser.add_argument("--epoch-receivers", action="store_true",
+                        help="prepare receives ahead of time and skip the payload start handshake")
     parser.add_argument("--forward-sleep-ms", type=float, default=0.0, metavar="MS",
                         help="sleep on the host between consecutive forwards, including across steps (default 0 ms)")
     parser.add_argument("--check", action="store_true", help="check every layer against a composed dense reference")
@@ -95,9 +87,10 @@ def main():
             caller_allocated_outputs=True,
             persistent=True,
             fixed_order=options.fixed_order,
+            epoch_receivers=options.epoch_receivers,
             statistics_mode="disabled",
         ) as ep:
-            if options.fixed_order:
+            if options.fixed_order or options.epoch_receivers:
                 agree_fixed_schedule(options)
             torch.manual_seed(1234 + rank)
             parameters = make_parameters(ep, options.check)

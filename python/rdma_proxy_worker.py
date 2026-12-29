@@ -2263,7 +2263,8 @@ def shutdown_embedded_proxy(library, handle, buffers, initialized, success, retu
     error = None
     backend_error = None
     payload_stopped = False
-    if not success and getattr(benchmark_metadata, "fixed_order", False) and benchmark_metadata.exposed:
+    if (not success and (getattr(benchmark_metadata, "fixed_order", False) or
+                         getattr(benchmark_metadata, "epoch_receivers", False)) and benchmark_metadata.exposed):
         # A local staging failure has no rejection vote. Wake peers already
         # waiting for this metadata before payload shutdown waits for their
         # IPC imports to close. An unclean close retains the exported arenas.
@@ -2619,6 +2620,7 @@ def proxy_iterations(
         down_options.score_returns = delayed_backward
     persistent = training is not None and training.persistent
     fixed_order = getattr(training, "fixed_order", False)
+    epoch_receivers = getattr(training, "epoch_receivers", False)
     legacy_statistics = training is not None and training._legacy_statistics
     collect_statistics = training is None or training.statistics_mode != "disabled"
     report_timings = collect_statistics and (not legacy_statistics or trace_up_launch or down_options.trace_down_ready)
@@ -2703,7 +2705,7 @@ def proxy_iterations(
                 raise RuntimeError("the embedded API requires native benchmark metadata exchange")
             benchmark_metadata.collect_statistics = collect_statistics
             benchmark_metadata.agree_backward_mode(training.enable_backward, persistent=persistent,
-                                                   fixed_order=fixed_order)
+                                                   fixed_order=fixed_order, epoch_receivers=epoch_receivers)
             if delayed_backward:
                 benchmark_metadata._setup_step("checking native backward support", check_backward_api)
         elif backward_enabled:
@@ -2965,6 +2967,12 @@ def proxy_iterations(
             with_backward_receivers = 2
 
             def finish_reservation():
+                if epoch_receivers:
+                    enable = getattr(library, "rdma_proxy_enable_epoch_receivers", None)
+                    if enable is None:
+                        raise RuntimeError("epoch receivers require a rebuilt native proxy on every rank")
+                    enable.argtypes, enable.restype = [ctypes.c_void_p], ctypes.c_int
+                    require_proxy_success(library, enable(handle), "enabling epoch receivers")
                 if delayed_backward:
                     # The warmup tile was the last user of the shared H.
                     grouped_gemm.release_preact()
@@ -2980,10 +2988,17 @@ def proxy_iterations(
             votes = benchmark_metadata._setup_step("finishing compute reservation", finish_reservation,
                                                    gather_status=True)
             use_native_publication = all(votes)
-            if delayed_backward and all(vote == with_backward_receivers for vote in votes):
+            combined_backward = delayed_backward and all(vote == with_backward_receivers for vote in votes)
+            if epoch_receivers:
+                if not use_native_publication or (delayed_backward and not combined_backward):
+                    raise RuntimeError("epoch receivers require native publication and compatible receivers on every rank")
+                if node_rank == 0 and local_gpu_index == 0:
+                    print("meon forward_start=epoch_receivers", flush=True)
+            if combined_backward:
                 control.combined_backward = True
                 if node_rank == 0 and local_gpu_index == 0:
-                    print("meon backward_start=call_agreement", flush=True)
+                    start_mode = "epoch_receivers" if epoch_receivers else "call_agreement"
+                    print(f"meon backward_start={start_mode}", flush=True)
 
         def bind_publication_storage():
             scatter, size = None, 0

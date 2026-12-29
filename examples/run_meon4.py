@@ -12,7 +12,7 @@ import torch.distributed as dist
 
 from meon import initialize_proxy
 from run_meon2 import NUM_LAYERS, check_stack, make_parameters
-from stack_routes import layer_route
+from stack_routes import agree_fixed_schedule, layer_route
 
 
 class StackBuffers(NamedTuple):
@@ -96,7 +96,9 @@ def main():
     parser.add_argument("--forward-sleep-ms", type=float, default=0.0, metavar="MS",
                         help="sleep on the host before forwards 2 and 3 of each step (default 0 ms)")
     parser.add_argument("--no-backward-barrier", dest="backward_barrier", action="store_false",
-                        help="skip the example's per-backward dist.barrier() on all ranks. Meon still votes on each call")
+                        help="skip the example's per-backward dist.barrier() on all ranks")
+    parser.add_argument("--epoch-receivers", action="store_true",
+                        help="skip payload start handshakes and backward votes for an identical schedule on all ranks")
     parser.add_argument("--check", action="store_true",
                         help="keep separate results for dense validation and delay all updates until it passes")
     parser.add_argument("--report-peak-memory", action="store_true",
@@ -122,8 +124,11 @@ def main():
             worker_options,
             caller_allocated_outputs=True,
             persistent=True,
+            epoch_receivers=options.epoch_receivers,
             statistics_mode="disabled",
         ) as ep:
+            if options.epoch_receivers:
+                agree_fixed_schedule(options)
             parameters = make_parameters(ep, options.check)
             buffers = allocate_buffers(ep, options.check)
             if options.report_timings:

@@ -160,6 +160,7 @@ class BenchmarkMetadataBackend:
     caller_inputs = False
     reuse_after_agreement = False
     fixed_order = False
+    epoch_receivers = False
     score_slots = False
     has_score_slot_views = False
 
@@ -303,7 +304,7 @@ class BenchmarkMetadataBackend:
         if dist.get_world_size(group=self.group) not in (8, 16):
             raise ValueError("benchmark metadata requires one or two torchrun nodes with eight ranks each")
 
-    def agree_backward_mode(self, enabled, *, persistent=False, fixed_order=False):
+    def agree_backward_mode(self, enabled, *, persistent=False, fixed_order=False, epoch_receivers=False):
         """Join all application ranks before native initialization chooses its transport layout."""
         self._open_group(self.torch.distributed)
         mode = enabled if isinstance(enabled, bool) and isinstance(fixed_order, bool) else None
@@ -315,16 +316,21 @@ class BenchmarkMetadataBackend:
         if mode is not None and fixed_order:
             # Keep the ordinary setup vote compatible with older workers.
             mode = ("fixed_order", mode)
+        if not isinstance(epoch_receivers, bool):
+            mode = None
+        elif mode is not None and epoch_receivers:
+            mode = ("epoch_receivers", mode)
         modes = self._all(mode)
         if None in modes:
-            raise ValueError("enable_backward and fixed_order must be bools on every rank")
+            raise ValueError("enable_backward, fixed_order and epoch_receivers must be bools on every rank")
         if len(set(modes)) != 1:
             raise ValueError(f"all ranks must agree on enable_backward, num_experts and top_k, "
-                             f"persistent and fixed_order, got {modes}")
+                             f"persistent, fixed_order and epoch_receivers, got {modes}")
         if fixed_order and enabled:
             raise ValueError("fixed_order requires enable_backward=False on every rank")
         self.score_slots = enabled
         self.fixed_order = fixed_order
+        self.epoch_receivers = epoch_receivers
 
     def connect(self, peer_reuse):
         if self.group is None:

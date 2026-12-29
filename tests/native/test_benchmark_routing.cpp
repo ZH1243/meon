@@ -75,6 +75,37 @@ struct BenchmarkRoutingTestAccess {
     static uint64_t completed_local_iterations(const Proxy& proxy) {
         return proxy.local_router_forwarding_completed_iterations_.load();
     }
+    static void wait_for_early_send(const Proxy& proxy, uint64_t previous_markers) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (forward_completions(proxy).second == previous_markers) {
+            if (std::chrono::steady_clock::now() >= until)
+                throw std::runtime_error("payload dispatch waited for a late receiver");
+            std::this_thread::yield();
+        }
+    }
+    static void check_early_receive(Proxy& proxy, uint8_t* destination) {
+        // Inject a write and marker through the real mock CQ before installing
+        // a route. Neither may disappear during binding, even for an idle QP.
+        auto& peer = proxy.peers_.at(0);
+        auto& qp = *peer.qps.at(0);
+        auto& worker = *peer.workers.at(0);
+        const auto& base = proxy.receive_epoch_->baselines.at(0).at(0);
+        const std::vector<uint8_t> source(proxy.config_.token_dimension * dtype_size(proxy.config_.dtype), 93);
+        std::memset(destination, 0, source.size());
+        qp.post_write_with_immediate(0, reinterpret_cast<uintptr_t>(source.data()), 0,
+                                     reinterpret_cast<uintptr_t>(destination), 0, source.size(), encode_immediate(0), false);
+        qp.post_send_with_immediate(uint64_t{1} << 63, encode_marker_immediate());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (worker.recv_marker_completions() == base.recv_markers) {
+            if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("early CQ timed out");
+            std::this_thread::yield();
+        }
+        expect_error([&] { proxy.bind_receive_chunks(peer, 0); });
+        proxy.bind_receive_chunks(peer, 1);
+        if (!std::equal(source.begin(), source.end(), destination) || worker.received_immediate_count(0) != 1 ||
+            worker.recv_completions() != base.recvs + 1 || worker.recv_marker_completions() != base.recv_markers + 1)
+            throw std::runtime_error("early RDMA write or completion was lost");
+    }
 
     // Hold the same read lock as scatter during construction. Keep the finished
     // tables until the next route is installed to exercise the generation check.
@@ -1239,7 +1270,7 @@ void initialize_ranks(ProxyConfig config, std::array<Rank, gpus>& ranks, bool ev
 
 // The same 128 experts and top-8 now span eight ranks. Rotate the destinations
 // through NVLink peers, pairs sharing one GPU (empty odd ranks), then self.
-void run_local_stack(bool backward, bool fixed_order = false) {
+void run_local_stack(bool backward, bool fixed_order = false, bool epoch_receivers = false) {
     constexpr int local = 16, k = 8;
     ProxyConfig c;
     c.num_nodes = 1;
@@ -1270,8 +1301,13 @@ void run_local_stack(bool backward, bool fixed_order = false) {
     std::array<Rank, gpus> ranks;
     initialize_ranks(c, ranks, true, FirstIteration::Reserved);
     for (auto& rank : ranks) {
+        expect_error([&] { rank.proxy->enable_epoch_receivers(); });
         if (!rank.proxy->training_vote_available() || !rank.proxy->reserve_benchmark_compute())
             throw std::runtime_error("single-node control or reservation unavailable");
+        if (epoch_receivers) {
+            rank.proxy->enable_epoch_receivers();
+            expect_error([&] { rank.proxy->enable_epoch_receivers(); });
+        }
         rank.proxy->bind_native_local_publication(1, nullptr, 0);
     }
     on_all_gpus([&](int gpu) {
@@ -1386,8 +1422,10 @@ void run_local_stack(bool backward, bool fixed_order = false) {
                 for (int id = epoch; id > epoch-3; --id) {
                     stage_test_gradient(rank, gpu, id, rank.forwards[id%3]);
                     const auto rows = proxy.prepare_backward_receivers(id, op);
-                    if (proxy.training_vote(RDMA_PROXY_TRAINING_BACKWARD, op++, id, false) != RDMA_PROXY_TRAINING_PROCEED)
+                    if (!epoch_receivers &&
+                        proxy.training_vote(RDMA_PROXY_TRAINING_BACKWARD, op, id, false) != RDMA_PROXY_TRAINING_PROCEED)
                         throw std::runtime_error("local backward rejected");
+                    ++op;
                     dispatch_test_gradient(rank, gpu, id, rank.forwards[id%3], rows);
                     check_rows(id, true);
                     proxy.complete_iteration_step(id);
@@ -1401,7 +1439,8 @@ void run_local_stack(bool backward, bool fixed_order = false) {
 
 void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = false, bool batch_sync = false,
          bool early_rdma = true, bool pooled = false, bool weighted = false, bool event_forwarding = false,
-         bool backward = false, FirstIteration first = FirstIteration::Eager, bool delayed = false, bool skip_middle = false) {
+         bool backward = false, FirstIteration first = FirstIteration::Eager, bool delayed = false,
+         bool skip_middle = false, bool epoch_receivers = false) {
     const bool first_reserved = first == FirstIteration::Reserved;
     ProxyConfig config;
     config.num_nodes = nodes;
@@ -1483,6 +1522,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             expect_error([&] { rank.proxy->start_return_maps(0, counts.data(), counts.data(), nodes); });
             if (gpu == 0) rank.bind_scatter(sizeof(rank.scatter_slab));
             else rank.proxy->bind_native_local_publication(1, nullptr, 0);
+            if (epoch_receivers) rank.proxy->enable_epoch_receivers();
         }
     }
     std::function<void()> check_previous_peer_tables;
@@ -1592,6 +1632,10 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             }
             if (hold_remote && gpu != gpus - 1) after_install = [&] { ++installed; };
             if (split_transport && epoch == 2 && gpu == gpus - 1) {
+                // GPU 7 has not installed its forward route. GPU 0 must be
+                // able to send to its same-index peer even at this point.
+                if (epoch_receivers)
+                    BenchmarkRoutingTestAccess::wait_for_early_send(*ranks[0].proxy, before[0].second);
                 wait_for_staged_descriptor(ranks[0], epoch, 0);
                 if (hold_remote) {
                     before_staging = [&] {
@@ -1716,7 +1760,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 }
             }
         }
-        if (delayed && epoch == 0) {
+        if (delayed && !epoch_receivers && epoch == 0) {
             // A rejected tentative backward can be followed by a forward
             // at the same transport epoch and a later retry of context zero.
             for (auto& rank : ranks) {
@@ -1728,14 +1772,15 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         if (!delayed || epoch % 3 != 2) continue;
         // The exchange records (including x3/x4 and expert lists) have been poisoned.
         // Replaying a context must reproduce its exact maps, packed rows and gradient payload.
-        uint64_t operation = 3, vote_round = 0;
+        uint64_t operation = epoch == 2 ? 3 : (skip_middle ? 8 : 9), vote_round = 0;
         for (int id = epoch; id > epoch - 3; --id) {
             // First FFFBBB uses combined admission, second uses backward_start.
             std::optional<std::array<uint64_t, gpus>> prepared_rows;
-            if (epoch == 2 && !(skip_middle && id == 1)) {
+            if (!epoch_receivers && epoch == 2 && !(skip_middle && id == 1)) {
                 vote_backward(ranks, id, operation, ++vote_round, true);
                 prepared_rows = vote_backward(ranks, id, operation++, ++vote_round, false);
             }
+            const auto markers = BenchmarkRoutingTestAccess::forward_completions(*ranks[0].proxy).second;
             on_all_gpus([&](int gpu) {
                 auto& rank = ranks[gpu];
                 if (skip_middle && id % 3 == 1) {
@@ -1743,12 +1788,19 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                     return;
                 }
                 auto& forward = rank.forwards[id % 3];
-                if (!prepared_rows) rank.proxy->activate_saved_forward(id);
+                std::optional<uint64_t> rows;
+                if (epoch_receivers) {
+                    if (gpu == gpus - 1 && id == 2)
+                        BenchmarkRoutingTestAccess::wait_for_early_send(*ranks[0].proxy, markers);
+                    stage_test_gradient(rank, gpu, id, forward);
+                    rows = rank.proxy->prepare_backward_receivers(id, operation);
+                } else if (prepared_rows) rows = (*prepared_rows)[gpu];
+                else rank.proxy->activate_saved_forward(id);
                 if (rank.proxy->original_router_experts() != forward.expert_ids ||
                     rank.proxy->original_router_weights() != forward.weights)
                     throw std::runtime_error("restored source assignments disagree with original forward");
-                if (prepared_rows) {
-                    dispatch_test_gradient(rank, gpu, id, forward, (*prepared_rows)[gpu]);
+                if (rows) {
+                    dispatch_test_gradient(rank, gpu, id, forward, rows);
                 } else {
                     const std::array<int32_t, nodes> domain_nodes{1, 0};
                     std::array<uint64_t, nodes> counts{};
@@ -1764,6 +1816,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 expect_error([&] { rank.proxy->activate_saved_forward(id); });
             });
             if (skip_middle && id % 3 == 1) continue;
+            if (epoch_receivers) ++operation;
             for (int source = 0; source < gpus; ++source) {
                 std::array<std::size_t, nodes> row{};
                 for (int token = 0; token < tokens; ++token) {
@@ -1778,6 +1831,8 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         }
     }
     if (backward) {
+        if (epoch_receivers)
+            BenchmarkRoutingTestAccess::check_early_receive(*ranks[0].proxy, ranks[0].rdma_receive);
         on_all_gpus([&](int gpu) { ranks[gpu].proxy->finish_run(); ranks[gpu].proxy->shutdown(); });
         return;
     }
@@ -1884,6 +1939,8 @@ int main() {
     Logger::instance().set_level(LogLevel::kError);
     for (bool backward : {false, true}) run_local_stack(backward);
     run_local_stack(false, /*fixed_order=*/true);
+    run_local_stack(false, /*fixed_order=*/true, /*epoch_receivers=*/true);
+    run_local_stack(true, /*fixed_order=*/false, /*epoch_receivers=*/true);
     for (bool validate : {false, true}) check_split_receive_copy(validate);
     for (bool prepared : {false, true}) run(prepared, true, false);
     run(false, true, true);
@@ -1901,6 +1958,9 @@ int main() {
     for (bool skip_middle : {false, true})
         run(true, false, true, true, true, true, true, true, true, true, FirstIteration::Reserved,
             /*delayed=*/true, skip_middle);
+    for (bool skip_middle : {false, true})
+        run(true, false, true, true, true, true, true, true, true, true, FirstIteration::Reserved,
+            /*delayed=*/true, skip_middle, /*epoch_receivers=*/true);
     run(true, false, true, false, true, true, /*pooled=*/true, /*weighted=*/true,
         /*event_forwarding=*/true, /*backward=*/false, FirstIteration::FailQuery);
 }

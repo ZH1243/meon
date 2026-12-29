@@ -479,8 +479,10 @@ class CallerExampleTests(unittest.TestCase):
         import run_forward4
         import run_meon4
 
-        for example, fixed in ((run_forward4, False), (run_forward4, True), (run_meon4, False)):
-            with self.subTest(example=example.__name__, fixed=fixed), ExitStack() as stack:
+        for example, fixed, epochs in ((run_forward4, False, False), (run_forward4, True, False),
+                                       (run_forward4, True, True), (run_forward4, False, True),
+                                       (run_meon4, False, False), (run_meon4, False, True)):
+            with self.subTest(example=example.__name__, fixed=fixed, epochs=epochs), ExitStack() as stack:
                 now = 0
                 closed = False
 
@@ -514,6 +516,8 @@ class CallerExampleTests(unittest.TestCase):
                 argv = [example.__file__, "--num_iterations=1", "--report-timings", "--report-peak-memory"]
                 if fixed:
                     argv.append("--fixed-order")
+                if epochs:
+                    argv.append("--epoch-receivers")
                 stack.enter_context(patch.dict(os.environ, RANK="1", LOCAL_RANK="1"))
                 stack.enter_context(patch.object(sys, "argv", argv))
                 initialize = stack.enter_context(patch.object(example, "initialize_proxy", return_value=ep))
@@ -525,7 +529,7 @@ class CallerExampleTests(unittest.TestCase):
                 def gather(schedules, schedule):
                     ep.__enter__.assert_called_once()
                     self.assertEqual(now, 0)
-                    self.assertEqual(schedule, (1, False, True))
+                    self.assertEqual(schedule, (1, False, True, True) if example is run_meon4 else (1, False, True))
                     schedules[:] = [schedule] * 16
 
                 vote = stack.enter_context(patch.object(example.dist, "all_gather_object", side_effect=gather))
@@ -539,7 +543,8 @@ class CallerExampleTests(unittest.TestCase):
                 init.assert_called_once_with("gloo")
                 destroy.assert_called_once_with()
                 # Fixed order retains the initial timing barrier only.
-                self.assertEqual(vote.call_count, int(fixed))
+                self.assertEqual(vote.call_count, int(fixed or epochs))
+                self.assertIs(initialize.call_args.kwargs["epoch_receivers"], epochs)
                 passes = 3 if example is run_forward4 else 6
                 self.assertEqual(waits.call_count, 1 if fixed else 1 + passes)
                 if example is run_forward4:
@@ -563,6 +568,7 @@ class CallerExampleTests(unittest.TestCase):
         argv = [run_forward4.__file__, "--fixed-order", "--num_iterations=2"]
         with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(sys, "argv", argv), \
                 patch.object(torch.cuda, "set_device"), patch.object(run_forward4, "dist") as dist, \
+                patch("stack_routes.dist", dist), \
                 patch.object(run_forward4, "initialize_proxy", return_value=ep):
             dist.get_world_size.return_value = 2
             dist.all_gather_object.side_effect = disagree
@@ -671,7 +677,8 @@ class CallerExampleTests(unittest.TestCase):
                             patch.object(sys, "argv", argv), patch.object(example.time, "sleep", events.append), \
                             patch.object(example, "initialize_proxy", return_value=ep) as initialize:
                         example.main()
-                    init_args = (dict(persistent=True, statistics_mode="disabled") if example in (run_forward4, run_meon4)
+                    init_args = (dict(persistent=True, statistics_mode="disabled", epoch_receivers=False)
+                                 if example in (run_forward4, run_meon4)
                                  else dict(num_forward_calls=6))
                     if example in (run_forward3, run_forward4):
                         init_args["enable_backward"] = False

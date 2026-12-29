@@ -569,7 +569,8 @@ RDMA_PROXY_C_API int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64
  * Forward-only sessions can request the same vote storage with router_call_agreement_enabled.
  * Use FORWARD and CLOSE for call admission, then complete_iteration after forward GPU consumers.
  * Saved-forward and backward requests in this mode are reported through DIAGNOSE.
- * Enter one vote per attempted API call, including rejected calls and close.
+ * Enter one vote per attempted API call, including rejected calls and close,
+ * except for scheduled backwards with epoch receivers enabled below.
  * operation counts accepted API calls. generation names the forward or saved
  * context. FINISH_SAVED joins forward_done after the last CUDA reader, even
  * when saving failed; it uses the native transport epoch instead of operation.
@@ -586,6 +587,13 @@ enum RdmaProxyTrainingDecision {
     RDMA_PROXY_TRAINING_DIAGNOSE = 2
 };
 RDMA_PROXY_C_API int rdma_proxy_training_vote_available(RdmaProxyHandle* handle, int32_t* available);
+/* Optional for prepared, complete-round benchmark sessions. Call once on all
+ * ranks after reserving compute, then collectively confirm success before route
+ * zero. Retain every forward_done and iteration_done. Payloads skip the start
+ * handshake. All callers must guarantee the same valid sequence of operations
+ * and saved IDs. For delayed backward, prepare receivers, join local staging,
+ * resolve with accepted=1 and dispatch without a vote. Errors are terminal. */
+RDMA_PROXY_C_API int rdma_proxy_enable_epoch_receivers(RdmaProxyHandle* handle);
 RDMA_PROXY_C_API int rdma_proxy_training_vote(RdmaProxyHandle* handle, uint32_t call, uint64_t operation,
                                               uint64_t generation, int32_t failed, int32_t* decision);
 /* With router_delayed_backward_enabled, call begin_training_forward before
@@ -602,7 +610,8 @@ RDMA_PROXY_C_API int rdma_proxy_prepare_backward(RdmaProxyHandle* handle, uint64
 /* Optional delayed-training alternative to activate_saved_forward + prepare_backward.
  * Negotiate on all ranks. Prepare selects the saved ID and arms local receives
  * without a barrier or dispatch. operation is the accepted call count. Only
- * vote success after preparation. Collectively agree on BACKWARD, operation
+ * vote success after preparation. Unless epoch receivers were enabled as
+ * described above, collectively agree on BACKWARD, operation
  * and iteration (training_vote or equivalent). Resolve each successful
  * preparation once, with accepted=0 on rejection or close to retain the saved
  * context, or accepted=1 after unanimous success and local gradient staging.

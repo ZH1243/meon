@@ -197,6 +197,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
         library = SimpleNamespace(
             rdma_proxy_create=create, rdma_proxy_initialize=status("init"),
+            rdma_proxy_enable_epoch_receivers=status("enable-epoch-receivers"),
             rdma_proxy_benchmark_metadata_enabled=write(True),
             rdma_proxy_get_num_iterations=write(len(rows_per_epoch)),
             rdma_proxy_get_computation_num_tokens=write(rows_per_epoch[0]),
@@ -388,11 +389,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 test.assertEqual(concurrent_compute, compute)
                 test.assertEqual(weighted, weighted_routes)
 
-            def agree_backward_mode(self, enabled, *, persistent=False, fixed_order=False):
+            def agree_backward_mode(self, enabled, *, persistent=False, fixed_order=False, epoch_receivers=False):
                 test.assertNotIn(("init",), events)
                 test.assertIs(enabled, backward)
                 test.assertEqual(persistent, bool(proxy and proxy.persistent))
                 test.assertIs(fixed_order, bool(proxy and proxy.fixed_order))
+                test.assertIs(epoch_receivers, bool(proxy and proxy.epoch_receivers))
+                self.epoch_receivers = epoch_receivers
                 self.fixed_order = fixed_order
                 events.append(("mode", enabled))
 
@@ -883,7 +886,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     up_gemm_workspace_capacity_factor=up_gemm_workspace_capacity_factor)
                 if training_driver:
                     training = proxy or Mock(close_request=object(), enable_backward=backward, persistent=False,
-                                             fixed_order=False,
+                                             fixed_order=False, epoch_receivers=False,
                                              _legacy_statistics=True, statistics_mode="full",
                                              caller_allocated_outputs=False)
                     training.bind_runtime.return_value = ("warm-w1", "warm-w2")
@@ -1174,7 +1177,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
     def run_forward_session(self, scenario, *, defer=True, wait_clear=None, backward=False, native=True,
                             caller_allocated_outputs=False, persistent=False, statistics_mode=None,
-                            statistics_capacity=1024, fixed_order=False, **kwargs):
+                            statistics_capacity=1024, fixed_order=False, epoch_receivers=False, **kwargs):
         """Use real admission, staging and owned CPU tensors with the worker's mock transports."""
         try:
             import torch
@@ -1184,7 +1187,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
         ep = Proxy(torch, 0, None, enable_backward=backward, caller_allocated_outputs=caller_allocated_outputs,
                    persistent=persistent, statistics_mode=statistics_mode, statistics_capacity=statistics_capacity,
-                   fixed_order=fixed_order)
+                   fixed_order=fixed_order, epoch_receivers=epoch_receivers)
         ep.device = torch.device("cpu")
         bind = ep.bind_runtime
 
@@ -1712,6 +1715,69 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 _, report = self.run_forward_session(scenario, backward=True, native=native, trace_up_launch=True,
                                                      on_phase=on_phase)
                 self.assertIn("meon backward_start=call_agreement", report)
+
+    def test_epoch_receivers_skip_only_backward_votes_and_join_current_staging(self):
+        def scenario(ep, forward, events):
+            self.assertEqual(events.count(("enable-epoch-receivers",)), 1)
+            with patch.object(ep._control, "call_votes", wraps=ep._control.call_votes) as votes:
+                layers = [forward(i) for i in range(3)]
+                self.assertEqual(votes.call_count, 3)
+                for i in (2, 1, 0):
+                    grad, ctx = layers[i]
+                    ep.backward_pass(grad, ctx)
+                    self.assertEqual(votes.call_count, 3)
+                ep.close()
+                self.assertEqual(votes.call_count, 4)
+            for i in (2, 1, 0):
+                tail = events[events.index(("prepare-receivers", i, 5-i)):]
+                order = [("range-end", "meon/backward/wait_input_staging"),
+                         ("resolve-receivers", i, 1), ("gradient-dispatch", i), ("iteration-done", i)]
+                self.assertEqual(order, sorted(order, key=tail.index))
+                self.assertNotIn(("backward-start", i), events)
+
+        for native in (False, True):
+            with self.subTest(native=native):
+                _, report = self.run_forward_session(scenario, backward=True, native=native, persistent=True,
+                                                     epoch_receivers=True, trace_up_launch=True)
+                self.assertIn("meon forward_start=epoch_receivers", report)
+                self.assertIn("meon backward_start=epoch_receivers", report)
+
+    def test_epoch_receivers_with_fixed_order_forward_only(self):
+        def scenario(ep, forward, events):
+            with patch.object(ep._control, "call_votes", wraps=ep._control.call_votes) as votes:
+                for i in range(3):
+                    forward(i)
+                votes.assert_not_called()
+                ep.close()
+                votes.assert_called_once_with("close", 3, None)
+            self.assertEqual(events.count(("enable-epoch-receivers",)), 1)
+            self.assertEqual([e[1] for e in events if e[0] == "retire-and-complete"], [0, 1, 2])
+
+        _, report = self.run_forward_session(scenario, fixed_order=True, persistent=True, epoch_receivers=True)
+        self.assertIn("meon forward_start=epoch_receivers", report)
+
+    def test_epoch_receivers_require_unanimous_support(self):
+        for support in ("mixed", "missing"):
+            with self.subTest(support=support), self.assertRaisesRegex(RuntimeError, "epoch receivers require"):
+                self.run_forward_session(lambda *_: self.fail("admitted unsupported session"),
+                                         backward=True, receiver_support=support, epoch_receivers=True)
+
+    def test_epoch_receivers_abort_failed_binding_without_retry(self):
+        def fail(name, epoch):
+            if name == "bind-activation":
+                raise RuntimeError("binding failed")
+
+        def scenario(ep, forward, events):
+            grad, ctx = forward(0)
+            stream = ep._torch.cuda.current_stream(ep.device)
+            stream.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "binding failed"):
+                ep.backward_pass(grad, ctx)
+            stream.record_event.return_value.synchronize.assert_called_once()
+            self.assertFalse(any(e[0] in ("resolve-receivers", "gradient-dispatch") for e in events))
+            self.assertIsNone(ep._engine)
+
+        self.run_forward_session(scenario, backward=True, epoch_receivers=True, on_phase=fail)
 
     def test_backward_activation_failure_rolls_back_receivers_before_retry(self):
         def scenario(ep, forward, events):

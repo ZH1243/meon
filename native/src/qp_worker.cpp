@@ -213,6 +213,16 @@ void QPWorker::configure_expected_chunks(std::size_t num_chunks) {
     immediate_counts_.assign(num_chunks, 0);
 }
 
+void QPWorker::bind_expected_chunks(std::size_t num_chunks) {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    if (num_chunks > immediate_counts_.size())
+        throw std::runtime_error("receive route exceeds the armed chunk capacity");
+    if (std::any_of(immediate_counts_.begin() + num_chunks, immediate_counts_.end(),
+                    [](uint64_t count) { return count != 0; }))
+        throw std::runtime_error("early RDMA completion outside the installed receive route");
+    immediate_counts_.resize(num_chunks);
+}
+
 void QPWorker::set_receive_immediate_callback(std::function<void(std::size_t)> callback) {
     receive_immediate_callback_ = std::move(callback);
 }

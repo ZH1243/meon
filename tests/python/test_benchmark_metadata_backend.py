@@ -69,6 +69,19 @@ class ProviderTests(unittest.TestCase):
             self.assertIs(p.fixed_order, fixed)
             self.assertFalse(p.score_slots)
 
+    def test_epoch_receivers_require_matching_modes_before_setup(self):
+        for enabled in (False, True):
+            p = self.provider()
+            p.torch, p._open_group = MagicMock(), MagicMock()
+            p._all = lambda mode: [mode] * 15 + [enabled]
+            with self.assertRaisesRegex(ValueError, "agree.*epoch_receivers"):
+                p.agree_backward_mode(enabled, epoch_receivers=True)
+            p._all = lambda mode: [mode] * 16
+            with self.assertRaisesRegex(ValueError, "bool"):
+                p.agree_backward_mode(enabled, epoch_receivers=1)
+            p.agree_backward_mode(enabled, epoch_receivers=True)
+            self.assertTrue(p.epoch_receivers)
+
     def test_fixed_order_requires_combined_completion_on_every_rank_before_capture(self):
         for peer_reuse, symbol, peer_level in itertools.product((False, True), (False, True), (5, 6)):
             with self.subTest(peer_reuse=peer_reuse, symbol=symbol, peer_level=peer_level):
@@ -1138,12 +1151,12 @@ class ProviderTests(unittest.TestCase):
         self.addCleanup(dist.destroy_process_group)
         # Every same-index inter-node pair agrees. The full set of ranks differs.
         even = dist.get_rank() % 2 == 0
-        for enabled, fixed in ((even, False), (False, even)):
+        for enabled, fixed, epochs in ((even, False, False), (False, even, False), (True, False, even)):
             p = self.provider()
             p.torch = torch
             try:
                 with self.assertRaisesRegex(ValueError, "all ranks must agree on enable_backward.*fixed_order"):
-                    p.agree_backward_mode(enabled, fixed_order=fixed)
+                    p.agree_backward_mode(enabled, fixed_order=fixed, epoch_receivers=epochs)
             finally:
                 p.close(clean=False)
             dist.barrier()  # The application's default group survives the rejected setup.

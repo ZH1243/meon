@@ -865,6 +865,16 @@ extern "C" int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64_t ite
     return execute_iteration(handle, iteration, IterationAction::ForwardDone);
 }
 
+extern "C" int rdma_proxy_enable_epoch_receivers(RdmaProxyHandle* handle) {
+    clear_error();
+    try {
+        if (!handle || !handle->initialized || handle->shut_down || handle->finished)
+            throw std::runtime_error("epoch receivers require an initialized proxy");
+        handle->proxy.enable_epoch_receivers();
+        return 0;
+    } catch (...) { return record_current_exception(); }
+}
+
 extern "C" int rdma_proxy_training_vote_available(RdmaProxyHandle* handle, int32_t* available) {
     clear_error();
     if (!handle || !handle->initialized || handle->shut_down || !available) {

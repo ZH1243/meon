@@ -971,8 +971,42 @@ std::vector<ChunkDescriptor> Proxy::make_receive_chunks(TokenIndexView token_ind
         dtype_size(config_.dtype), config_.tokens_per_chunk, config_.num_qps_per_peer);
 }
 
+void Proxy::enable_epoch_receivers() {
+    if (!initialized_ || !benchmark_compute_reserved_ || routing_iteration_ || routing_failed_ ||
+        iteration_prepared_ || receive_epoch_ || !uses_benchmark_staging_event() ||
+        !config_.nvlink_forward_local_batch_sync_enabled || config_.nvlink_forward_out_of_order_chunks_enabled ||
+        (config_.router_backward_dispatch_enabled && !config_.router_delayed_backward_enabled) ||
+        (config_.rdma_qp_calibration_enabled && !rdma_qp_calibration_complete_))
+        throw std::runtime_error("epoch receivers require reserved complete-round benchmark compute, "
+                                 "prepared local batch synchronization and no pending calibration before route zero");
+    // The caller's setup collective covers the first epoch.
+    arm_receive_epoch(0);
+}
+
+void Proxy::arm_receive_epoch(uint64_t epoch) {
+    // Payload QPs deliver an ordered end marker even for empty routes. Every
+    // marker, verifier and forwarding reader has retired before rearming. No
+    // peer can send again until our forward_done / iteration_done arrival.
+    // Return traffic on the same QPs has separate counters and markers.
+    ReceiveEpoch next{epoch, {}};
+    const auto capacity = config_.num_tokens / config_.tokens_per_chunk +
+                          (config_.num_tokens % config_.tokens_per_chunk != 0);
+    for (const auto& peer : peers_) {
+        for (const auto& worker : peer.workers) worker->configure_expected_chunks(capacity);
+        next.baselines.push_back(capture_baselines(peer, {}));
+    }
+    receive_epoch_ = std::move(next);
+}
+
+void Proxy::bind_receive_chunks(PeerState& peer, std::size_t count) {
+    for (const auto& worker : peer.workers) {
+        if (receive_epoch_) worker->bind_expected_chunks(count);
+        else worker->configure_expected_chunks(count);
+    }
+}
+
 void Proxy::swap_receive_chunks(PeerState& peer, std::vector<ChunkDescriptor>& chunks) {
-    for (const auto& worker : peer.workers) worker->configure_expected_chunks(chunks.size());
+    bind_receive_chunks(peer, chunks.size());
     peer.receive_chunks.swap(chunks);
 }
 
@@ -1512,8 +1546,7 @@ uint64_t Proxy::arm_backward_receivers(uint64_t iteration) {
             delayed ? &saved_routes_.at(iteration).gather : nullptr);
         {
             std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
-            for (auto& peer : peers_)
-                for (auto& worker : peer.workers) worker->configure_expected_chunks(peer.receive_chunks.size());
+            for (auto& peer : peers_) bind_receive_chunks(peer, peer.receive_chunks.size());
             reset_peer_forwarding_progress();
             prepare_local_forwarding_routing_table();
         }
@@ -1546,7 +1579,7 @@ uint64_t Proxy::prepare_backward_step(uint64_t iteration) {
     const auto rows = arm_backward_receivers(iteration);
     try {
         const auto epoch = backward_epoch(iteration);
-        synchronize_iteration_start(epoch);
+        if (!receive_epoch_) synchronize_iteration_start(epoch);
         commit_backward_receivers(epoch);
         return rows;
     } catch (...) {
@@ -1570,6 +1603,12 @@ void Proxy::resolve_backward_receivers(uint64_t iteration, bool accepted) {
     if (accepted) {
         commit_backward_receivers(backward_epoch(iteration));
         return;
+    }
+    if (receive_epoch_) {
+        // A peer may have already sent data for this epoch. Never reinterpret
+        // it as a retry of another saved route.
+        payload_state_ = PayloadState::Failed;
+        throw std::runtime_error("cannot retry a backward with epoch receivers");
     }
 
     // All ranks rejected before dispatch. Give ownership back to the saved
@@ -2219,6 +2258,7 @@ void Proxy::shutdown() {
         }
     }
     release_rdma_returns();
+    receive_epoch_.reset();
     peers_.clear();
     std::exception_ptr routing_error;
     if (iteration_routing_) {
@@ -4379,7 +4419,7 @@ Proxy::ForwardTransfer Proxy::prepare_forward_transfer(uint64_t iteration, bool 
             forwarding_round_requested_.store(iteration + 1, std::memory_order_release);
     }
     auto transfer = build_transfer(iteration);
-    synchronize_iteration_start(iteration, early);
+    if (!receive_epoch_) synchronize_iteration_start(iteration, early);
     if (config_.router_local_input_early_ready_enabled)
         transfer.start = statistics_time();
     if (early) {
@@ -4396,7 +4436,6 @@ Proxy::ForwardTransfer Proxy::prepare_forward_transfer(uint64_t iteration, bool 
 Proxy::ForwardTransfer Proxy::build_transfer(uint64_t iteration) {
     ForwardTransfer transfer;
     transfer.chunks.reserve(peers_.size());
-    transfer.baselines.reserve(peers_.size());
     transfer.dispatchers.resize(peers_.size());
     for (const auto& peer : peers_) {
         transfer.chunks.push_back(make_chunks(peer.peer_rank));
@@ -4404,8 +4443,20 @@ Proxy::ForwardTransfer Proxy::build_transfer(uint64_t iteration) {
             for (const auto& chunk : transfer.chunks.back()) transfer.total_bytes += chunk.length_bytes;
     }
     fill_iteration_send_buffers(iteration);
-    for (const auto& peer : peers_)
-        transfer.baselines.push_back(capture_baselines(peer, peer.receive_chunks));
+    if (receive_epoch_) {
+        if (receive_epoch_->number != iteration || receive_epoch_->baselines.size() != peers_.size())
+            throw std::runtime_error("payload does not match the armed receive epoch");
+        transfer.baselines = std::move(receive_epoch_->baselines);
+        // At arm time all chunk counts were zero. Sampling them now would
+        // subtract early completions from this iteration, including markers.
+        for (std::size_t p = 0; p < peers_.size(); ++p)
+            for (auto& baseline : transfer.baselines[p])
+                baseline.immediate_counts.resize(peers_[p].receive_chunks.size(), 0);
+    } else {
+        transfer.baselines.reserve(peers_.size());
+        for (const auto& peer : peers_)
+            transfer.baselines.push_back(capture_baselines(peer, peer.receive_chunks));
+    }
     return transfer;
 }
 
@@ -4416,7 +4467,7 @@ void Proxy::run_iteration(uint64_t iteration) {
         early ? early_forward_result_.get() : prepare_forward_transfer(iteration, false);
     backward_transfer_.reset();
     split_benchmark_receive_.transport_pending = false;
-    if (early) {
+    if (early && !receive_epoch_) {
         // The earlier barrier armed the NIC. All local schedulers must also
         // have reset before ordinary forwarding or a remote prefix is released.
         synchronize_local_iteration_phase("iteration_start", iteration);
@@ -4508,6 +4559,7 @@ void Proxy::run_iteration(uint64_t iteration) {
                          verification_errors, validation_errors);
     }
     if (verification_errors != 0) {
+        if (receive_epoch_) throw std::runtime_error("unexpected chunk count in receive epoch");
         RDMA_PROXY_LOG_WARN("iteration=", iteration,
                             " observed ", verification_errors,
                             " missing/extra data immediate completion count(s); payload validation decides pass/fail");
@@ -4517,6 +4569,7 @@ void Proxy::run_iteration(uint64_t iteration) {
                                  " completed with " + std::to_string(validation_errors) +
                                  " payload validation errors");
     }
+    if (receive_epoch_) arm_receive_epoch(iteration + 1);
 }
 
 void Proxy::fill_iteration_send_buffers(uint64_t iteration) {

@@ -137,7 +137,7 @@ class Proxy:
 
     @_accept_saved_forward_aliases
     def __init__(self, torch, device, warmup_weights, *, enable_backward=True, caller_allocated_outputs=False,
-                 persistent=False, fixed_order=False, statistics_mode=None, statistics_capacity=1024,
+                 persistent=False, fixed_order=False, epoch_receivers=False, statistics_mode=None, statistics_capacity=1024,
                  check_router_inputs=True,
                  reserve_saved_forward_slots=0, saved_for_backward_slot_capacity_factor=1.5):
         self._torch = torch
@@ -147,6 +147,7 @@ class Proxy:
         self._caller_allocated_outputs = caller_allocated_outputs
         self._persistent = persistent
         self._fixed_order = fixed_order
+        self._epoch_receivers = epoch_receivers
         self._statistics_mode = statistics_mode or ("disabled" if persistent else "full")
         self._statistics_capacity = statistics_capacity
         self._legacy_statistics = not persistent and statistics_mode is None
@@ -182,6 +183,11 @@ class Proxy:
     def fixed_order(self):
         """Use the preceding completion barrier to admit the next forward."""
         return self._fixed_order
+
+    @property
+    def epoch_receivers(self):
+        """Prepare receives before the preceding completion and skip backward votes."""
+        return self._epoch_receivers
 
     @property
     def statistics_mode(self):
@@ -361,6 +367,15 @@ class Proxy:
             phase = "close"
         result = error = None
         try:
+            if self.epoch_receivers and phase[0] == "backward":
+                # A peer can already be writing. Any local failure is terminal.
+                # Join our own staging event before releasing the send buffer.
+                if not self._control.combined_backward:
+                    raise RuntimeError("epoch receivers require prepared backward receivers")
+                with staging:
+                    result = prepare()
+                self._control.resolve_backward(phase[1], True)
+                return result
             with staging or nullcontext():
                 if self.fixed_order and phase != "close":
                     # Setup or the previous iteration_done covered every rank.
@@ -522,7 +537,7 @@ class Proxy:
 
 @_accept_saved_forward_aliases
 def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=True, warmup_weights=None,
-                     caller_allocated_outputs=False, persistent=False, fixed_order=False,
+                     caller_allocated_outputs=False, persistent=False, fixed_order=False, epoch_receivers=False,
                      statistics_mode=None, statistics_capacity=1024,
                      base_args_file=None, training_args_file=None, **options):
     """Collectively initialize the H800 profile for training or forward-only execution.
@@ -539,6 +554,9 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     Set enable_backward=False on every rank to reserve and warm only the forward path.
     With enable_backward=False, fixed_order=True skips per-forward votes. All
     ranks must issue the same valid forwards and close at the same boundary.
+    epoch_receivers=True skips payload start handshakes and backward votes.
+    All ranks must use the same valid call order and saved context IDs.
+    Forward metadata admission still follows the fixed_order setting.
     A failed call is terminal and may require aborting the distributed job.
     Set caller_allocated_outputs=True to require out= on the explicit APIs.
     Use the default allocation mode for autograd.
@@ -565,7 +583,8 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     torch = worker.import_torch_for_proxy(device)
     library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)
     proxy = Proxy(torch, device, warmup_weights, enable_backward=enable_backward,
-                  persistent=persistent, fixed_order=fixed_order, statistics_mode=args.statistics_mode,
+                  persistent=persistent, fixed_order=fixed_order, epoch_receivers=epoch_receivers,
+                  statistics_mode=args.statistics_mode,
                   statistics_capacity=statistics_capacity,
                   caller_allocated_outputs=caller_allocated_outputs,
                   check_router_inputs=args.check_router_inputs,

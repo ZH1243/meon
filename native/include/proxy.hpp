@@ -72,6 +72,7 @@ public:
     void complete_iteration_step(uint64_t iteration, bool retire_before_done = false);
     void complete_forward_step(uint64_t iteration);
     bool training_vote_available() const;
+    void enable_epoch_receivers();
     int32_t training_vote(uint32_t call, uint64_t operation, uint64_t generation, bool failed);
     void begin_training_forward(uint64_t iteration, bool save);
     void release_forward(uint64_t iteration);
@@ -216,6 +217,15 @@ private:
         std::chrono::steady_clock::time_point start;
     };
     std::optional<ForwardTransfer> backward_transfer_;
+    // One live receive epoch. The previous payload drains before rearming,
+    // and completion of that operation gates all writes for the new epoch.
+    struct ReceiveEpoch {
+        uint64_t number;
+        std::vector<std::vector<QPCompletionBaseline>> baselines;
+    };
+    std::optional<ReceiveEpoch> receive_epoch_;
+    void arm_receive_epoch(uint64_t epoch);
+    void bind_receive_chunks(PeerState& peer, std::size_t count);
     uint64_t arm_backward_receivers(uint64_t iteration);
     void commit_backward_receivers(uint64_t epoch);
     ForwardTransfer build_transfer(uint64_t iteration);
@@ -497,7 +507,7 @@ private:
     void install_benchmark_peer_tables(BenchmarkPeerTables tables);
     std::vector<ChunkDescriptor> make_receive_chunks(TokenIndexView token_indices) const;
     std::vector<uint8_t> make_peer_forwarding_masks(const PeerState& peer, std::size_t token_count) const;
-    static void swap_receive_chunks(PeerState& peer, std::vector<ChunkDescriptor>& chunks);
+    void swap_receive_chunks(PeerState& peer, std::vector<ChunkDescriptor>& chunks);
     void reset_peer_forwarding_progress();
     std::shared_lock<std::shared_mutex> lock_forwarding_routes() const;
     std::shared_lock<std::shared_mutex> lock_installed_combine_route() const;

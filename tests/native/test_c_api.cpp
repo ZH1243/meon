@@ -386,7 +386,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     uint64_t backward_rows{};
-    if (rdma_proxy_prepare_backward_receivers(handle, 0, 0, nullptr) == 0 ||
+    if (rdma_proxy_enable_epoch_receivers(nullptr) == 0 || rdma_proxy_enable_epoch_receivers(handle) == 0 ||
+        rdma_proxy_prepare_backward_receivers(handle, 0, 0, nullptr) == 0 ||
         rdma_proxy_prepare_backward_receivers(handle, 0, 0, &backward_rows) == 0 ||
         rdma_proxy_resolve_backward_receivers(handle, 0, 2) == 0 ||
         rdma_proxy_resolve_backward_receivers(handle, 0, 1) == 0 ||

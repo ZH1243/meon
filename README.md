@@ -14,6 +14,8 @@ If the step count is unknown, open a [persistent session](docs/python-library.md
 
 For a forward-only benchmark with identical calls on every rank, add `--fixed-order` to `examples/run_forward4.py`. Meon retires routing metadata before the previous completion barrier and skips the next forward vote. [Requirements and two-node checks](docs/python-library.md#fixed-order-forwards)
 
+For a fixed schedule on H800, `examples/run_meon4.py --epoch-receivers` prepares the next receive counters ahead of time. It skips the backward call vote and the forward payload start handshake. The example keeps its per-layer barriers. `examples/run_forward4.py` also accepts this option. [Requirements and profiling](docs/python-library.md#epoch-receivers)
+
 ## First run on a Mac or Linux CPU
 
 From this checkout, with CMake 3.18+ and a C++17 compiler:

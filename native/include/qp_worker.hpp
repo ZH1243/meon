@@ -112,6 +112,8 @@ public:
     void post_initial_receives(int recv_queue_depth);
     void reserve_expected_chunks(std::size_t num_chunks);
     void configure_expected_chunks(std::size_t num_chunks);
+    // Narrow a pre-armed receive window without losing earlier completions.
+    void bind_expected_chunks(std::size_t num_chunks);
     void set_receive_immediate_callback(std::function<void(std::size_t)> callback);
 
     uint64_t send_completions() const { return send_completions_.load(); }

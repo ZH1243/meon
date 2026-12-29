@@ -47,7 +47,7 @@ class SavedForwardPool:
     def __init__(self, metadata, down, geometry, inverse, slots, rows, *, validate=False):
         self.torch = down.up.torch
         self.source, self.x3 = metadata.staging.source, metadata.plan.x3
-        self.h_width = down.up.saved_h.shape[1]
+        self.h_width = down.up.gemm_dimension
         self.experts = len(down.weights)
         self.address_shape = down.inputs.scatter_row_addresses.shape[1:]
         codes = down.packed_score_codes
@@ -92,9 +92,12 @@ class SavedForward:
             return live.copy_(tensor)
 
         self.w1, self.w2 = up.weights, down.weights
+        # QuACK wrote H directly into this forward's storage. Only the
+        # descriptor-covered prefix is live, even with padded source lists.
+        self.h = up.saved_h[:rows]
+        if len(self.h) != rows or (rows and slot is not None and self.h.data_ptr() != slot.h.data_ptr()):
+            raise RuntimeError("up GEMM did not bind this forward's saved H storage")
         scope = up.torch.cuda.nvtx.range if up.x_pool.is_cuda else nullcontext
-        with scope("meon/forward/save_h"):
-            self.h = snapshot(up.saved_h[:rows], "h")
         with scope("meon/forward/pack_input"):
             indices = up.pooled_a_idx[:rows]
             if slot is None:

@@ -548,7 +548,7 @@ class GroupedGemmRunner:
             # QuACK binds equally sized source prefixes within the registered index buffers.
             per_source = up_gemm_workspace_capacity_factor * initial_assignment_rows / sources
             reserve_rows = sources * math.ceil(min(first_a_idx.numel(), max(1, per_source)))
-            self.output_storage, self.preact_storage = self._reserve_activations(reserve_rows, sources)
+            self.output_storage, self.preact_storage = self._reserve_activations(reserve_rows, sources, self.save_preact)
         self._source_index_rows = None  # Fixed routes use the full registered buffers.
         if self.x_pool is not None:
             self.pooled_index_storage = self.pooled_a_idx
@@ -621,19 +621,19 @@ class GroupedGemmRunner:
             return None
         return self.torch.stack(self.route_weights)
 
-    def _allocate_activations(self, rows):
+    def _allocate_activations(self, rows, shared_preact):
         output = self.output_storage.new_empty((rows, self.output_storage.shape[1]))
-        preact = output.new_empty((rows, self.gemm_dimension)) if self.save_preact else None
+        preact = output.new_empty((rows, self.gemm_dimension)) if shared_preact else None
         return output, preact
 
-    def _reserve_activations(self, preferred, required):
+    def _reserve_activations(self, preferred, required, shared_preact):
         try:
-            return self._allocate_activations(preferred)
+            return self._allocate_activations(preferred, shared_preact)
         except self.torch.cuda.OutOfMemoryError:
             if preferred == required:
                 raise
         # Release the failed pair before retrying at the required live extent.
-        return self._allocate_activations(required)
+        return self._allocate_activations(required, shared_preact)
 
     def warmup_pooled(self):
         """Resolve the real QuACK plan with one already-published, local compute tile."""
@@ -657,14 +657,17 @@ class GroupedGemmRunner:
         self.weights = weights
         self.transposed_weights = weights.transpose(1, 2) if weights is not None else None
 
-    def set_save_preact(self, enabled):
+    def release_preact(self):
         # Both the prepared plan and its bound launch capture the preact pointer.
-        if enabled != self.save_preact:
-            self._prepared_plan = self._prepared_launch = self._prepared_binding = None
-            self.save_preact = enabled
-            self.saved_h = None
+        self._prepared_plan = self._prepared_launch = self._prepared_binding = None
+        self.preact_storage = self.saved_h = None
 
-    def bind_routing(self, source_index_rows, table_rows, *, timed=None):
+    def set_save_preact(self, enabled):
+        if enabled != self.save_preact:
+            self.release_preact()
+            self.save_preact = enabled
+
+    def bind_routing(self, source_index_rows, table_rows, *, timed=None, reserve_saved_h=None):
         """Bind QuACK to live prefixes. Padding is storage, never scheduler work."""
         max_source_rows = self.index_storage[0].numel()
         if (not 1 <= source_index_rows <= max_source_rows
@@ -672,28 +675,42 @@ class GroupedGemmRunner:
             raise ValueError("native routing extents exceed their allocated storage")
         source_count = len(self.index_storage)
         output_rows = source_index_rows * source_count
-        storage = self.output_storage
+        storage, preact = self.output_storage, self.preact_storage
         if output_rows > storage.shape[0]:
             # Reserve one extra row per four live rows in each source.
             spare_per_source = (source_index_rows + 3) // 4
             capacity_rows = min(source_index_rows + spare_per_source, max_source_rows) * source_count
-            storage, self.preact_storage = self._reserve_activations(capacity_rows, output_rows)
+            storage, preact = self._reserve_activations(capacity_rows, output_rows,
+                                                       self.save_preact and reserve_saved_h is None)
 
-        if self.save_preact:
-            if self.preact_storage is None:
-                self.preact_storage = storage.new_empty((storage.shape[0], self.gemm_dimension))
-            self.saved_h = self.preact_storage[:output_rows]
         pooled = self.x_pool is not None
+        if self.save_preact:
+            if reserve_saved_h is not None:
+                if not pooled:
+                    raise ValueError("direct saved H requires a pooled up GEMM")
+                preact = reserve_saved_h(output_rows)
+                # Only the flat pooled index prefix needs to fit H. Logical
+                # per-source lists retain their common padded extent.
+                output_rows = min(output_rows, len(preact))
+            elif preact is None:
+                preact = storage.new_empty((storage.shape[0], self.gemm_dimension))
+            self.saved_h = preact[:output_rows]
         if self._prepared_plan_factory is not None:
             plan = self._prepared_plan
-            if plan is None or storage is not self.output_storage:
+            if plan is None or storage is not self.output_storage or preact is not self.preact_storage:
+                # QuACK requires equal M capacities for both fixed outputs.
+                # Their backing allocations can grow independently.
+                postact_out, preact_out = storage, preact
+                if preact is not None and len(storage) != len(preact):
+                    capacity = min(len(storage), len(preact))
+                    postact_out, preact_out = storage[:capacity], preact[:capacity]
                 plan = self._prepared_plan_factory(
                     self.x_pool if pooled else self.x_buffers, self.weights,
                     A_idx=self.pooled_index_storage if pooled else self.index_storage,
                     gather_work_table=self.pooled_table_storage if pooled else self.table_storage,
                     gather_work_table_ready=self.ready_rows,
-                    postact_out=storage, config=self.activation_config, sm_count=self.sm_count,
-                    **({"preact_out": self.preact_storage} if self.save_preact else {}))
+                    postact_out=postact_out, config=self.activation_config, sm_count=self.sm_count,
+                    **({"preact_out": preact_out} if preact_out is not None else {}))
             bind_launch = getattr(plan, "bind_launch", None)
             if bind_launch is not None:
                 if timed is not None:
@@ -705,6 +722,10 @@ class GroupedGemmRunner:
                     self.pooled_work_table = table
                     table = self.table_storage[:table_rows]
                 self._prepared_binding = binding
+                self.__dict__.pop("a_idx", None)
+            elif pooled:
+                (self.pooled_a_idx,), self.pooled_work_table, output, launch = plan.bind(output_rows, table_rows)
+                table = self.table_storage[:table_rows]
                 self.__dict__.pop("a_idx", None)
             else:
                 self.a_idx, table, output, launch = plan.bind(source_index_rows, table_rows)
@@ -721,7 +742,7 @@ class GroupedGemmRunner:
         self._source_index_rows = source_index_rows
         self.__dict__.pop("route_weights", None)
         self.__dict__.pop("route_weights_stacked", None)
-        self.output_storage, self.output = storage, output
+        self.output_storage, self.output, self.preact_storage = storage, output, preact
         self.work_table = table
         self.empty_epoch = table_rows == 0
 
@@ -2945,6 +2966,8 @@ def proxy_iterations(
 
             def finish_reservation():
                 if delayed_backward:
+                    # The warmup tile was the last user of the shared H.
+                    grouped_gemm.release_preact()
                     backward.saved_forward_pool = training.reserve_saved_forwards(down, down_options, async_scatter)
                     if (use_native_publication and return_maps is not None
                             and getattr(library, "rdma_proxy_prepare_backward_receivers", None) is not None
@@ -3136,6 +3159,10 @@ def proxy_iterations(
         if delayed_backward and control.combined_backward:
             control.submit_activation = partial(coordinator.submit, backward.bind_saved, kernel_stream)
         bind_routing = grouped_gemm.bind_routing
+        if delayed_backward:
+            # Both the coordinator and the submission thread bind here, once
+            # per installed route, including a rank with zero expert rows.
+            bind_routing = partial(bind_routing, reserve_saved_h=backward.reserve_saved_h)
         submit_coordinator = coordinator.submit
         launch_up = grouped_gemm.launch
         query_launch_state = publication_state
@@ -3336,6 +3363,10 @@ def proxy_iterations(
             if delayed_backward:
                 with control.scope("meon/forward/release_forward"):
                     backward_call("release_forward", iteration)
+                if save and backward.saved_forward_pool is None:
+                    # Projection checks have finished. Keep per-call H alive
+                    # only through the returned context, not the last launch.
+                    grouped_gemm.release_preact()
             elif backward is not None:
                 backward_ms, dw2_ms, dw1_ms, dx_gemm_ms, dx_combine_ms = backward.run(
                     iteration, kernel_stream, down, coordinator, backward_call,
@@ -3670,7 +3701,7 @@ def proxy_iterations(
                                           captured=captured)
                 del captured
             elif overlap_save and save and kernel_error is None:
-                # Outgoing RDMA reads the node sums. Capture H, packed X and
+                # Outgoing RDMA reads the node sums. Capture packed X and
                 # the route on the compute stream while those sends finish.
                 wait_for_save_reset(payload, down.reset_end, combine)
                 saved = finish_iteration(iteration, routing_stats,
@@ -3801,8 +3832,10 @@ def proxy_iterations(
             finally:
                 # A setup or runtime exception can keep this generator frame alive.
                 # Drop the slot pool after the stream joins and native shutdown.
-                if backward is not None:
+                if delayed_backward and backward is not None:
+                    backward.discard_forward()
                     backward.saved_forward_pool = None
+                    grouped_gemm.release_preact()
 
 
 def worker_parser(parser_class=argparse.ArgumentParser):

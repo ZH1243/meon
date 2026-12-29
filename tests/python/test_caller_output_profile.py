@@ -6,6 +6,28 @@ import unittest
 
 
 class CallerOutputProfileTests(unittest.TestCase):
+    def test_saved_h_allocations_before_capture_and_legacy_copies(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE StringIds(id, value);
+            CREATE TABLE NVTX_EVENTS(globalTid, text, textId, start, end);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(globalTid, correlationId, start, end, nameId);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(globalPid, correlationId, bytes, copyKind);
+            INSERT INTO StringIds VALUES (1, 'cudaMalloc_v3020');
+            INSERT INTO NVTX_EVENTS VALUES (2, 'meon/forward/allocate_saved_slot', NULL, 1, 5),
+                (1, 'meon/forward/save_for_backward', NULL, 10, 20),
+                (1, 'meon/forward/pack_input', NULL, 11, 14);
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (2, 1, 2, 3, 1), (1, 2, 16, 17, 2);
+            INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (0, 2, 1114256, 8);
+        """)
+        sql = Path(__file__).resolve().parents[2] / "scripts/saved_forward_allocations.sql"
+        counts, largest, _ = sql.read_text().split(";")
+        self.assertEqual(db.execute(counts).fetchone(), (1, 1, 0, 1, 1, 0, 0, 0))
+        self.assertEqual(db.execute(largest).fetchone(), (1114256,))
+        db.execute("INSERT INTO NVTX_EVENTS VALUES (1, 'meon/forward/save_h', NULL, 15, 19)")
+        self.assertEqual(db.execute(counts).fetchone(), (1, 1, 0, 1, 1, 1, 0, 0))
+
     def test_scope_malloc_and_optimizer_activity_to_rank_and_step(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)

@@ -386,9 +386,11 @@ Set these options one per line in `config/two_node_torchrun.args` or `config/h80
 
 `--reserve-saved-forward-slots` sets how many **simultaneously outstanding saved forwards** have a slot ready at startup. If omitted from all configuration, the worker falls back to zero slots. `--saved-for-backward-slot-capacity-factor` sets each slot's initial capacity to `ceil(factor * top_k * T)` rows of packed X with width `D` and interleaved SwiGLU H with width `2*I`. The older flags `--num-moe-layers` and `--saved-row-capacity-factor` remain aliases.
 
-`--up-gemm-workspace-capacity-factor` sizes the **shared** up-GEMM output A and working preactivation H, which successive layers reuse. The worker rounds the scaled balanced load up to equal per-source prefixes and caps each prefix at its registered index capacity. Backward warmup also uses this workspace's row count for its shared activation-gradient scratch. Both capacity factors default to 1.5 and accept finite positive values. At 8,192 tokens per GPU and top-8 routing, 1.5 gives 98,304 rows per saved slot and 98,304 shared workspace rows. Overriding only `--up-gemm-workspace-capacity-factor=1.25` gives 81,920 shared rows. The startup log's `output_capacity_rows` reports the shared workspace. [Up-GEMM reservation and growth](architecture.md#up-scatter-and-down)
+`--up-gemm-workspace-capacity-factor` sizes the **shared** up-GEMM output A and the temporary H used for warmup. Training releases the temporary H before reserving saved slots. The worker rounds the scaled balanced load up to equal per-source prefixes and caps each prefix at its registered index capacity. Backward warmup also uses this workspace's row count for its shared activation-gradient scratch. Both capacity factors default to 1.5 and accept finite positive values. At 8,192 tokens per GPU and top-8 routing, 1.5 gives 98,304 rows per saved slot and 98,304 shared workspace rows. Overriding only `--up-gemm-workspace-capacity-factor=1.25` gives 81,920 shared rows. The startup log's `output_capacity_rows` reports the shared workspace. [Up-GEMM reservation and growth](architecture.md#up-scatter-and-down)
 
-A saved forward copies its live H prefix and gathers X directly into the corresponding slot prefix in the committed GEMM row order. The slot also holds the packed scores, source/slot codes and scatter addresses. Its local dispatch list holds up to `T` tokens. The down-GEMM table and prefixes use the expert-block, column-group and wave counts. Return counts use one entry per source and optional inverse maps use the per-source token capacity. Enabling `--check-projections` also reserves the independent reference's source lists, up table and expert IDs. Registered transport buffers and backward workspaces stay shared. Each context retains its bound weights and native route snapshot.
+The worker reserves the saved forward's destination before launching the up GEMM. Both prepared and eager QuACK launches write H directly into that slot, or into a per-call tensor with `--reserve-saved-forward-slots=0`. Capture retains the live H prefix and gathers X in the same packed row order. At a balanced 65,536 assignments with 4,096 BF16 preactivation columns, this removes a 512 MiB device copy per GPU per forward. Reading `ctx.saved_h` explicitly still returns a separate caller-owned copy.
+
+The slot also holds the packed scores, source/slot codes and scatter addresses. Its local dispatch list holds up to `T` tokens. The down-GEMM table and prefixes use the expert-block, column-group and wave counts. Return counts use one entry per source and optional inverse maps use the per-source token capacity. Enabling `--check-projections` also reserves the independent reference's source lists, up table and expert IDs. Registered transport buffers and backward workspaces stay shared. Each context retains its bound weights and native route snapshot.
 
 On the H800 profile, each saved forward also keeps both combine maps and their domain lengths. At 8,192 tokens per GPU this costs 1,114,256 bytes of GPU memory per slot (about 3.19 MiB for three slots). Backward restores both maps in one device copy during gradient dispatch. The optimization is automatic when the worker reports `Native return maps reserved`. It also applies to per-forward allocations with `--reserve-saved-forward-slots=0`. Older backends without packed maps retain the CPU rebuild path.
 
@@ -888,7 +890,7 @@ for slots in 0 3; do
 done
 ```
 
-Expect 120 saves and eight save threads per node. `expanded_saves` counts saves that grew a slot or exceeded the slot count. With all routes fitting the three reserved slots, it should be zero, and both `h_mallocs` and `x_mallocs` should be zero. `raw_without_expansion` counts every raw `cudaMalloc` anywhere in those fitting save ranges. The second result converts the largest device copy in a full-size save to H rows using 8,192 bytes per row. The older report has an empty `h_mallocs` column because its H copy predates the separate NVTX label. The numerical acceptance check is the three-step `--check` run above. [Allocation query](../scripts/saved_forward_allocations.sql)
+Expect 120 saves and eight save threads per node. With direct H stores, both configurations should have zero `h_copy_ranges`. The remaining device copies inside capture are metadata. Verify that the large H copy has disappeared and the packed-X gather still runs. `expanded_saves` counts extra or grown slots, including allocations on the binding thread before the GEMM. `slot_mallocs` counts raw allocations during this growth. `h_mallocs` counts them during per-call H allocation or the old H copy, and `x_mallocs` covers the X gather. With all routes fitting the three reserved slots, all four counts should be zero. Compare forward and full-step wall time as well as capture time, since binding now includes slot checkout. [Allocation query](../scripts/saved_forward_allocations.sql)
 
 ### Compare native and Gloo training control
 
@@ -1045,6 +1047,39 @@ Keep node and process ID together when combining CSVs. Compare `host_step_ms` at
 For a long CPU memory comparison, rerun each command with a larger outer count such as `--num_iterations=10000` and omit `--report-timings` and Nsight. Sample the worker PIDs with `pidstat -r -p ALL 10` on each host. Compare resident memory after warmup and near the end of the loop with the same number of live contexts. Send logs to files to keep terminal capture separate from the worker measurements.
 
 ## Verification
+
+### Direct SwiGLU preactivation stores
+
+Host checks used an Apple M1 Max on macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and a Debug mock build without CUDA or verbs. The native suite passed 50 tests and skipped eight. Python discovery reported 374 tests, 22 skips and no failures. Both Gloo checks passed on two local ranks using loopback. Host tests simulate QuACK launches and check the H destination, reverse replay, empty ranks, slot growth and cancellation. The external QuACK interface was inspected at `d57a58d`.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+QUACK_ROOT="$PWD/../quack_for_communication_overlap" OMP_NUM_THREADS=1 \
+  MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" \
+  /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+torchrun --master_addr=127.0.0.1 --master_port=29968 --nnodes=1 --nproc_per_node=2 \
+  --rdzv_conf=timeout=15 --module unittest -q \
+  test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph \
+  test_delayed_backward.SavedBufferTests.test_forward_only_gloo_admission_retry_and_peer_close
+```
+
+The following GPU checks remain pending. On Hopper, run the composition test with `QUACK_ROOT` set. Then run the training commands on both hosts with the [two-node launcher](#compare-persistent-and-finite-sessions-on-h800). The smaller checked runs compare each layer's output and all four gradients. The full-size trace should show zero `h_copy_ranges` and no H-sized copy under `meon/forward/save_for_backward`. Compare full-step time and peak allocation with a matching baseline.
+
+```bash
+PYTHONPATH=tests/python python -m unittest -v test_worker_composition.CompositionCudaTests.test_pooled_hopper_direct_saved_h
+for slots in 3 0; do
+    "${launch[@]}" examples/run_meon4.py --num_iterations=3 --check --num_tokens=1024 \
+        --token_dimension=1024 --reserve-saved-forward-slots="$slots" || exit 1
+done
+stem="meon-direct-h-node${NODE_RANK}"
+nsys profile --trace=cuda,nvtx --sample=none -o "$stem" "${launch[@]}" examples/run_meon4.py \
+    --num_iterations=5 --report-peak-memory --report-timings
+nsys export --type=sqlite --output="$stem.sqlite" "$stem.nsys-rep"
+sqlite3 -header -column "$stem.sqlite" < scripts/saved_forward_allocations.sql
+```
 
 ### V4 barriers before each pass
 

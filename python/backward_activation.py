@@ -103,6 +103,7 @@ class BackwardActivation:
     scope = nullcontext
     packed_x_storage = None
     saved_forward_pool = None
+    _forward_slot = None
 
     def __init__(self, torch, metadata, up, outputs=None, *, dx_use_forward_w1=False):
         from quack.epilogue.library import dgated_mod
@@ -258,21 +259,49 @@ class BackwardActivation:
         return rows, partial(run_gemm_epi_plan, self._plan, up.x_pool, weights, self.dh, h, args,
                              A_idx=idx, gather_table=table, gather_table_ready=up.ready_rows)
 
+    def reserve_saved_h(self, padded_rows):
+        """Choose this forward's H destination before the up GEMM can start polling."""
+        if self._forward_slot is not None:
+            raise RuntimeError("previous saved forward is still being captured")
+        pool = self.saved_forward_pool
+        rows = padded_rows
+        if pool is None or padded_rows > pool.initial_rows:
+            # Only the packed rows are written. Avoid growing all the slot's
+            # buffers to the longest source list times the number of sources.
+            meta, count = self.metadata, ctypes.c_uint64()
+            meta._check(meta.library.rdma_proxy_get_computation_num_tokens(meta.handle, ctypes.byref(count)),
+                        "querying packed rows for saved H")
+            rows = count.value
+            if rows > padded_rows:
+                raise RuntimeError("packed rows exceed the pooled up-GEMM extent")
+        if pool is None:
+            with self.torch.cuda.nvtx.range("meon/forward/allocate_saved_h"):
+                return self.send.new_empty((rows, self.up.gemm_dimension))
+        self._forward_slot = pool.acquire(rows)
+        return self._forward_slot.h
+
+    def discard_forward(self):
+        """Release a checkout abandoned before capture, after joining its GPU users."""
+        if self._forward_slot is not None:
+            self._forward_slot.in_use = False
+            self._forward_slot = None
+
     def save_forward(self, stream, down, *, validate):
         from meon.saved_forward import SavedForward
         with self.torch.cuda.stream(stream), self.torch.cuda.nvtx.range("meon/forward/save_for_backward"):
-            slot = saved = None
             try:
-                if self.saved_forward_pool is not None:
-                    slot = self.saved_forward_pool.acquire(down.routes)
-                saved = SavedForward(self.metadata, down, validate=validate, slot=slot)
-                return saved
-            finally:
+                if self.saved_forward_pool is not None and self._forward_slot is None:
+                    raise RuntimeError("saved forward has no reserved H destination")
+                saved = SavedForward(self.metadata, down, validate=validate, slot=self._forward_slot)
+            except BaseException:
                 # Even a partial capture may have enqueued reads of the receive
                 # pool. Join them before the collective save vote or teardown.
                 stream.synchronize()
-                if saved is None and slot is not None:
-                    slot.in_use = False
+                self.discard_forward()
+                raise
+            stream.synchronize()
+            self._forward_slot = None  # The context now owns the slot through backward retirement.
+            return saved
 
     def run(self, iteration, stream, down, coordinator, native_call, *, validate, grad_output=None, outputs=None,
             saved=None, reset_stream=None, defer_completion=None, prepared_rows=None, activation=None):

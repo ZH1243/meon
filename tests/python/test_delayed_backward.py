@@ -256,14 +256,13 @@ class DelayedBackwardTests(unittest.TestCase):
 
         pool = torch.empty(8, 3)
         indices = torch.empty(8, dtype=torch.int32)
-        h = torch.empty(8, 4)
         wave_table = torch.empty(4, 4, dtype=torch.int32)
         prefix = torch.empty(3, dtype=torch.int32)
         addresses = torch.empty(8, 2, dtype=torch.long)
         weights = torch.empty(8)
         codes = torch.empty(8, dtype=torch.int16)
         x3 = torch.empty(7, dtype=torch.int32)
-        up = SimpleNamespace(torch=torch, x_pool=pool, saved_h=h, pooled_a_idx=indices,
+        up = SimpleNamespace(torch=torch, x_pool=pool, gemm_dimension=4, pooled_a_idx=indices,
                              output_storage=torch.empty(8, 2), pooled_index_storage=indices,
                              table_storage=wave_table)
         down = DownProjectionRunner.__new__(DownProjectionRunner)
@@ -293,7 +292,10 @@ class DelayedBackwardTests(unittest.TestCase):
             rows = len(order)
             pool.copy_(torch.arange(24).reshape_as(pool) + 100 * layer)
             indices[:rows] = torch.tensor(order, dtype=indices.dtype)
-            h.copy_(torch.arange(32).reshape_as(h) + 200 * layer)
+            slot = buffer_pool.acquire(rows) if reserve else None
+            up.saved_h = slot.h[:rows] if reserve else torch.empty(rows, 4)
+            up.saved_h.copy_(torch.arange(rows * 4).view(rows, 4) + 200 * layer)
+            version = up.saved_h._version
             up.work_table = wave_table[:min(3, rows)]
             up.weights = torch.full((3, 4, 3), layer + 1.).mT
             down.weights = torch.full((3, 2, 3), 10. + layer)
@@ -315,10 +317,13 @@ class DelayedBackwardTests(unittest.TestCase):
             offsets = torch.tensor([0, 0, min(2, rows), rows])
             down.inputs = DownInputs(pool, pool, offsets, up.work_table, prefix, addresses[:rows], weights[:rows])
             down.publish_empty_down = Mock()
-            saved = SavedForward(meta, down, validate=False, slot=buffer_pool.acquire(rows) if reserve else None)
+            saved = SavedForward(meta, down, validate=False, slot=slot)
+            self.assertEqual(saved.h.data_ptr(), up.saved_h.data_ptr())
+            self.assertEqual(up.saved_h._version, version)
             live.append((saved, order, sources, slots, compact, addresses[:rows].clone(), up.weights, down.weights))
 
-        for slab in (pool, h, wave_table, prefix, addresses, weights, codes, x3, indices, down.return_exchange.rows_host,
+        up.saved_h = None
+        for slab in (pool, wave_table, prefix, addresses, weights, codes, x3, indices, down.return_exchange.rows_host,
                      inverse):
             slab.fill_(-1)
         for layer in (2, 1, 0):
@@ -327,7 +332,7 @@ class DelayedBackwardTests(unittest.TestCase):
                 rows = len(order)
                 expected_x = torch.arange(24).reshape_as(pool)[torch.tensor(order, dtype=torch.long)] + layer * 100
                 torch.testing.assert_close(saved.packed_x, expected_x.float())
-                torch.testing.assert_close(replay.up.saved_h, (torch.arange(32).reshape_as(h)[:rows] + layer * 200).float())
+                torch.testing.assert_close(replay.up.saved_h, (torch.arange(32).view(8, 4)[:rows] + layer * 200).float())
                 self.assertIs(replay.up.weights, w1)
                 self.assertIs(replay.weights, w2)
                 self.assertEqual(replay.combine_valid_rows.tolist(), counts[layer])
@@ -869,7 +874,7 @@ class SavedBufferTests(unittest.TestCase):
         indices = torch.empty(tokens, dtype=torch.int32)
         table = torch.empty(tokens, 4, dtype=torch.int32)
         self.up = SimpleNamespace(torch=torch, x_pool=torch.empty_like(source), pooled_a_idx=indices,
-            saved_h=torch.empty(tokens, 2 * intermediate), pooled_index_storage=indices, table_storage=table,
+            gemm_dimension=2 * intermediate, pooled_index_storage=indices, table_storage=table,
             output_storage=torch.empty(tokens, intermediate))
         self.down = DownProjectionRunner.__new__(DownProjectionRunner)
         self.down.up, self.down._written_output_rows = self.up, None
@@ -886,6 +891,14 @@ class SavedBufferTests(unittest.TestCase):
         self.down.inputs = SimpleNamespace(scatter_row_addresses=self.addresses)
         self.capture = BackwardActivation.__new__(BackwardActivation)
         self.capture.torch, self.capture.metadata = torch, self.meta
+        self.capture.up, self.capture.send = self.up, source
+
+        def count_rows(handle, count):
+            ctypes.cast(count, ctypes.POINTER(ctypes.c_uint64))[0] = self.down.routes
+            return 0
+
+        self.meta.library = SimpleNamespace(rdma_proxy_get_computation_num_tokens=Mock(side_effect=count_rows))
+        self.meta.handle, self.meta._check = None, lambda status, message: self.assertEqual(status, 0, message)
 
     def start_proxy(self, slots=None, factor=None, *, validate=False, **options):
         from down_wave_schedule import DownWaveGeometry
@@ -947,7 +960,9 @@ class SavedBufferTests(unittest.TestCase):
         up.weights, down.weights, down.routes = call.w1, call.w2, rows
         x = self.meta.staging.source[tokens]
         gate, other = (x @ call.w1[0]).chunk(2, dim=1)
-        up.saved_h[:rows] = torch.stack((gate, other), dim=2).flatten(1)
+        if call.save:
+            up.saved_h = self.capture.reserve_saved_h(len(up.x_pool))
+            up.saved_h[:rows] = torch.stack((gate, other), dim=2).flatten(1)
         self.codes[:rows] = slots
         self.addresses[:rows, 0] = tokens
         self.weights[:rows] = self.meta.session.weights[0][tokens, slots]
@@ -964,6 +979,8 @@ class SavedBufferTests(unittest.TestCase):
         call.output.zero_().index_add_(0, tokens, ((torch.nn.functional.silu(gate) * other) @ call.w2[0])
                                       * down.route_weights[:, None])
         saved = self.capture.save_forward(self.stream, down, validate=self.validate) if call.save else None
+        if rows and call.save:
+            self.assertEqual(saved.h.data_ptr(), up.saved_h.data_ptr())
         return call.output, saved
 
     @staticmethod
@@ -1358,6 +1375,27 @@ class SavedBufferTests(unittest.TestCase):
         self.checked_backward(large, torch.randn(8, 3))
         self.assertEqual([self.pointers(slot) for slot in pool.slots], pointers)
 
+    def test_saved_h_reservation_uses_padding_only_as_an_upper_bound(self):
+        pool = self.start_proxy(2, 0.125)
+        query = self.meta.library.rdma_proxy_get_computation_num_tokens
+        _, live = self.checked_forward(5)
+        query.assert_not_called()
+        # The padded extent exceeds the slot, but the packed rows fit.
+        h = self.capture.reserve_saved_h(16)
+        query.assert_called_once()
+        self.assertEqual(len(h), 8)
+        self.assertIs(pool.slots[1].h, h)
+        with self.assertRaisesRegex(RuntimeError, "still being captured"):
+            self.capture.reserve_saved_h(8)
+        self.capture.discard_forward()
+        self.assertTrue(pool.slots[0].in_use)
+        self.assertFalse(pool.slots[1].in_use)
+        self.down.routes = 17
+        with self.assertRaisesRegex(RuntimeError, "exceed"):
+            self.capture.reserve_saved_h(16)
+        self.assertFalse(pool.slots[1].in_use)
+        self.checked_backward(live, torch.randn(8, 3))
+
     def test_reserved_autograd_and_close_with_an_outstanding_forward(self):
         from run_meon2 import dense_partial
 
@@ -1446,6 +1484,7 @@ class SavedBufferTests(unittest.TestCase):
         self.assertEqual([self.pointers(slot) for slot in pool.slots], initial)
         self.assertFalse(pool.slots[1].in_use)
         self.stream.reset_mock()
+        self.up.saved_h = self.capture.reserve_saved_h(3)
         with patch.object(torch, "index_select", side_effect=RuntimeError("gather")), self.assertRaisesRegex(RuntimeError, "gather"):
             self.capture.save_forward(self.stream, self.down, validate=False)
         self.stream.synchronize.assert_called_once()

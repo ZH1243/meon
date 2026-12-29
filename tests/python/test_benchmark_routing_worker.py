@@ -483,7 +483,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             gemm_dimension = 4
             saved_h = ("h0", "h1")
 
+            def release_preact(self):
+                events.append(("release-H",))
+
             def set_save_preact(self, enabled):
+                self.save_preact = enabled
                 events.append(("write-H", enabled))
 
             def bind_weights(self, weight):
@@ -510,8 +514,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 events.append(("up-warmup",))
                 return 1
 
-            def bind_routing(self, source_rows, rows, *, timed=None):
+            def bind_routing(self, source_rows, rows, *, timed=None, reserve_saved_h=None):
                 self.epoch = getattr(self, "epoch", -1) + 1
+                if reserve_saved_h is not None and self.save_preact:
+                    reserve_saved_h(source_rows * world_size)
+                    events.append(("reserve-H", self.epoch))
                 test.assertEqual(timed is not None, trace_up_launch and (self.epoch > 0 or first_reserved))
                 self.empty_epoch = not rows
                 self.extents = (source_rows, rows)
@@ -665,6 +672,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     down.finish_iteration()
                     return 1., 2., 3., 4., 5.
                 controller = Mock()
+                controller.discard_forward.side_effect = lambda: events.append(("discard-forward",))
                 controller.run.side_effect = run
                 if proxy is not None:
                     # Exercise the actual backward dispatch, dX submission and
@@ -911,6 +919,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertIs(output, destination)
                 self.assertIn(("forward-output", output), events)
                 self.assertEqual(h, ("saved", epoch))
+                self.assertLess(events.index(("release-H",)), events.index(("reserve-H", epoch)))
+                self.assertLess(events.index(("reserve-H", epoch)), events.index(("save", epoch)))
+                if rows:
+                    self.assertLess(events.index(("reserve-H", epoch)), events.index(("up",)))
                 self.assertIn(("retire", epoch), events)
                 self.assertIn(("forward-done", epoch), events)
                 self.assertNotIn(("backward-start", epoch), events)
@@ -990,6 +1002,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                         output, saved = engine.send(call)
                     self.assertIs(output, call.output)
                     self.assertIn(("retire", epoch), events)
+                    self.assertEqual(events.count(("reserve-H", epoch)), int(save))
                     if save:
                         self.assertLess(events.index(("save", epoch)), events.index(("saved-forward-done", epoch)))
                         self.assertNotIn(("forward-done", epoch), events)
@@ -2465,6 +2478,22 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         self.assertIn(("close", False), events)
         self.assertNotIn(("retire", 0), events)
         self.assertNotIn(("install", 1), events)
+
+    def test_training_launch_failure_drains_before_abandoning_saved_h(self):
+        def drive(engine, training, events):
+            next(engine)
+            engine.send(worker.ForwardCall("w1", "w2", object(), True))
+
+        for thread in ("submission", "coordinator"):
+            with self.subTest(thread=thread), patch("down_wave_schedule.DownWaveSchedule.reserve_if_supported"):
+                events, _ = self.run_worker(
+                    compute=True, first_reserved=True, early=True, native_publication=True,
+                    metadata_before_staging=True, up_gemm_bind_thread=thread, scatter_publication="threaded",
+                    native_returns=True, inter_combine=True, weighted_routes=True, down_output_reset="end-of-iteration",
+                    down_factory=self.down_factory, backward=True, training_driver=drive, fail_up=True)
+                order = [("reserve-H", 0), ("up",), ("cancel", 0), ("join-stream",), ("discard-forward",)]
+                self.assertEqual(sorted(order, key=events.index), order)
+                self.assertNotIn(("save", 0), events)
 
     def test_communication_only_prepares_every_epoch(self):
         events, result = self.run_worker()

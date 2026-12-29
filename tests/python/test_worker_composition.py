@@ -188,6 +188,14 @@ class CompositionCudaTests(unittest.TestCase):
                 self._composition(128, 4, policy="distinct", preparation=preparation, pooled=True,
                                   prepared_pool=preparation == "threaded")
 
+    def test_pooled_hopper_direct_saved_h(self):
+        if self.arch != 9:
+            self.skipTest("pooled up GEMM requires Hopper")
+        for prepared in (True, False):
+            with self.subTest(prepared=prepared):
+                self._composition(128, 4, policy="distinct", preparation="threaded", pooled=True,
+                                  prepared_pool=prepared, direct_h=True)
+
     def test_end_of_iteration_reset_preserves_weighted_composition(self):
         for preparation in ("gpu", "per-batch", "deferred", "threaded"):
             with self.subTest(preparation=preparation):
@@ -219,7 +227,7 @@ class CompositionCudaTests(unittest.TestCase):
     def _composition(self, tile_m, sm_count, policy=None, preparation="gpu",
                      publication_default=False, up_sm_counts=None, output_reset="before-down",
                      pooled=False, defer_wave_schedule=False, external_waves=False, cancel_up=False,
-                     prepared_pool=False):
+                     prepared_pool=False, direct_h=False):
         torch = self.torch
         single_upload = preparation in ("deferred", "threaded")
         root = Path(os.environ.get("QUACK_ROOT", PYTHON_DIR.parents[1] / "quack_for_communication_overlap"))
@@ -287,8 +295,8 @@ class CompositionCudaTests(unittest.TestCase):
             num_experts=2, output_dimension=intermediate, activation="swiglu",
             tile_m=tile_m, tile_n=tile_n, tile_k=None, cluster_m=cluster_m,
             max_swizzle_size=1, quack_root=root,
-            routing_extents=(capacity, len(rows)) if prepared_pool else None,
-            prepared_up_gemm=True if prepared_pool else None,
+            routing_extents=(capacity, len(rows)) if prepared_pool or direct_h else None,
+            prepared_up_gemm=prepared_pool if prepared_pool or direct_h else None, save_preact=direct_h,
             sm_count=None if up_sm_counts is None else up_sm_counts[0])
         expert_counts = [sum(values[expert] for values in counts) for expert in range(2)]
         routes = sum(expert_counts)
@@ -465,7 +473,14 @@ class CompositionCudaTests(unittest.TestCase):
 
         publish()
         publication.synchronize()
+        saved_h = []
         for iteration in range(3):
+            if direct_h:
+                # Same weights and pooled inputs, different live H destinations.
+                # Leave padding on one launch and use the exact row count on the others.
+                dest = up.output.new_full((routes + iteration % 2, 2 * intermediate), float("nan"))
+                up.bind_routing(capacity, len(rows), reserve_saved_h=lambda _: dest)
+                self.assertEqual(up.saved_h.data_ptr(), dest.data_ptr())
             if defer_wave_schedule:
                 down = worker.DownProjectionRunner(torch, up, expert_counts, options,
                                                    trace_configure=configure_trace, previous=down,
@@ -564,6 +579,11 @@ class CompositionCudaTests(unittest.TestCase):
             self.assertEqual(down.inputs.ready_groups.item(), hidden // tile_n)
             self.assertTrue(torch.isnan(up.output[routes:]).all().item())
             validation.check_projections(torch, up, down, routes, column_chunk=128)
+            if direct_h:
+                self.assertTrue(torch.isnan(dest[routes:]).all().item())
+                for previous, expected in saved_h:
+                    torch.testing.assert_close(previous, expected, atol=0, rtol=0)
+                saved_h.append((dest[:routes], dest[:routes].clone()))
             expected = torch.zeros(input_rows, hidden, device="cuda")
             for selected, output in zip(indices, down.collected_combine_outputs()):
                 expected.index_add_(0, selected.long(), output.float())

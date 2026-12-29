@@ -202,6 +202,49 @@ class DynamicRoutingTests(unittest.TestCase):
                         self.assertIsNone(operand)
                         self.assertIsNone(up.saved_h)
 
+    def test_direct_saved_h_changes_with_fixed_weights_and_independent_capacities(self):
+        def launch(*args, A_idx, postact_out, preact_out, **kwargs):
+            self.assertEqual(len(A_idx), len(postact_out))
+            self.assertEqual(len(A_idx), len(preact_out))
+            preact_out.fill_(layer)
+
+        def new_plan(pool, weights, *, A_idx, gather_work_table, postact_out, preact_out, **options):
+            self.assertEqual(len(preact_out), len(postact_out))
+
+            def bind_launch(rows, work):
+                self.assertLessEqual(rows, len(preact_out))
+                return SimpleNamespace(indices=(A_idx[:rows],), table=gather_work_table[:work],
+                                       output=postact_out[:rows], launch=partial(
+                                           launch, A_idx=A_idx[:rows], postact_out=postact_out[:rows],
+                                           preact_out=preact_out[:rows]))
+            return SimpleNamespace(bind_launch=bind_launch)
+
+        modules = {"quack.gemm_interface": SimpleNamespace(gemm_act=launch),
+                   "quack.hopper_swiglu_gather": SimpleNamespace(
+                       HopperSwiGLUGatherPlan=SimpleNamespace(from_pooled=new_plan))}
+        for prepared in (True, False):
+            with self.subTest(prepared=prepared), self.up_runner_factory(pooled=True, **modules) as make_up:
+                up = make_up(activation="swiglu", prepared_up_gemm=prepared, save_preact=True,
+                             initial_assignment_rows=4)
+                up.release_preact()
+                live = []
+                # Identical consecutive shapes, source padding, empty rank,
+                # then A growth with an independently larger saved slot.
+                for layer, (source_rows, capacity) in enumerate(((3, 6), (3, 6), (3, 4), (1, 0), (4, 12))):
+                    dest = up.output_storage.new_full((capacity, up.gemm_dimension), -1)
+                    reserve = Mock(return_value=dest)
+                    up.bind_routing(source_rows, int(capacity > 0), reserve_saved_h=reserve)
+                    reserve.assert_called_once_with(2 * source_rows)
+                    up.launch()
+                    rows = min(capacity, 2 * source_rows)
+                    self.assertEqual(len(up.saved_h), rows)
+                    self.assertEqual(up.saved_h.data_ptr(), dest.data_ptr())
+                    self.assertEqual([len(idx) for idx in up.a_idx], [source_rows] * 2)
+                    self.assertTrue((dest[rows:] == -1).all())
+                    live.append(dest[:rows])
+                for index, h in enumerate(live):
+                    self.assertTrue((h == index).all())
+
     def test_first_reservation_keeps_exchange_slots_and_grows_paired_activations(self):
         launch = Mock()
         with self.up_runner_factory(pooled=True, weighted=True, **{

@@ -71,7 +71,7 @@ def check_activation_gradient(torch, up, down, dh, weighted_a, *, batches=None):
 
 
 def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call, *, restore_maps=None,
-                         prepared_rows=None, collect_statistics=True):
+                         prepared_rows=None, collect_statistics=True, scope=nullcontext):
     if prepared_rows is None:
         native_rows = ctypes.c_uint64()
         native_call("prepare_backward", iteration, ctypes.byref(native_rows))
@@ -80,10 +80,12 @@ def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_ca
         raise RuntimeError(f"backward descriptor count mismatch: QuACK={rows}, proxy={prepared_rows}")
     if collect_statistics:
         start = time.perf_counter_ns()
-    transport = coordinator.submit(native_call, "run_backward_payload", iteration)
+    with scope("meon/backward/submit_payload"):
+        transport = coordinator.submit(native_call, "run_backward_payload", iteration)
     try:
         if launch is not None:
-            launch()
+            with scope("meon/backward/launch_activation"):
+                launch()
         if restore_maps is not None:
             restore_maps()
     finally:
@@ -98,6 +100,7 @@ def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_ca
 
 class BackwardActivation:
     collect_statistics = True
+    scope = nullcontext
     packed_x_storage = None
     saved_forward_pool = None
 
@@ -122,6 +125,7 @@ class BackwardActivation:
         self.weight_grads = None
         self.input_grad = None
         self.dx_use_forward_w1 = dx_use_forward_w1
+        self._plan_key = self._plan = None
 
     def _prepare_gradients(self, down):
         outputs = getattr(self, "_initial_outputs", None)
@@ -186,24 +190,38 @@ class BackwardActivation:
                 self.input_grad.output = self.weight_grads.dw1 = self.weight_grads.dw2 = None
 
     def bind(self, down, up=None):
-        """Compile before the barrier so every rank can immediately dispatch and compute."""
+        up = self.up if up is None else up
+        if len(up.saved_h) < down.routes:
+            raise ValueError("preactivation storage does not cover the live routes")
+        return self._bind_activation(up, down.weights, down.route_weights, up.saved_h[:down.routes],
+                                     up.output, up.pooled_a_idx, len(up.work_table))
+
+    def bind_saved(self, stream, saved):
+        """Bind the live operands without reading the pool, descriptors or ready count."""
+        up = self.up
+        torch = self.torch
+        with self.scope("meon/backward/bind_activation"), torch.cuda.device(self.send.device), \
+                torch.inference_mode(), torch.cuda.stream(stream):
+            return self._bind_activation(up, saved.w2, saved.weights, saved.h, up.output_storage,
+                                         up.pooled_index_storage, saved.table_rows)
+
+    def _bind_activation(self, up, weights, route_weights, h, output, indices, table_rows):
         from quack.gemm_runtime.host import run_gemm_epi_plan
 
-        up = self.up if up is None else up
-        h = up.saved_h[:down.routes]
-        if self.dh_storage is None or len(self.dh_storage) < down.routes:
+        routes = len(h)
+        if self.dh_storage is None or len(self.dh_storage) < routes:
             self.dh_storage = h.new_empty(h.shape)
-        self.dh = self.dh_storage[:down.routes]
+        self.dh = self.dh_storage[:routes]
         # Forward consumers have joined. pA can overwrite A's packed rows.
-        self.weighted_a = up.output[:down.routes]
-        if not down.routes:
+        self.weighted_a = output[:routes]
+        if not routes:
             return 0, None
         args = {"mAuxOut": self.weighted_a}
         if self.score_partials is not None:
-            self._reserve_score_partials(down.routes)
-            args["mColVecReduce"] = self.score_partials[:down.routes]
-        if down.route_weights is not None:
-            args["mColVecBroadcast"] = down.route_weights[:down.routes]
+            self._reserve_score_partials(routes)
+            args["mColVecReduce"] = self.score_partials[:routes]
+        if route_weights is not None:
+            args["mColVecBroadcast"] = route_weights[:routes]
 
         def n_groups(width):
             tiles = math.ceil(width / up.tile_n)
@@ -212,14 +230,32 @@ class BackwardActivation:
                 raise ValueError("backward N tiles must be divisible by the effective swizzle")
             return tiles // swizzle
 
-        rows = len(up.work_table) // n_groups(up.gemm_dimension) * n_groups(down.weights.shape[1])
+        tiles, remainder = divmod(table_rows, n_groups(up.gemm_dimension))
+        rows = tiles * n_groups(weights.shape[1])
+        if remainder or not rows or rows > len(up.pooled_table_storage):
+            raise ValueError("invalid backward gather table extent")
         table = up.pooled_table_storage[:rows]
-        idx = up.pooled_a_idx[:down.routes]
-        plan = self.mod.gemm(
-            up.x_pool, down.weights, self.dh, h, epi_args=args, A_idx=idx, gather_work_table=table,
-            gather_work_table_ready=up.ready_rows, tile_M=up.tile_m, tile_N=up.tile_n, tile_K=up.tile_k,
-            cluster_M=up.cluster_m, max_swizzle_size=up.max_swizzle_size, sm_count=up.sm_count, _launch=False)
-        return rows, partial(run_gemm_epi_plan, plan, up.x_pool, down.weights, self.dh, h, args,
+        idx = indices[:routes]
+        if len(idx) != routes or any(len(value) != routes for value in args.values()):
+            raise ValueError("backward operands do not cover the saved routes")
+
+        # The pooled SM90 kernel takes M and the descriptor count at launch.
+        # Cache only its plan. Every binding must supply fresh tensor pointers.
+        def layout(tensor, dynamic=False):
+            shape = tensor.shape[1:] if dynamic else tensor.shape
+            return tensor.device, tensor.dtype, shape, tensor.stride()
+
+        key = (up.tile_m, up.tile_n, up.tile_k, up.cluster_m, up.max_swizzle_size, up.sm_count,
+               layout(up.x_pool), layout(weights), layout(up.ready_rows), layout(table, True),
+               layout(idx, True), layout(self.dh, True), layout(h, True),
+               tuple((name, layout(value, True)) for name, value in args.items()))
+        if key != self._plan_key:
+            self._plan = self.mod.gemm(
+                up.x_pool, weights, self.dh, h, epi_args=args, A_idx=idx, gather_work_table=table,
+                gather_work_table_ready=up.ready_rows, tile_M=up.tile_m, tile_N=up.tile_n, tile_K=up.tile_k,
+                cluster_M=up.cluster_m, max_swizzle_size=up.max_swizzle_size, sm_count=up.sm_count, _launch=False)
+            self._plan_key = key
+        return rows, partial(run_gemm_epi_plan, self._plan, up.x_pool, weights, self.dh, h, args,
                              A_idx=idx, gather_table=table, gather_table_ready=up.ready_rows)
 
     def save_forward(self, stream, down, *, validate):
@@ -239,7 +275,7 @@ class BackwardActivation:
                     slot.in_use = False
 
     def run(self, iteration, stream, down, coordinator, native_call, *, validate, grad_output=None, outputs=None,
-            saved=None, reset_stream=None, defer_completion=None, prepared_rows=None):
+            saved=None, reset_stream=None, defer_completion=None, prepared_rows=None, activation=None):
         from benchmark_metadata_backend import _generation_seed
 
         torch = self.torch
@@ -251,7 +287,9 @@ class BackwardActivation:
             if saved is not None and down.output_reset_policy == "before-down":
                 down.reset_outputs(down._written_output_rows)
             up = self.up if saved is None else down.up
-            rows, launch = self.bind(down) if saved is None else self.bind(down, up)
+            if activation is None:
+                activation = self.bind(down) if saved is None else self.bind(down, up)
+            rows, launch = activation
             self._prepare_gradients(down)
             # Local staging overwrites part of the forward pool even before backward_start.
             if saved is None:
@@ -286,7 +324,7 @@ class BackwardActivation:
             # Only a completed dispatch releases the registered send buffer for restoration.
             elapsed_ms = _dispatch_activation(iteration, stream, rows, launch, coordinator, native_call,
                                               restore_maps=restore_maps, prepared_rows=prepared_rows,
-                                              collect_statistics=self.collect_statistics)
+                                              collect_statistics=self.collect_statistics, scope=self.scope)
             try:
                 if grad_output is not None:
                     self.input_grad.output, self.weight_grads.dw1, self.weight_grads.dw2, ds = outputs

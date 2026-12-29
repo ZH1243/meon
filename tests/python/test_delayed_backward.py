@@ -613,8 +613,11 @@ class CallerExampleTests(unittest.TestCase):
             for step in range(2):
                 run_forward4.forward_step(ep, parameters, forward_buffers, step, False)
                 run_meon4.training_step(ep, parameters, training_buffers, step, False)
-        self.assertEqual(calls, [(kind, i) for i, kind in enumerate("FFFFFFBBB" * 2, 1)])
-        self.assertEqual(waits.call_count, 18)
+            self.assertEqual(calls, [(kind, i) for i, kind in enumerate("FFFFFFBBB" * 2, 1)])
+            self.assertEqual(waits.call_count, 18)
+            run_meon4.training_step(ep, parameters, training_buffers, 2, False, backward_barrier=False)
+            self.assertEqual(calls[-6:], [("F", 19), ("F", 20), ("F", 21)] + [("B", 21)] * 3)
+            self.assertEqual(waits.call_count, 21)
         options = SimpleNamespace(num_iterations=2, check=False, report_timings=False)
         run_forward4.agree_fixed_schedule(options)
         options.report_timings = dist.get_rank() == 0
@@ -638,6 +641,8 @@ class CallerExampleTests(unittest.TestCase):
                                   (run_meon4, (aligned + ["barrier", "B"] * 3) * 2)):
             for ms in (None, 0, 0.25):
                 args = [] if ms is None else [f"--forward-sleep-ms={ms}"]
+                if example is run_meon4 and ms == 0:
+                    args.append("--no-backward-barrier")
                 with self.subTest(example=example.__name__, args=args):
                     events = []
                     ep = MagicMock(local_experts=8, num_experts=128, world_size=16, num_tokens=9, token_dimension=5, intermediate_size=3,
@@ -669,7 +674,8 @@ class CallerExampleTests(unittest.TestCase):
                         init_args["fixed_order"] = False
                     initialize.assert_called_once_with(worker_args, caller_allocated_outputs=True, **init_args)
                     ep.__exit__.assert_called_once_with(None, None, None)
-                    self.assertEqual(events, schedule if ms else [event for event in schedule if event != pause])
+                    expected = (aligned + ["B"] * 3) * 2 if "--no-backward-barrier" in args else schedule
+                    self.assertEqual(events, expected if ms else [event for event in expected if event != pause])
 
     def test_forward_sleep_rejects_invalid_durations_before_setup(self):
         import run_forward3

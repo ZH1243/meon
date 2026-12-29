@@ -12,7 +12,7 @@ using namespace rdma_proxy;
 
 // Simulate the four-column kernel at each visible prefix. Expected routes
 // below are computed from source arrivals, independently of either work table.
-static void check_stream(int nodes, bool per_entry) {
+static void check_stream(int nodes, bool per_entry, bool delayed) {
     ProxyConfig config;
     config.mock_mode = true;
     config.num_nodes = nodes;
@@ -25,6 +25,7 @@ static void check_stream(int nodes, bool per_entry) {
     config.nvlink_forward_notification_flush_per_entry_enabled = per_entry;
     config.router_pooled_up_gemm_enabled = true;
     config.router_backward_dispatch_enabled = true;
+    config.router_delayed_backward_enabled = delayed;
     config.router_num_experts = 2 * sources;
     config.router_top_k = 2;
     config.num_tokens = 11;
@@ -124,7 +125,26 @@ static void check_stream(int nodes, bool per_entry) {
         assert(pub.pooled_table_uploads - table_uploads == (per_entry ? 3u : 2u));
         assert(pub.gather_metadata_submissions - submissions == (per_entry ? 6u : 2u));
         assert(pub.ready_rows_publication_count - ready_writes == (per_entry ? 6u : 2u));
-        const auto replay_rows = buffers.enqueue_backward_gather(iteration);
+        CudaBuffers::SavedGather saved;
+        if (delayed) {
+            saved = buffers.save_backward_gather(iteration);
+            assert(saved.groups == 1 && saved.table.size() == 12 && saved.indices == expected);
+            assert(saved.required.size() == 3u * sources);
+            assert(saved.required[a] == (iteration == 0 ? 5 : 0));
+            assert(saved.required[b] == (iteration == 0 ? 1 : 7));
+            assert(saved.required[c] == (iteration == 0 ? 0 : 4));
+            assert(saved.required[2 * sources + a] == 2 && saved.required[2 * sources + b] == 7);
+            check(expected, 6);
+            // Refuse a vote, then overwrite both pinned slabs before retry.
+            const auto attempted_rows = buffers.enqueue_backward_gather(iteration, &saved);
+            assert(attempted_rows == 3);
+            buffers.synchronize_router_notification_stream();
+            buffers.discard_backward_gather(iteration);
+            std::fill_n(static_cast<int32_t*>(pub.host_pooled_table.ptr), 24, -1);
+            std::fill_n(static_cast<int32_t*>(pub.host_pooled_a_idx.ptr), 8, -1);
+            assert(*ready == 0);
+        }
+        const auto replay_rows = buffers.enqueue_backward_gather(iteration, delayed ? &saved : nullptr);
         buffers.synchronize_router_notification_stream();
         assert(replay_rows == 3 && *ready == 0);
         const auto complete = [&](int source, int start, int count) {
@@ -271,6 +291,7 @@ int main(int argc, char** argv) {
 #endif
     }
     for (int nodes : {1, 2})
-        for (bool per_entry : {false, true}) check_stream(nodes, per_entry);
+        for (bool per_entry : {false, true})
+            for (bool delayed : {false, true}) check_stream(nodes, per_entry, delayed);
     check_disjoint_packed_ranges(true);
 }

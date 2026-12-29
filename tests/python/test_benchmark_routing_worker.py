@@ -565,7 +565,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         def nvtx_range(name):
             if (defer_completion and not worker_check
                     and name in ("meon/control/save_status", "meon/control/forward_done", "meon/control/iteration_done",
-                                 "meon/control/deferred_forward", "meon/control/deferred_backward")):
+                                 "meon/control/deferred_forward", "meon/control/deferred_backward",
+                                 "meon/forward/release_forward")):
+                test.assertIsNot(threading.current_thread(), main_thread)
+            elif name == "meon/backward/bind_activation":
                 test.assertIsNot(threading.current_thread(), main_thread)
             elif name == "meon/up/format_metadata_stats" and defer_completion and not rows_per_epoch[epoch_installed]:
                 test.assertIsNot(threading.current_thread(), main_thread)
@@ -646,9 +649,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                           side_effect=lambda up, rows: events.append(("ready-replay", up.epoch, rows))))
             if backward:
                 def run(epoch, stream, down, coordinator, call, *, validate, grad_output=None, outputs=None, saved=None,
-                        reset_stream=None, defer_completion=None, prepared_rows=None):
+                        reset_stream=None, defer_completion=None, prepared_rows=None, activation=None):
                     test.assertIsNone(defer_completion)
                     test.assertIsNone(prepared_rows)
+                    test.assertIsNone(activation)
                     if training_driver:
                         test.assertEqual(saved, ("saved", epoch))
                         events.append(("grad-input", grad_output, outputs))
@@ -675,6 +679,15 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     torch.index_select = proxy._torch.index_select
                     controller.score_partials = proxy._torch.empty(2, 1)
                     controller.bind.return_value = (0, None)
+
+                    def bind_saved(stream, saved):
+                        test.assertIsNot(threading.current_thread(), main_thread)
+                        with controller.scope("meon/backward/bind_activation"):
+                            events.append(("bind-activation", saved.return_maps))
+                            if on_phase:
+                                on_phase("bind-activation", saved.return_maps)
+                            return rows_per_epoch[saved.return_maps], None
+                    controller.bind_saved = bind_saved
                     stage = InputGradient.__new__(InputGradient)
                     stage.torch, stage.weights = torch, None
                     stage.start = Mock() if controller.collect_statistics else None
@@ -704,7 +717,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                         down.return_exchange = exchange
                         def replay(current, epoch=epoch_installed):
                             if receiver_support == "all":
-                                controller.bind.return_value = (rows_per_epoch[epoch], None)
+                                controller.bind.side_effect = AssertionError("binding the same activation twice")
                             down.dx_done = stage.gemm_done
                             return contextlib.nullcontext(down)
                         saved.replay = replay
@@ -1624,6 +1637,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
     def test_backward_vote_overlaps_staging_and_gates_dispatch(self):
         for native in (True, False):
+            binding, receiving = threading.Event(), threading.Event()
+
+            def on_phase(name, epoch):
+                if name == "bind-activation":
+                    binding.set()
+                    self.assertTrue(receiving.wait(3), "binding serialized before receiver setup")
+
             def scenario(ep, forward, events):
                 output, ctx = forward(0)
                 grad = output + 10
@@ -1634,6 +1654,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 vote = ep._control.call_votes
 
                 def preparing(*args):
+                    receiving.set()
+                    self.assertTrue(binding.wait(3), "receiver setup serialized before binding")
                     stream.record_event.assert_called_once()
                     stream.record_event.return_value.synchronize.assert_not_called()
                     ep._torch.testing.assert_close(ep._send, grad)
@@ -1642,6 +1664,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
                 def voting(*args):
                     self.assertIn(("prepare-receivers", 0, 1), events)
+                    self.assertIn(("range-end", "meon/backward/bind_activation"), events)
                     stream.record_event.return_value.synchronize.assert_not_called()
                     return vote(*args)
 
@@ -1667,13 +1690,42 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                          ("range-start", "meon/backward/prepare_receivers"),
                          ("range-end", "meon/backward/prepare_receivers"),
                          ("range-end", "meon/control/call_agreement"), ("staged",),
-                         ("resolve-receivers", 0, 1), ("gradient-dispatch", 0), ("iteration-done", 0)]
+                         ("resolve-receivers", 0, 1), ("range-start", "meon/backward/submit_payload"),
+                         ("gradient-dispatch", 0), ("iteration-done", 0)]
                 self.assertEqual(sorted(order, key=tail.index), order)
                 self.assertFalse(any(e[0] in ("backward-start", "activate-context") for e in events))
 
             with self.subTest(native=native):
-                _, report = self.run_forward_session(scenario, backward=True, native=native, trace_up_launch=True)
+                _, report = self.run_forward_session(scenario, backward=True, native=native, trace_up_launch=True,
+                                                     on_phase=on_phase)
                 self.assertIn("meon backward_start=call_agreement", report)
+
+    def test_backward_activation_failure_rolls_back_receivers_before_retry(self):
+        def scenario(ep, forward, events):
+            grad, ctx = forward(0)
+            stream = ep._torch.cuda.current_stream(ep.device)
+            stream.reset_mock()
+            with self.assertRaisesRegex(ValueError, "binding failed"):
+                ep.backward_pass(grad, ctx)
+            stream.record_event.return_value.synchronize.assert_called_once()
+            self.assertIn(("resolve-receivers", 0, 0), events)
+            self.assertNotIn(("gradient-dispatch", 0), events)
+            self.assertTrue(ctx._saved.slot.in_use)
+            self.assertEqual(ep._operation, 1)
+            ep.backward_pass(grad, ctx)
+            self.assertEqual(events.count(("prepare-receivers", 0, 1)), 2)
+            self.assertEqual(events.count(("gradient-dispatch", 0)), 1)
+            ep.close()
+
+        for native in (True, False):
+            attempts = itertools.count()
+
+            def fail_once(name, epoch):
+                if name == "bind-activation" and next(attempts) == 0:
+                    raise RuntimeError("binding failed")
+
+            with self.subTest(native=native):
+                self.run_forward_session(scenario, backward=True, native=native, on_phase=fail_once)
 
     def test_backward_rejection_releases_receivers_and_preserves_context(self):
         def scenario(ep, forward, events):

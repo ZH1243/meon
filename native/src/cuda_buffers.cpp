@@ -2938,7 +2938,54 @@ CudaBuffers::SavedGather CudaBuffers::save_backward_gather(uint64_t iteration) {
         saved.table.assign(table, table + p.table_rows * 4);
         saved.indices.assign(indices, indices + routes);
     }
+    saved.groups = build_backward_table(saved.table.data(), p.table_rows, saved.indices.data(),
+                                        saved.indices.size(), saved.required);
+    saved.table.resize(p.table_rows / p.n_groups_per_m_cluster * saved.groups * 4);
     return saved;
+}
+
+std::size_t CudaBuffers::build_backward_table(int32_t* table, std::size_t table_rows, const int32_t* indices,
+                                              std::size_t index_count, std::vector<std::size_t>& required) const {
+    const auto& p = router_notification_publication_buffers_;
+    const auto width = config_.expert_gemm_dimension / 2;
+    const auto n_tiles = (width + config_.expert_gemm_n_tile - 1) / config_.expert_gemm_n_tile;
+    const auto swizzle = std::min(n_tiles, config_.expert_gemm_max_swizzle_size);
+    if (!swizzle || n_tiles % swizzle || !p.n_groups_per_m_cluster ||
+        table_rows % p.n_groups_per_m_cluster)
+        throw std::runtime_error("incompatible backward gather N geometry");
+    const auto groups = n_tiles / swizzle;
+    if (groups > p.n_groups_per_m_cluster)
+        throw std::runtime_error("backward gather exceeds forward descriptor capacity");
+    const auto tiles = table_rows / p.n_groups_per_m_cluster;
+    const auto sources = static_cast<std::size_t>(config_.num_nodes * config_.num_gpus_per_node);
+    required.assign(tiles * sources, 0);
+    for (std::size_t tile = 0; tile < tiles; ++tile) {
+        const auto* row = table + 4 * tile * p.n_groups_per_m_cluster;
+        const auto expert = row[0], begin = row[1], end = row[2];
+        if (begin < 0 || end < begin || static_cast<std::size_t>(end) > index_count)
+            throw std::runtime_error("invalid forward packed range for backward");
+        // Pooled rows from a source are contiguous within a tile. Decode the
+        // physical slice once per run, retaining the maximum even on repeats.
+        for (auto pos = begin; pos < end;) {
+            const auto source = static_cast<std::size_t>(indices[pos]) / config_.num_tokens;
+            if (source >= sources) throw std::runtime_error("invalid forward pooled index for backward");
+            const auto base = source * config_.num_tokens;
+            auto& limit = required[tile * sources + source];
+            do {
+                limit = std::max(limit, indices[pos] - base + 1);
+                ++pos;
+            } while (pos < end && static_cast<std::size_t>(indices[pos]) - base < config_.num_tokens);
+        }
+        // Compression is safe in place because backward has at most as many N groups.
+        for (std::size_t g = 0; g < groups; ++g) {
+            auto* dest = table + 4 * (tile * groups + g);
+            dest[0] = expert;
+            dest[1] = begin;
+            dest[2] = end;
+            dest[3] = static_cast<int32_t>(g * swizzle);
+        }
+    }
+    return groups;
 }
 
 std::size_t CudaBuffers::enqueue_backward_gather(uint64_t iteration, const SavedGather* saved) {
@@ -2950,60 +2997,33 @@ std::size_t CudaBuffers::enqueue_backward_gather(uint64_t iteration, const Saved
         forward.iteration != iteration || forward.published_rows != p.table_rows)))
         throw std::runtime_error("backward gather requires a completed forward gather for this route");
     synchronize_cuda_stream(router_notification_publication_stream_, config_.mock_mode);
-    // Use the original committed M intervals, including their arrival-dependent row order.
-    // Both registered slabs have fixed capacity across routing generations.
+    const auto sources = static_cast<std::size_t>(config_.num_nodes * config_.num_gpus_per_node);
     const auto table_rows = saved ? saved->table.size() / 4 : p.table_rows;
     if (saved && (saved->table.size() % 4 ||
                   saved->table.size() > p.host_pooled_table.bytes / sizeof(int32_t) ||
                   saved->indices.size() > p.host_pooled_a_idx.bytes / sizeof(int32_t)))
         throw std::runtime_error("saved gather exceeds registered storage");
-    const auto index_count = saved ? saved->indices.size() : p.host_pooled_a_idx.bytes / sizeof(int32_t);
-    if (saved && table_rows) {
-        std::copy(saved->table.begin(), saved->table.end(), static_cast<int32_t*>(p.host_pooled_table.ptr));
-        std::copy(saved->indices.begin(), saved->indices.end(), static_cast<int32_t*>(p.host_pooled_a_idx.ptr));
-        upload_publication_range(p.host_pooled_a_idx, p.device_pooled_a_idx, 0, saved->indices.size() * sizeof(int32_t));
-    }
-    // Zero is independent of the descriptor scan. Queue it even on an empty
-    // rank, before we build the per-source limits and rewrite the host table.
-    write_gather_ready_rows(0);
-    const auto width = config_.expert_gemm_dimension / 2;
-    const auto n_tiles = (width + config_.expert_gemm_n_tile - 1) / config_.expert_gemm_n_tile;
-    const auto swizzle = std::min(n_tiles, config_.expert_gemm_max_swizzle_size);
-    if (!swizzle || n_tiles % swizzle || !p.n_groups_per_m_cluster ||
-        table_rows % p.n_groups_per_m_cluster)
-        throw std::runtime_error("incompatible backward gather N geometry");
-    replay.groups = n_tiles / swizzle;
-    if (replay.groups > p.n_groups_per_m_cluster)
-        throw std::runtime_error("backward gather exceeds forward descriptor capacity");
-    const auto tiles = table_rows / p.n_groups_per_m_cluster;
-    const auto sources = static_cast<std::size_t>(config_.num_nodes * config_.num_gpus_per_node);
-    replay.frontiers.assign(sources, 0);
-    replay.required.assign(tiles * sources, 0);
-    replay.published_tiles = 0;
     auto* table = static_cast<int32_t*>(p.host_pooled_table.ptr);
-    const auto* indices = static_cast<const int32_t*>(p.host_pooled_a_idx.ptr);
-    for (std::size_t tile = 0; tile < tiles; ++tile) {
-        const auto* row = table + 4 * tile * p.n_groups_per_m_cluster;
-        const auto expert = row[0], begin = row[1], end = row[2];
-        if (begin < 0 || end < begin || static_cast<std::size_t>(end) > index_count)
-            throw std::runtime_error("invalid forward packed range for backward");
-        for (auto r = begin; r < end; ++r) {
-            const auto idx = static_cast<std::size_t>(indices[r]);
-            const auto source = idx / config_.num_tokens;
-            if (source >= sources) throw std::runtime_error("invalid forward pooled index for backward");
-            auto& limit = replay.required[tile * sources + source];
-            limit = std::max(limit, idx % config_.num_tokens + 1);
-        }
-        // Compression is safe in place because backward has at most as many N groups.
-        for (std::size_t g = 0; g < replay.groups; ++g) {
-            auto* dest = table + 4 * (tile * replay.groups + g);
-            dest[0] = expert;
-            dest[1] = begin;
-            dest[2] = end;
-            dest[3] = static_cast<int32_t>(g * swizzle);
-        }
+    auto* indices = static_cast<int32_t*>(p.host_pooled_a_idx.ptr);
+    if (saved && table_rows) {
+        std::copy(saved->indices.begin(), saved->indices.end(), indices);
+        upload_publication_range(p.host_pooled_a_idx, p.device_pooled_a_idx, 0, saved->indices.size() * sizeof(int32_t));
+        std::copy(saved->table.begin(), saved->table.end(), table);
     }
-    const auto rows = tiles * replay.groups;
+    write_gather_ready_rows(0);
+    replay.frontiers.assign(sources, 0);
+    replay.published_tiles = 0;
+    if (saved && saved->groups) {
+        if (saved->groups > p.n_groups_per_m_cluster || table_rows % saved->groups ||
+            saved->required.size() != table_rows / saved->groups * sources)
+            throw std::runtime_error("incompatible saved backward gather geometry");
+        replay.groups = saved->groups;
+        replay.required = saved->required;
+    } else {
+        const auto count = saved ? saved->indices.size() : p.host_pooled_a_idx.bytes / sizeof(int32_t);
+        replay.groups = build_backward_table(table, table_rows, indices, count, replay.required);
+    }
+    const auto rows = replay.required.size() / sources * replay.groups;
     if (rows) upload_publication_range(p.host_pooled_table, p.device_pooled_table, 0, rows * 4 * sizeof(int32_t));
     replay.iteration = iteration;
     replay.cancelled_iteration.reset();

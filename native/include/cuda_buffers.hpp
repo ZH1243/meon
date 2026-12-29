@@ -336,6 +336,10 @@ public:
     void schedule_router_notification_completions(uint64_t iteration);
     struct SavedGather {
         std::vector<int32_t> table, indices;
+        // A nonzero group count identifies a compact backward table. Keep
+        // limits with the snapshot so a rejected vote can replay it again.
+        std::vector<std::size_t> required;
+        std::size_t groups{};
     };
     SavedGather save_backward_gather(uint64_t iteration);
     // The pinned indices and descriptors remain in use until the caller joins
@@ -408,6 +412,8 @@ private:
     void flush_router_notification_publication_range(
         std::size_t first_row, std::size_t logical_rows, std::size_t pooled_rows = 0);
 
+    std::size_t build_backward_table(int32_t* table, std::size_t table_rows, const int32_t* indices,
+                                     std::size_t index_count, std::vector<std::size_t>& required) const;
     struct BackwardGather {
         std::optional<uint64_t> iteration, cancelled_iteration;
         std::size_t groups{}, published_tiles{};

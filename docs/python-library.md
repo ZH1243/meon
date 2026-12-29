@@ -408,7 +408,7 @@ If a worker or library lacks support, the session keeps the separate reuse check
 
 Rebuild `rdma_cpu_proxy_shared` and update the Python package on both hosts. With the default H800 training profile, rank 0 prints `meon backward_start=call_agreement` when all ranks support the combined vote. It works with native or Gloo control, with or without deferred completion. No additional flag is required. Older workers and libraries, configurations without native local publication or packed return maps, and the standalone synthetic backward benchmark retain their separate `backward_start`.
 
-After joining pending completion and validating the call, each rank queues the gradient copy and local x3 gather on the caller stream. They can run during receiver preparation and the vote. Native code uploads the backward descriptors on a separate stream and prepares NVLink and RDMA transfers before waiting for the uploads. Each sender waits for a successful vote and its own staging event before dispatch. A validation error or mismatched call leaves the context available for retry. Peer close drains staging before teardown. The NVLink batch barriers and final `iteration_done` still apply. [Ordering and recovery](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
+The native runtime saves the backward descriptors and per-source readiness limits when releasing each saved forward. After joining pending completion and validating a backward call, each rank queues the gradient copy and local x3 gather on the caller stream. The coordinator reuses the Hopper activation-gradient plan with fresh operands while the caller restores the descriptors and prepares NVLink and RDMA transfers. The caller checks both preparations before voting. Each sender waits for a successful vote and its own staging event before dispatch. A validation error, binding failure or mismatched call leaves the context available for retry. Peer close drains staging before teardown. The NVLink batch barriers and final `iteration_done` still apply. [Ordering and recovery](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
 
 ## Run the example on both nodes
 
@@ -814,10 +814,23 @@ To check map reuse in the same captures, find `meon/forward/save_return_maps` in
 Use the [training checks and separate unchecked captures](#check-saved-forward-overlap-on-h800) above. Confirm `meon backward_start=call_agreement` at startup. Within a steady `meon/backward_pass` with `--trace-up-launch`, look for the following order.
 
 1. `meon/control/join_pending` drains any deferred work. Then `meon/backward/stage_inputs` submits the device-to-device gradient copy, local gather and event record. At the default 8,192 × 7,168 BF16 shape the copy is 112 MiB.
-2. `meon/backward/prepare_receivers` follows those submissions. On the native publication stream, look for the pooled indices, the 4-byte zero with the default memcpy flag mode, then the backward work table. The CPU scans the indices between the reset and table submissions. It sets up communication between the table submission and the final `cudaStreamSynchronize`.
-3. Compare the copy and gather GPU timestamps with the CPU ranges `meon/backward/prepare_receivers` and `meon/control/call_agreement` to measure actual overlap. `meon/backward/wait_input_staging` covers the remaining event wait after the vote. The first outgoing NVLink payload copy follows it. No separate `backward_start` exchange intervenes.
+2. Compare `meon/backward/bind_activation` on the coordinator with `meon/backward/prepare_receivers` on the caller. Both should finish before `meon/control/call_agreement`. On the native publication stream, look for the pooled indices, the 4-byte zero with the default memcpy flag mode, then the precomputed table. Communication setup overlaps the uploads.
+3. `meon/backward/wait_input_staging` covers any remaining event wait after the vote. Look for `meon/backward/submit_payload` followed by `meon/backward/launch_activation` on nonempty ranks. Compare the end of `vectorized_gather_kernel` with the first activation-gradient kernel and first outgoing NVLink copy. The kernel can poll for ready rows after it starts.
 
-For a baseline, run the same workload with the previous Python package and matching shared library on both nodes. Check the interval from the end of `join_pending` (or backward entry when absent) through the first outgoing peer copy. Starting at the end of `call_agreement` would omit the work moved before the vote. Compare the slowest rank's full training time including final drain.
+For a baseline, use the previous Python package and matching shared library on both nodes. Keep the example's barrier setting identical. Compare backward entry through the first outgoing peer copy and kernel start. Also measure `meon/forward/release_forward`, the next `join_pending` and the slowest rank's full training time including final drain. This accounts for the work done when saving the route.
+
+For the persistent example, use the same `MASTER_ADDR`, `MASTER_PORT` and per-host `NODE_RANK` as the forward test. Run each command on both hosts after rebuilding the library on each. Use a separate profile name for each capture.
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+launch=(torchrun --nnodes=2 --nproc_per_node=8 --node_rank="$NODE_RANK"
+        --master_addr="$MASTER_ADDR" --master_port="${MASTER_PORT:-29500}" examples/run_meon4.py)
+"${launch[@]}" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+nsys profile --trace=cuda,nvtx --sample=none -o "backward-start-node${NODE_RANK}" \
+    "${launch[@]}" --forward-sleep-ms=2.0 --num_iterations=5 --trace-up-launch
+"${launch[@]}" --forward-sleep-ms=2.0 --num_iterations=5 --report-timings
+"${launch[@]}" --forward-sleep-ms=2.0 --num_iterations=5 --report-timings --no-backward-barrier
+```
 
 ### Check metadata reuse on H800
 
@@ -971,6 +984,8 @@ The [SQL report](../scripts/caller_output_profile.sql) emits one row per rank an
 [run_forward4.py](../examples/run_forward4.py) and [run_meon4.py](../examples/run_meon4.py) use persistent sessions with internal statistics disabled. The v3 scripts are the finite baselines. Both versions run three forwards per outer `--num_iterations` step. Forward-only alternates two dense buffers and sleeps between consecutive forwards, including across steps. Training runs F1 → F2 → F3 → B3 → B2 → B1 and sleeps only before F2 and F3. Unchecked training reuses the gradient buffers and submits each layer's SGD immediately. Checked training retains all results and delays updates until the independent reference passes.
 
 By default both v4 examples call `dist.barrier()` across all 8 or 16 ranks immediately before every pass. Forward barriers follow route generation and any host sleep. Training also waits before B3, B2 and B1. The examples own the default process group so these waits stay separate from Meon's deferred collectives. Unchecked runs use Gloo to align host entry without synchronizing the CUDA stream. Checked runs use the existing NCCL group.
+
+To measure the cost of aligning backward entry, pass `--no-backward-barrier` to `run_meon4.py` on every rank. This skips the example's three backward barriers per step. The forward barriers, initial timing barrier, Meon call agreement, input staging waits and transport synchronization are unchanged. All ranks must use the same option to keep their collective sequences aligned.
 
 The `meon/forward/barrier` and `meon/backward/barrier` NVTX ranges contribute to step and end-to-end time. Individual pass ranges and forward `return_ms` exclude them. Allow for three extra barriers per forward-only step and six per training step when comparing with v3. Ranks can still enter a call at slightly different times after the barrier releases.
 
@@ -1276,6 +1291,29 @@ for rank in range(16):
             assert (values["num_tokens"], values["token_dimension"], values["top_k"]) == (str(t), str(d), "8")
 print("64 profile configurations passed")
 PY
+```
+
+### Saved backward descriptors and concurrent binding on the Mac
+
+Host checks used macOS 15.6.1 arm64, Apple Clang 14.0.3, Python 3.9.12 and CPU PyTorch 1.13.1. The Debug mock build had CUDA and verbs disabled. The native suite passed 50 tests and skipped eight CUDA checks. Python discovery passed 348 tests and skipped 22. All 11 exchange host tests and five metadata tests passed. The two-rank Gloo runs used separate loopback ports for disagreement, retry, peer close and both example barrier settings.
+
+The mock tests verify that both preparations can progress concurrently, a failed binding rolls back the receiver, and retry uses the original per-source limits even after the pinned slabs change. The [Hopper activation-gradient test](../tests/python/test_backward_activation.py) still needs a GPU to check reuse of a small warmup plan with a larger live route. [Two-node numerical and timing checks](#check-backward-start-on-h800) remain outstanding.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug && cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+QUACK_ROOT="$PWD/../quack_for_communication_overlap" OMP_NUM_THREADS=1 \
+    MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" \
+    /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+cmake -S benchmarks/router_metadata_exchange2 -B build/rme2-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/rme2-host -j4
+ctest --test-dir build/rme2-host --output-on-failure
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s metadata -p test_metadata_cute.py -q
+export GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29971 --rdzv_conf=timeout=15 \
+    --module unittest -v test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_backward_gloo_disagreement_retry_and_peer_close
+torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 \
+    --module unittest -v test_delayed_backward.CallerExampleTests.test_v4_pass_barriers_across_gloo
 ```
 
 ### Backward staging before receiver setup on the Mac

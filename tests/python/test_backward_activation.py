@@ -320,6 +320,7 @@ class BackwardActivationTests(unittest.TestCase):
             down.route_weights = up.weight_storage
             model = BackwardActivation(torch, meta, up, outputs=(None,) * 4)
             dgated_mod.assert_called_with("swiglu", has_scale=True, has_reduce=True)
+            model.mod.gemm.reset_mock()
             model.dh_storage, model.packed_x_storage = model._workspace(17)
             reserved = model.score_partials
             for routes in (17, 3, 0, 23):
@@ -336,6 +337,47 @@ class BackwardActivationTests(unittest.TestCase):
                 self.assertTrue(partials.is_contiguous())
                 self.assertEqual(partials.data_ptr(), model.score_partials.data_ptr())
                 self.assertEqual(model.score_partials is reserved, routes <= len(reserved))
+            model.mod.gemm.assert_called_once()
+
+            # A later forward can replace the shared output and change both
+            # live extents. Only the saved context owns this layer's H and W2.
+            up.saved_h = up.output = up.pooled_a_idx = None
+            up.output_storage = torch.empty(32, 32)
+            up.pooled_index_storage = torch.arange(32, dtype=torch.int32)
+            with patch.object(torch.cuda, "stream", contextlib.nullcontext), \
+                    patch.object(torch.cuda, "device", contextlib.nullcontext):
+                for routes, table_rows in ((0, 0), (3, 4), (31, 12)):
+                    saved = SimpleNamespace(w2=torch.empty_like(down.weights), weights=torch.rand(routes),
+                                            h=torch.empty(routes, 64), table_rows=table_rows)
+                    rows, launch = model.bind_saved(None, saved)
+                    self.assertEqual(rows, table_rows // 2)
+                    model.mod.gemm.assert_called_once()
+                    if not routes:
+                        self.assertIsNone(launch)
+                        continue
+                    launch()
+                    plan, pool, weights, dh, h, args = run_plan.call_args.args
+                    self.assertIs(plan, model.mod.gemm.return_value)
+                    self.assertIs(weights, saved.w2)
+                    self.assertIs(h, saved.h)
+                    self.assertIs(pool, up.x_pool)
+                    self.assertEqual(dh.shape, (routes, 64))
+                    self.assertEqual(args["mAuxOut"].data_ptr(), up.output_storage.data_ptr())
+                    self.assertEqual(args["mColVecBroadcast"].data_ptr(), saved.weights.data_ptr())
+                    self.assertEqual(args["mColVecReduce"].shape, (routes, 2))
+                    self.assertEqual(args["mColVecReduce"].data_ptr(), model.score_partials.data_ptr())
+                    self.assertEqual(run_plan.call_args.kwargs["gather_table"].shape, (rows, 4))
+                    self.assertEqual(run_plan.call_args.kwargs["A_idx"].data_ptr(), up.pooled_index_storage.data_ptr())
+                    self.assertIs(run_plan.call_args.kwargs["gather_table_ready"], up.ready_rows)
+                up.sm_count = 16
+                model.bind_saved(None, saved)
+                self.assertEqual(model.mod.gemm.call_count, 2)
+                saved.weights = None
+                model.bind_saved(None, saved)
+                self.assertEqual(model.mod.gemm.call_count, 3)
+                saved.table_rows = 5
+                with self.assertRaisesRegex(ValueError, "table extent"):
+                    model.bind_saved(None, saved)
 
     def test_coordinator_and_gradient_poll_concurrently_and_restore_input(self):
         send = torch.arange(12).float().reshape(4, 3)
@@ -721,7 +763,11 @@ class HopperBackwardTests(unittest.TestCase):
         down = SimpleNamespace(routes=m, weights=w2, route_weights=p,
                                inputs=SimpleNamespace(cu_seqlens_m=offsets))
         packed_x = x.index_select(0, index)
-        rows, launch = model.bind(down)
+        up.work_table = table[:forward_groups]
+        model.bind(SimpleNamespace(routes=16, weights=w2, route_weights=p[:16]))
+        up.work_table = table
+        with patch.object(model.mod, "gemm", side_effect=AssertionError("missed warmup plan")):
+            rows, launch = model.bind(down)
         self.assertEqual(rows, len(tiles) * backward_groups)
         self.assertEqual(model.score_partials.shape, (m, backward_groups))
         ready.zero_()

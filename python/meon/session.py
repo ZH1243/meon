@@ -39,6 +39,7 @@ class _InputStaging(AbstractContextManager):
         self.direction = direction
         self.stream = self.done = None
         self.backward_rows = None
+        self.activation = None
 
     def enqueue_forward(self, stream, metadata, x, expert_ids, scores):
         self.stream = stream
@@ -58,7 +59,18 @@ class _InputStaging(AbstractContextManager):
             self.done = self.stream.record_event()
         # Overlap staging with receiver setup and the vote. Only a successful
         # preparation needs resolution, but even a failed one must drain staging.
-        self.backward_rows = self.control.prepare_backward(ctx._generation, operation)
+        pending = self.control.submit_activation(ctx._saved)
+        try:
+            self.backward_rows = self.control.prepare_backward(ctx._generation, operation)
+            self.activation = pending.result()
+        except BaseException:
+            # A failed receiver setup must also retire the binding before a
+            # retry or teardown can reuse its scratch and saved operands.
+            pending.exception()
+            raise
+        rows, _ = self.activation
+        if rows != self.backward_rows:
+            raise RuntimeError(f"backward descriptor count mismatch: QuACK={rows}, proxy={self.backward_rows}")
 
     def __exit__(self, *exc):
         if self.stream is None:
@@ -472,7 +484,9 @@ class Proxy:
             with torch.autocast("cuda", enabled=False):
                 grad, outputs = self._agree(("backward", generation), prepare, staging=staging)
                 self.first_gradients = None
-                result = self._resume(worker.BackwardCall(generation, ctx._saved, grad, outputs, staging.backward_rows))
+                call = worker.BackwardCall(generation, ctx._saved, grad, outputs, staging.backward_rows,
+                                           staging.activation)
+                result = self._resume(call)
             if self._pending_completion is None:
                 ctx._retire()
             else:

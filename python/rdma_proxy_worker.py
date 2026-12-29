@@ -2541,6 +2541,7 @@ class BackwardCall(NamedTuple):
     grad_output: object
     outputs: tuple
     prepared_rows: int | None = None
+    activation: tuple | None = None
 
 
 def proxy_iterations(
@@ -2650,6 +2651,7 @@ def proxy_iterations(
     trace = None
     return_exchange = None
     benchmark_metadata = None
+    control = None
     success = False
     kernel_stream = None
     reset_stream = None
@@ -2801,6 +2803,8 @@ def proxy_iterations(
                 torch, benchmark_metadata, grouped_gemm,
                 outputs=training.take_backward_warmup_outputs() if training is not None else None,
                 dx_use_forward_w1=getattr(down_options, "backward_dx_use_forward_w1", False))
+            if delayed_backward:
+                backward.scope = control.scope
 
         def backward_call(name, iteration, *args):
             fn = getattr(library, "rdma_proxy_" + name)
@@ -3129,6 +3133,8 @@ def proxy_iterations(
                 compute_scope.enter_context(early_compute_stream(kernel_stream))
 
         coordinator = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rdma-proxy-iteration-coordinator")
+        if delayed_backward and control.combined_backward:
+            control.submit_activation = partial(coordinator.submit, backward.bind_saved, kernel_stream)
         bind_routing = grouped_gemm.bind_routing
         submit_coordinator = coordinator.submit
         launch_up = grouped_gemm.launch
@@ -3328,7 +3334,8 @@ def proxy_iterations(
                                      elapsed_ms.value + tail_ms))
 
             if delayed_backward:
-                backward_call("release_forward", iteration)
+                with control.scope("meon/forward/release_forward"):
+                    backward_call("release_forward", iteration)
             elif backward is not None:
                 backward_ms, dw2_ms, dw1_ms, dx_gemm_ms, dx_combine_ms = backward.run(
                     iteration, kernel_stream, down, coordinator, backward_call,
@@ -3463,7 +3470,7 @@ def proxy_iterations(
                                  validate=down_options.check_projections, grad_output=call.grad_output,
                                  outputs=call.outputs, saved=call.saved, reset_stream=reset_stream,
                                  defer_completion=defer_backward if defer_completion else None,
-                                 prepared_rows=call.prepared_rows)
+                                 prepared_rows=call.prepared_rows, activation=call.activation)
                     results.append(call.outputs)
                     outstanding -= 1
                     del call
@@ -3754,6 +3761,8 @@ def proxy_iterations(
             return
         return results.pop() if training is not None else 0
     finally:
+        if control is not None:
+            control.submit_activation = None
         if pending_completion is not None and not pending_completion.done():
             # Also drain on GeneratorExit or an interrupted foreground clear.
             # Do not race abort, stream cleanup or native teardown with this job.

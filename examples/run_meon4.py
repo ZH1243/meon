@@ -46,7 +46,7 @@ def allocate_buffers(ep, check):
     return StackBuffers(a, (b, a, b), b, ((a, *shared), (b, *shared), (a, *shared)))
 
 
-def training_step(ep, parameters, buffers, step, check, *, forward_sleep_ms=0.0):
+def training_step(ep, parameters, buffers, step, check, *, forward_sleep_ms=0.0, backward_barrier=True):
     scope = torch.cuda.nvtx.range if buffers.x.is_cuda else nullcontext
 
     def update(layer):
@@ -73,8 +73,9 @@ def training_step(ep, parameters, buffers, step, check, *, forward_sleep_ms=0.0)
 
     grad = buffers.grad_output.normal_()
     for layer in reversed(range(NUM_LAYERS)):
-        with scope("meon/backward/barrier"):
-            dist.barrier()
+        if backward_barrier:
+            with scope("meon/backward/barrier"):
+                dist.barrier()
         with scope("meon/backward_pass"):
             grad, _, _, _ = ep.backward_pass(grad, contexts[layer], out=buffers.gradients[layer])
         if not check:
@@ -94,6 +95,8 @@ def main():
     parser.add_argument("--num_iterations", type=int, default=5, help="number of complete six-call training steps")
     parser.add_argument("--forward-sleep-ms", type=float, default=0.0, metavar="MS",
                         help="sleep on the host before forwards 2 and 3 of each step (default 0 ms)")
+    parser.add_argument("--no-backward-barrier", dest="backward_barrier", action="store_false",
+                        help="skip the example's per-backward dist.barrier() on all ranks. Meon still votes on each call")
     parser.add_argument("--check", action="store_true",
                         help="keep separate results for dense validation and delay all updates until it passes")
     parser.add_argument("--report-peak-memory", action="store_true",
@@ -131,7 +134,7 @@ def main():
             for step in range(options.num_iterations):
                 with torch.cuda.nvtx.range("meon/training/step"):
                     training_step(ep, parameters, buffers, step, options.check,
-                                  forward_sleep_ms=options.forward_sleep_ms)
+                                  forward_sleep_ms=options.forward_sleep_ms, backward_barrier=options.backward_barrier)
                 if rank == 0:
                     print(f"Completed three-layer step {step + 1}/{options.num_iterations}", flush=True)
         if options.report_timings:

@@ -163,7 +163,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    native_training_control=False, up_gemm_workspace_capacity_factor=1.5, trace_return_tail=False,
                    prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None,
                    worker_check=None, defer_completion=None, iteration_done=None, proxy=None, abort_event=None,
-                   hold_payload_until_save=(), on_phase=None, receiver_support="all", world_size=16):
+                   hold_payload_until_save=(), on_phase=None, receiver_support="all", world_size=16, score_launch=None):
         events, output = [], io.StringIO()
         saving = {epoch: threading.Event() for epoch in hold_payload_until_save}
 
@@ -689,6 +689,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     controller.collect_statistics = proxy.statistics_mode != "disabled"
                     torch.index_select = proxy._torch.index_select
                     controller.score_partials = proxy._torch.empty(2, 1)
+                    controller.score_launch = score_launch
                     controller.bind.return_value = (0, None)
 
                     def bind_saved(stream, saved):
@@ -704,14 +705,21 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     stage.start = Mock() if controller.collect_statistics else None
                     stage.gemm_done = Mock()
                     controller.input_grad = stage
+                    def launch_scores(launch, metadata, compute, down, partials):
+                        test.assertIs(compute, stream)
+                        test.assertIs(partials, controller.score_partials)
+                        events.append(("score-launch", down.packed_score_codes))
+                        launch()
                     def weights(*args):
+                        events.append(("weight-gradients",))
                         controller.weight_grads.dw1.fill_(11)
                         controller.weight_grads.dw2.fill_(22)
                     controller.weight_grads.launch.side_effect = weights
                     controller.weight_grads.elapsed_ms.return_value = (1., 2.)
                     stack.enter_context(patch("backward_input.bind_input_gradient"))
                     stack.enter_context(patch.dict(sys.modules, {"meon.score_gradients": SimpleNamespace(
-                        packed_score_slots=Mock(return_value=(0, 0)), scatter_score_gradients=Mock())}))
+                        packed_score_slots=Mock(return_value=(0, 0)), scatter_score_gradients=Mock(),
+                        launch_score_gradients=launch_scores)}))
                 def save_forward(stream, down, *, validate):
                     test.assertIs(threading.current_thread(), main_thread)
                     events.append(("save", epoch_installed))
@@ -725,6 +733,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                                 return_maps=epoch_installed,
                                                 local_x3=proxy._torch.arange(2), packed_x=proxy._send.clone())
                         down.up = SimpleNamespace(weights=object())
+                        down.packed_score_codes = epoch_installed
                         down.return_exchange = exchange
                         def replay(current, epoch=epoch_installed):
                             if receiver_support == "all":
@@ -1731,7 +1740,9 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             for i in (2, 1, 0):
                 tail = events[events.index(("prepare-receivers", i, 5-i)):]
                 order = [("range-end", "meon/backward/wait_input_staging"),
-                         ("resolve-receivers", i, 1), ("gradient-dispatch", i), ("iteration-done", i)]
+                         ("resolve-receivers", i, 1), ("gradient-dispatch", i),
+                         ("range-start", "meon/backward/score_grad"), ("gradient-returns-start", i),
+                         ("gradient-returns-done", i), ("iteration-done", i)]
                 self.assertEqual(order, sorted(order, key=tail.index))
                 self.assertNotIn(("backward-start", i), events)
 
@@ -1741,6 +1752,44 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                                      epoch_receivers=True, trace_up_launch=True)
                 self.assertIn("meon forward_start=epoch_receivers", report)
                 self.assertIn("meon backward_start=epoch_receivers", report)
+
+    def test_epoch_receivers_join_failed_dispatch_before_score_grad(self):
+        def scenario(ep, forward, events):
+            grad, ctx = forward(0)
+            with patch.object(ep._metadata.library, "rdma_proxy_run_backward_payload",
+                              side_effect=RuntimeError("notification drain failed")), \
+                    self.assertRaisesRegex(RuntimeError, "notification drain failed"):
+                ep.backward_pass(grad, ctx)
+            self.assertNotIn(("range-start", "meon/backward/score_grad"), events)
+            self.assertNotIn(("gradient-returns-start", 0), events)
+            self.assertNotIn(("iteration-done", 0), events)
+            self.assertIsNone(ep._engine)
+
+        self.run_forward_session(scenario, backward=True, epoch_receivers=True, trace_up_launch=True)
+
+    def test_fused_scores_use_saved_route_before_weights_and_abort_on_launch_error(self):
+        launch = Mock(side_effect=[None, None, RuntimeError("score launch failed")])
+
+        def scenario(ep, forward, events):
+            layers = [forward(i) for i in range(3)]
+            for i in (2, 1, 0):
+                tail = len(events)
+                if i:
+                    ep.backward_pass(*layers[i])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "score launch failed"):
+                        ep.backward_pass(*layers[i])
+                step = events[tail:]
+                order = [("gradient-dispatch", i), ("score-launch", i)]
+                if i:
+                    order.extend([("weight-gradients",), ("gradient-returns-start", i)])
+                else:
+                    self.assertNotIn(("weight-gradients",), step)
+                    self.assertNotIn(("gradient-returns-start", i), step)
+                    self.assertIsNone(ep._engine)
+                self.assertEqual(order, sorted(order, key=step.index))
+
+        self.run_forward_session(scenario, backward=True, score_launch=launch)
 
     def test_epoch_receivers_with_fixed_order_forward_only(self):
         def scenario(ep, forward, events):

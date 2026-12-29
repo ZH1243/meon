@@ -158,9 +158,41 @@ struct PreparedForwardingTestAccess {
                 "failed pending reset acknowledged unfinished work");
     }
 
-    static void test_next_epoch_queue_does_not_hold_previous_drain() {
+    static void test_drain_with_missing_peer() {
+        auto cfg = config();
+        cfg.router_local_input_staging_enabled = true;
+        cfg.router_backward_dispatch_enabled = cfg.router_delayed_backward_enabled = true;
+        Proxy proxy(cfg);
+        proxy.initialize_nvlink_forward_notifications();
+        proxy.prepare_forwarding_notification_destinations();
+        proxy.initialize_forwarding_rounds();
+        // No worker threads. A zero deadline reports exactly which dependency
+        // is still missing on the first poll.
+        proxy.config_.completion_timeout_ms = 0;
+        const auto drain = [&] { proxy.drain_forwarding_iteration_notifications(2); };
+        proxy.selected_backward_epoch_.store(2);
+        reject(drain, "stage=incoming_drain waiting_source_gpu=1");
+        proxy.arm_receive_epoch(2);
+        proxy.selected_backward_epoch_.store(UINT64_MAX);
+        reject(drain, "stage=incoming_drain waiting_source_gpu=1");
+
+        proxy.selected_backward_epoch_.store(2);
+        proxy.forwarding_round_requested_.store(3);
+        proxy.begin_forwarding_round_iteration();
+        proxy.nvlink_forward_notifications_enqueued_.store(1);
+        reject(drain, "stage=outgoing_dispatch");
+        proxy.nvlink_forward_notifications_sent_.store(1);
+        reject(drain, "stage=pending_complete_round");
+        // A sticky failure must reach the caller even if there is no poll left.
+        proxy.forwarding_round_completed_.store(3, std::memory_order_release);
+        proxy.set_forwarding_error("cancelled dispatch");
+        reject(drain, "cancelled dispatch");
+    }
+
+    static void test_complete_round_drain_across_epochs() {
         auto common = config();
         common.router_local_input_staging_enabled = true;
+        common.router_backward_dispatch_enabled = common.router_delayed_backward_enabled = true;
         common.completion_timeout_ms = 2000;
         std::array<std::unique_ptr<Proxy>, 2> proxies;
         for (int gpu = 0; gpu < 2; ++gpu) {
@@ -243,6 +275,24 @@ struct PreparedForwardingTestAccess {
                         "next epoch failed after all source markers arrived");
                 proxy->check_forwarding_error();
             }
+
+            // Two consecutive backwards. Both send their phase ends, but the
+            // second coordinator cannot publish its watermark until the first
+            // drain returns. Alternate which coordinator is late.
+            for (uint64_t epoch : {2, 3}) {
+                for (auto& proxy : proxies) {
+                    proxy->arm_receive_epoch(epoch);
+                    proxy->selected_backward_epoch_.store(epoch);
+                    proxy->forwarding_round_requested_.store(epoch + 1, std::memory_order_release);
+                    proxy->enqueue_empty_forwarding_phases(epoch);
+                }
+                for (int gpu : {0, 1}) {
+                    auto& proxy = *proxies[(gpu + epoch) % 2];
+                    proxy.drain_forwarding_iteration_notifications(epoch);
+                    require(proxy.forwarding_round_completed_.load(std::memory_order_acquire) == epoch + 1,
+                            "backward drain returned before all source phases completed");
+                }
+            }
         } catch (...) {
             work_error = std::current_exception();
             for (auto& proxy : proxies) proxy->set_forwarding_error("protocol fixture cancellation");
@@ -270,7 +320,8 @@ int main() {
         rdma_proxy::PreparedForwardingTestAccess::test_policy_and_context_mismatch();
         rdma_proxy::PreparedForwardingTestAccess::test_live_old_owner_is_not_unlinked();
         rdma_proxy::PreparedForwardingTestAccess::test_receiver_epochs();
-        rdma_proxy::PreparedForwardingTestAccess::test_next_epoch_queue_does_not_hold_previous_drain();
+        rdma_proxy::PreparedForwardingTestAccess::test_drain_with_missing_peer();
+        rdma_proxy::PreparedForwardingTestAccess::test_complete_round_drain_across_epochs();
         std::cout << "forwarding-round protocol checks passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -4,6 +4,7 @@
 #include "cpu_affinity.hpp"
 #include "logging.hpp"
 #include "proxy.hpp"
+#include "score_gradients.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -926,6 +927,32 @@ extern "C" int rdma_proxy_resolve_backward_receivers(RdmaProxyHandle* handle, ui
 extern "C" int rdma_proxy_run_backward_payload(RdmaProxyHandle* handle, uint64_t iteration) {
     return execute_iteration(handle, iteration, IterationAction::RunBackward);
 }
+
+extern "C" int rdma_proxy_launch_score_gradients(
+    const RdmaProxyScoreGradients* gradients, uintptr_t cuda_stream) {
+    clear_error();
+    try {
+        if (!gradients || gradients->struct_size != sizeof(*gradients))
+            throw std::runtime_error("invalid score gradient descriptor");
+        const auto& g = *gradients;
+        if (!g.scores || (g.top_k != 4 && g.top_k != 8 && g.top_k != 16) ||
+            !g.num_sources || g.num_sources > (g.top_k == 16 ? 4096u : 8192u) ||
+            !g.capacity || g.capacity > UINT32_MAX || g.score_stride < g.capacity * g.top_k ||
+            g.score_stride > SIZE_MAX / sizeof(float) / g.num_sources)
+            throw std::runtime_error("invalid score gradient output layout");
+        if (g.routes && (!g.codes || !g.scatter_addresses || !g.output_bases || !g.partials ||
+                         g.routes > UINT32_MAX || (g.address_columns != 1 && g.address_columns != 2) ||
+                         !g.tile_bytes || !g.partial_columns || g.partial_columns > SIZE_MAX / sizeof(float) / g.routes))
+            throw std::runtime_error("invalid score gradient inputs");
+#if RDMA_PROXY_HAVE_CUDA
+        rdma_proxy::launch_score_gradients(g, cuda_stream);
+        return 0;
+#else
+        throw std::runtime_error("score gradient launch requires CUDA");
+#endif
+    } catch (...) { return record_current_exception(); }
+}
+
 extern "C" int rdma_proxy_start_backward_returns(RdmaProxyHandle* handle, uint64_t iteration) {
     return execute_iteration(handle, iteration, IterationAction::StartBackwardReturns);
 }

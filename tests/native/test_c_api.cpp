@@ -250,6 +250,22 @@ int main(int argc, char** argv) {
         std::cerr << "unexpected benchmark device weight descriptor size\n";
         return 1;
     }
+    // Reject invalid score layouts before issuing even the clear kernel.
+    RdmaProxyScoreGradients scores{};
+    if (rdma_proxy_launch_score_gradients(nullptr, 0) == 0 ||
+        rdma_proxy_launch_score_gradients(&scores, 0) == 0 || !*rdma_proxy_last_error()) return 1;
+    scores.struct_size = sizeof(scores);
+    float sentinel = 123.0f;
+    scores.scores = &sentinel;
+    scores.num_sources = 2;
+    scores.capacity = scores.routes = 1;
+    scores.top_k = 8;
+    scores.score_stride = 7;
+    if (rdma_proxy_launch_score_gradients(&scores, 0) == 0 ||
+        !std::strstr(rdma_proxy_last_error(), "output layout")) return 1;
+    scores.score_stride = 8;
+    if (rdma_proxy_launch_score_gradients(&scores, 0) == 0 ||
+        !std::strstr(rdma_proxy_last_error(), "inputs") || sentinel != 123.0f) return 1;
     if (argc != 2) {
         std::cerr << "usage: test_c_api <config>\n";
         return 1;

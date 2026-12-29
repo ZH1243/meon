@@ -275,7 +275,7 @@ Worker checks for return copies, RDMA returns, intra-node combine, inter-node co
 
 ### Training
 
-With forward-packed score codes enabled, each rank runs the backward decoder once during initialization. It widens 1,024 scratch codes to int64, extracts the source index from the high bits and reads the original slot from the low three bits for top-4 and top-8 or the low four bits for top-16. The scratch tensor uses the same dtype and CUDA device as the forward codes. The existing backward warmup synchronizes the compute stream before the first route.
+With a rebuilt CUDA library, backward warmup runs both [score-gradient kernels](#fused-score-gradients) on one synthetic route before the first real route. Older libraries warm the PyTorch decoder on 1,024 scratch codes when forward-packed codes are available. Both paths use the existing compute stream synchronization.
 
 ```python
 from meon import initialize_proxy, forward_pass, backward_pass
@@ -423,7 +423,8 @@ Use this mode only when every rank will execute the same valid calls, choose the
 | Forward payload `iteration_start` | Skipped, including the separate early RDMA and subsequent local start waits |
 | Forward metadata vote | Retained unless using the forward-only `--fixed-order` option |
 | Backward `call_agreement` / `backward_start` | Skipped after local staging and receiver preparation |
-| Completion, NVLink batch synchronization and close | Retained |
+| Backward dispatch completion | Waits for local sends and all source phases at the receiver. Skips the additional wait for peer CPU coordinators |
+| `forward_done`, `iteration_done`, NVLink batch synchronization and close | Retained |
 | External barriers in `run_meon4.py` | Unchanged |
 
 The runtime records the next receive counts before signaling completion. A write can arrive while another rank is installing its route. [Receiver state and buffer lifetime](architecture.md#preparing-the-next-receive-epoch)
@@ -450,6 +451,8 @@ done
 
 Expect `meon forward_start=epoch_receivers` and, for training, `meon backward_start=epoch_receivers`. In the training trace verify each backward contains staging, receiver preparation, binding, the local staging wait, submission and launch, with no `meon/control/call_agreement` inside the backward. Compare steady `meon/forward_pass` and `meon/backward_pass` durations separately from the external barriers. Measure gather end to first GEMM and first outgoing NVLink copy, and check `join_pending` for work carried over from the previous pass. A kernel can start polling before any rows arrive.
 
+To isolate the change to backward completion, compare the previous and rebuilt libraries with `--epoch-receivers` enabled in both runs. For each rank measure the time from the end of the activation-gradient GEMM to the start of `meon/backward/score_grad`. Compare the slowest rank and full backward duration too. A late coordinator still has to finish its own work and can delay the first return group.
+
 ## Run the example on both nodes
 
 Set `NODE_RANK=0` on node 0 and `NODE_RANK=1` on node 1. Set `MASTER_ADDR` to node 0's rendezvous address on both hosts and `PEER_HOST` to the other host's reachable proxy address on each. In both shells, run
@@ -470,6 +473,17 @@ Set `initialize_proxy(backward_dx_use_forward_w1=True)` or pass `--backward-dx-u
 During forward dispatch, the training metadata exchange supplies one original top-k slot byte per expert-list entry. For a saved forward, each GPU's `rdma-scatter` thread packs a uint16 source-and-slot code alongside the forward scatter address and FP32 weight for each live GEMM row. The scatter upload and completion event cover all three arrays. With the exchange fallback, the worker resolves slots from the original expert lists while saving the forward. Rebuild the native proxy and its sibling metadata exchange on both nodes before running the training API.
 
 The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilogue uses that accumulator and the unweighted SwiGLU activation recomputed from saved `H` to write one FP32 dot-product partial per packed row and N tile. With intermediate width 2,048 and tile width 256, each row has eight partials. Immediately after the activation gradient, `meon/backward/score_grad` decodes the source and slot on the GPU, obtains the compact token row from the forward scatter address and stores the FP32 sum of the partials. The first dX column group carries the live score rows on both NVLink and reverse RDMA. The two dX combine kernels sum the scores into the caller’s original token and slot order. A zero route weight still receives its score derivative. Recomputing from model-dtype `H` can give slightly different rounding from using the stored forward activation.
+
+### Fused score gradients
+
+Update Python and rebuild `rdma_cpu_proxy_shared` on each host. The training API automatically uses the optional `rdma_proxy_launch_score_gradients` entry point with packed codes. It works with either backward start protocol. Earlier ABI-v1 libraries and routes without codes keep the PyTorch implementation.
+
+In Nsight Systems, correlate CUDA launches under `meon/backward/score_grad` with the compute stream between the activation-gradient GEMM and `down_weight_grad` (dW2). Expect two launches for a nonempty rank.
+
+1. `clear_score_rows_kernel` zeros the FP32 score rows for every source, preserving the dX region between them. An empty expert rank only runs this kernel.
+2. `scatter_score_gradients_kernel` decodes each 16-bit source and slot code, finds the compact row from the tile-zero address, reduces its FP32 partials and writes the original slot. Top-4 and top-8 use three slot bits. Top-16 uses four. The eight-partial path adds adjacent pairs. Other tile counts can differ slightly from PyTorch due to summation order.
+
+Both kernels run on the activation stream. The existing ordering before the first dX return group protects the score writes. No intermediate index tensors or extra stream synchronization are needed. [Numerical checks and profiling](development.md#checking-fused-score-gradients)
 
 ## Check and profile forward-only execution on H800
 
@@ -516,7 +530,7 @@ done
 grep -hE 'setup_peak_allocated_bytes=| peak_allocated_bytes=' meon-{forward-only,backward-enabled}-node"${NODE_RANK}".log
 ```
 
-Compare the same rank across modes and report the largest per-rank peak across both nodes. Use the `meon/initialize_proxy` NVTX range and `setup_ms` for startup. The backward-enabled capture should contain `meon/setup/backward_warmup` and `meon/setup/score_decode_warmup` with the current libraries. Both ranges should have zero occurrences in the forward-only capture. Use `meon/forward_pass` to locate the identical unsaved workload in each trace. The final forward includes collective teardown.
+Compare the same rank across modes and report the largest per-rank peak across both nodes. Use the `meon/initialize_proxy` NVTX range and `setup_ms` for startup. The backward-enabled capture should contain `meon/setup/backward_warmup` and `meon/setup/score_grad_warmup` (`meon/setup/score_decode_warmup` on the older packed-code path). These ranges should have zero occurrences in the forward-only capture. Use `meon/forward_pass` to locate the identical unsaved workload in each trace. The final forward includes collective teardown.
 
 With the four logs in one directory, this command compares the maximum across all 16 ranks for each metric. A positive delta is the reduction from enabling forward-only execution.
 

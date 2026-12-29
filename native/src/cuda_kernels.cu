@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 
 #include "benchmark_index_padding.hpp"
+#include "score_gradients.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -32,6 +33,17 @@ __global__ void clear_index_tails_kernel(BenchmarkIndexPadding padding) {
     }
 }
 
+__global__ void clear_score_rows_kernel(float* scores, uint64_t stride, uint64_t elements) {
+    const auto i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < elements) scores[blockIdx.y * stride + i] = 0.0f;
+}
+
+__global__ void scatter_score_gradients_kernel(RdmaProxyScoreGradients gradients) {
+    const auto route = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    // Never let a corrupt saved code or address write into the next dX payload.
+    if (route < gradients.routes && !write_score_gradient(gradients, route)) __trap();
+}
+
 void check_cuda(cudaError_t status, const char* what) {
     if (status != cudaSuccess) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
@@ -39,6 +51,20 @@ void check_cuda(cudaError_t status, const char* what) {
 }
 
 }  // namespace
+
+void launch_score_gradients(const RdmaProxyScoreGradients& g, uintptr_t stream) {
+    const auto compute = reinterpret_cast<cudaStream_t>(stream);
+    const auto elements = g.capacity * g.top_k;
+    constexpr unsigned threads = 256;
+    // Each grid row clears one source's contiguous FP32 suffix.
+    // Stream order puts every clear before every scatter, including on reuse.
+    const dim3 grid((elements + threads - 1) / threads, g.num_sources);
+    clear_score_rows_kernel<<<grid, threads, 0, compute>>>(g.scores, g.score_stride, elements);
+    check_cuda(cudaGetLastError(), "clear_score_rows_kernel launch");
+    if (!g.routes) return;
+    scatter_score_gradients_kernel<<<(g.routes + threads - 1) / threads, threads, 0, compute>>>(g);
+    check_cuda(cudaGetLastError(), "scatter_score_gradients_kernel launch");
+}
 
 void clear_benchmark_index_padding(const BenchmarkIndexPadding& padding, std::uint32_t max_padding) {
     if (!max_padding) return;

@@ -881,6 +881,99 @@ class SessionTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class ScoreGradientTests(unittest.TestCase):
+    def test_fused_score_descriptor_uses_live_rows_and_current_stream(self):
+        from meon.score_gradients import ScoreReturnStorage, bind_score_gradients, launch_score_gradients
+
+        self.assertIsNone(bind_score_gradients(SimpleNamespace()))
+        native = Mock(return_value=0)
+        launch = bind_score_gradients(SimpleNamespace(rdma_proxy_launch_score_gradients=native))
+        storage = ScoreReturnStorage(torch, torch.empty(0, dtype=torch.bfloat16), 16, 7, 128, 16)
+        bases = torch.tensor([b.data_ptr() for b in storage.payload])
+        stream = SimpleNamespace(cuda_stream=2**40 + 33, device=storage.storage.device)
+        meta = SimpleNamespace(top_k=16, _check=Mock())
+        down = SimpleNamespace(score_storage=storage, score_bases=bases, weights=storage.payload,
+                               combine_tile_n=128)
+        partials = torch.empty(9, 8)
+        # Warmup precedes installation of any route or scatter pointers.
+        launch_score_gradients(launch, meta, stream, down, partials, warmup=True)
+        desc = native.call_args.args[0]._obj
+        self.assertEqual((desc.routes, desc.address_columns, desc.scatter_addresses), (1, 1, bases.data_ptr()))
+        self.assertNotEqual(desc.partials, partials.data_ptr())
+        for routes in (5, 0, 9, 1):
+            down.routes = routes
+            down.packed_score_codes = torch.empty(routes, dtype=torch.int16)
+            down.inputs = SimpleNamespace(scatter_row_addresses=torch.empty(routes, 2, dtype=torch.int64)) if routes else None
+            launch_score_gradients(launch, meta, stream, down, partials)
+            arg, handle = native.call_args.args
+            desc = arg._obj
+            self.assertEqual(handle, stream.cuda_stream)
+            self.assertEqual(desc.struct_size, ctypes.sizeof(desc))
+            self.assertEqual((desc.routes, desc.num_sources, desc.capacity, desc.top_k), (routes, 16, 7, 16))
+            self.assertEqual((desc.scores, desc.score_stride), (storage.scores.data_ptr(), 7 * (64 + 16)))
+            inputs = (desc.codes, desc.scatter_addresses, desc.output_bases, desc.partials)
+            if routes:
+                self.assertEqual((desc.address_columns, desc.tile_bytes, desc.partial_columns), (2, 256, 8))
+                self.assertEqual(inputs, (down.packed_score_codes.data_ptr(), down.inputs.scatter_row_addresses.data_ptr(),
+                                          bases.data_ptr(), partials.data_ptr()))
+            else:
+                self.assertEqual(inputs, (None,) * 4)
+        with self.assertRaisesRegex(ValueError, "packed score"):
+            launch_score_gradients(launch, meta, stream, down, partials[:, ::2])
+        self.assertEqual(native.call_count, 5)
+        native.return_value = -1
+        meta._check.side_effect = RuntimeError("scatter launch failed")
+        with self.assertRaisesRegex(RuntimeError, "scatter launch failed"):
+            launch_score_gradients(launch, meta, stream, down, partials)
+        self.assertEqual(meta._check.call_args.args[0], -1)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available()
+                         and os.environ.get("RDMA_PROXY_TEST_CUDA") == "1", "requires CUDA opt-in")
+    def test_fused_score_cuda_matches_pytorch(self):
+        import rdma_proxy_worker as worker
+        from meon.score_gradients import bind_score_gradients
+
+        path = Path(os.environ.get("RDMA_PROXY_BUILD_DIR", ROOT / "build-hopper")) / "librdma_cpu_proxy.so"
+        lib = worker.load_proxy_library(path, torch_cuda_version=torch.version.cuda)
+        launch = bind_score_gradients(lib)
+        self.assertIsNotNone(launch)
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            self.check_fused_scores(launch, stream, lambda status, name: worker.require_proxy_success(lib, status, name))
+        stream.synchronize()
+
+    def check_fused_scores(self, launch, stream, check):
+        from meon.score_gradients import (ScoreReturnStorage, launch_score_gradients, packed_score_slots,
+                                          scatter_score_gradients)
+
+        device = stream.device
+        gen = torch.Generator(device=device).manual_seed(531)
+        for k, tiles in ((4, 3), (8, 8), (16, 17)):
+            meta = SimpleNamespace(top_k=k, _check=check)
+            storage = ScoreReturnStorage(torch, torch.empty(0, dtype=torch.bfloat16, device=device), 16, 37, 256, k)
+            storage.payload.fill_(123)
+            bases = torch.tensor([buf.data_ptr() for buf in storage.payload], device=device)
+            down = SimpleNamespace(score_storage=storage, score_bases=bases, weights=storage.payload,
+                                   combine_tile_n=128)
+            partials = torch.randn((523, tiles), device=device, generator=gen)
+            launch_score_gradients(launch, meta, stream, down, partials, warmup=True)
+            for routes in (513, 1, 0, 259):
+                # Several slots of the same compact row, last source and slot
+                # first. The tile-stride column is deliberately unrelated.
+                index = torch.arange(routes, device=device)
+                source, row, slot = 15 - (index // k) % 16, 36 - index // (16 * k), k - 1 - index % k
+                codes = ((source << (4 if k == 16 else 3)) | slot).short()
+                down.packed_score_codes = codes.view(getattr(torch, "uint16", torch.int16))
+                down.routes = routes
+                addresses = torch.stack((bases[source] + 256 * row, index + 11), dim=1)
+                down.inputs = SimpleNamespace(scatter_row_addresses=addresses)
+                positions = packed_score_slots(meta, None, down)
+                scatter_score_gradients(down, *positions, partials[:routes])
+                expected = storage.scores.clone()
+                storage.scores.fill_(float("nan"))
+                launch_score_gradients(launch, meta, stream, down, partials)
+                torch.testing.assert_close(storage.scores, expected, atol=2e-6, rtol=2e-6)
+                torch.testing.assert_close(storage.payload, torch.full_like(storage.payload, 123), atol=0, rtol=0)
+
     def pack(self, table, partials, slot_lists, compact_rows, capacity, codes=None):
         from benchmark_metadata_backend import BenchmarkSource
         from meon.score_gradients import ScoreReturnStorage, packed_score_slots, scatter_score_gradients

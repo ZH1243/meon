@@ -622,6 +622,29 @@ RDMA_PROXY_C_API int rdma_proxy_prepare_backward_receivers(
 RDMA_PROXY_C_API int rdma_proxy_resolve_backward_receivers(RdmaProxyHandle* handle, uint64_t iteration, int32_t accepted);
 RDMA_PROXY_C_API int rdma_proxy_run_backward_payload(RdmaProxyHandle* handle, uint64_t iteration);
 
+/* Optional, rank-local CUDA operation after activation backward. All pointers
+ * refer to the current device. The caller retains the arrays through stream
+ * completion, including on a partial launch failure. The descriptor is copied.
+ * Scores start after each source's dX payload. score_stride counts FP32 elements
+ * between sources, including the intervening payload. Only the score rows are
+ * cleared. For zero routes the four input pointers may be null.
+ *
+ * Each packed route has one unique (source, compact row, original slot).
+ * Codes use the forward scatter encoding. Column zero of scatter_addresses
+ * gives the first tile's byte address, relative to output_bases[source]. */
+typedef struct RdmaProxyScoreGradients {
+    uint64_t struct_size;
+    uint64_t routes, num_sources, capacity, top_k, score_stride;
+    uint64_t address_columns, tile_bytes, partial_columns;
+    const uint16_t* codes;
+    const uint64_t* scatter_addresses;
+    const uint64_t* output_bases;
+    const float* partials; /* contiguous [routes, partial_columns] */
+    float* scores;         /* [num_sources, capacity, top_k], contiguous per source */
+} RdmaProxyScoreGradients;
+RDMA_PROXY_C_API int rdma_proxy_launch_score_gradients(
+    const RdmaProxyScoreGradients* gradients, uintptr_t cuda_stream);
+
 /* With router_backward_combine_enabled, start a second per-group return on the
  * current route after run_backward_payload. All forward readers must have joined
  * and the additive scatter destinations must be zero. Start resets and arms

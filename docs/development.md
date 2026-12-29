@@ -2176,6 +2176,80 @@ On Hopper, build `rdma_cpu_proxy_shared` on both nodes and run `test_cpu_scatter
 
 For the report 10 trace change, the Debug build and full native test commands above passed 49 tests with eight CUDA skips on arm64 macOS 15.6.1. The reserved weighted-backward regression uses staging-release NVTX with detailed forwarding NVTX disabled. The ThreadSanitizer build and run of `test_benchmark_routing` also passed. The Python suite command with both thread limits passed 193 tests with 12 skips on CPU PyTorch 1.13.1. Measuring the change in the forwarding gap requires a fresh two-node H800 capture.
 
+### Checking backward completion with epoch receivers
+
+The [notification regression](../tests/native/test_forward_round_protocol.cpp) withholds one coordinator's completion marker and alternates the delayed rank across two backward calls. The other rank can finish once its sends and all source phases are complete. Missing notifications still block dispatch. The [worker regression](../tests/python/test_benchmark_routing_worker.py) checks that a failed dispatch stops before score gradients and returns.
+
+On arm64 macOS 15.6.1 with Python 3.9.12 and CPU PyTorch 1.13.1, the Debug mock build used neither CUDA nor verbs. The native suite passed 50 tests with eight skips. Python passed 358 with 22 skips. The notification regression passed ten consecutive ThreadSanitizer runs.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+cmake -S . -B build/mock-tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+cmake --build build/mock-tsan --target test_forward_round_protocol -j4
+ctest --test-dir build/mock-tsan -R '^test_forward_round_protocol$' --repeat until-fail:10 --output-on-failure
+```
+
+The [two-node H800 numerical check and trace comparison](python-library.md#compare-on-two-h800-nodes) remain outstanding. Keep `--epoch-receivers` enabled on both builds and compare the gap before `score_grad`, the first return group and the full backward duration.
+
+### Checking fused score gradients
+
+The [scatter regression](../tests/native/test_cpu_scatter.cpp) runs the kernel's [per-route calculation](../native/include/score_gradients.hpp) on host copies of the forward codes and tile-zero addresses. The [Python tests](../tests/python/test_training_session.py) cover live lengths, strided source storage, empty routes and the optional ABI. The worker regression injects a launch error during delayed backward.
+
+On arm64 macOS 15.6.1, Apple Clang 14.0.3, Python 3.9.12 and CPU PyTorch 1.13.1, the Debug mock suite passed 50 native tests with eight skips. Python passed 360 with 23 skips. The two-rank Gloo score and composed autograd references passed separately on loopback.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug && cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python /Users/zhuhao/opt/anaconda3/bin/python3 -m torch.distributed.run --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29963 --module unittest -v test_training_session.ScoreGradientTests.test_scores_return_to_original_slots_across_gloo
+GLOO_SOCKET_IFNAME=lo0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/python /Users/zhuhao/opt/anaconda3/bin/python3 -m torch.distributed.run --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29964 --module unittest -v test_delayed_backward.DelayedBackwardTests.test_sharded_reference_matches_a_single_composed_autograd_graph
+```
+
+<details>
+<summary>Reproduce the additional CPU comparison with PyTorch</summary>
+
+This local test substitutes a serial loop for the CUDA grids and exercises the same ctypes descriptor and per-route arithmetic. It matched PyTorch for top-4, top-8 and top-16, including the score-buffer gaps occupied by dX.
+
+```bash
+c++ -std=c++17 -dynamiclib -Iinclude -Inative/include -x c++ -o build/mock/score-host.dylib - <<'CPP'
+#include "score_gradients.hpp"
+#include <algorithm>
+extern "C" int rdma_proxy_launch_score_gradients(const RdmaProxyScoreGradients* g, uintptr_t stream) {
+    if (g->struct_size != sizeof(*g) || stream != (1ull << 40) + 33) return -1;
+    for (uint64_t s = 0; s < g->num_sources; ++s)
+        std::fill_n(g->scores + s * g->score_stride, g->capacity * g->top_k, 0.f);
+    for (uint64_t i = 0; i < g->routes; ++i)
+        if (!rdma_proxy::write_score_gradient(*g, i)) return -2;
+    return 0;
+}
+CPP
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=tests/python /Users/zhuhao/opt/anaconda3/bin/python3 -B - <<'PY'
+from test_training_session import ScoreGradientTests, ctypes, torch, SimpleNamespace
+from meon.score_gradients import bind_score_gradients
+test = ScoreGradientTests()
+launch = bind_score_gradients(ctypes.CDLL("build/mock/score-host.dylib"))
+stream = SimpleNamespace(device=torch.device("cpu"), cuda_stream=2**40+33)
+test.check_fused_scores(launch, stream, lambda status, name: test.assertEqual(status,0,name))
+print("CPU per-route calculation and strided dS layout match PyTorch for top-4/8/16 and 3/8/17 partials, including empty and shrinking routes")
+PY
+```
+
+</details>
+
+CUDA compilation, stream ordering, two-node numerical validation and GPU timing require the target hosts. After updating Python and rebuilding on both H800 nodes, run this focused check on one GPU.
+
+```bash
+export RDMA_PROXY_BUILD_DIR="${RDMA_PROXY_BUILD_DIR:-$PWD/build-hopper}"
+cmake --build "$RDMA_PROXY_BUILD_DIR" --target rdma_cpu_proxy_shared -j4
+RDMA_PROXY_TEST_CUDA=1 PYTHONPATH=tests/python python -m unittest -v \
+  test_training_session.ScoreGradientTests.test_fused_score_cuda_matches_pytorch
+```
+
+Then run [the two-node `run_meon4.py` check and capture](python-library.md#compare-on-two-h800-nodes) with identical settings on the previous and updated builds. Keep `--epoch-receivers` fixed. Verify [the two kernel names](python-library.md#fused-score-gradients) using CUDA launch correlation IDs. Compare the first-to-last score kernel span, the activation-gradient GEMM end to dW2 start, and the full backward duration. Report time waiting to enter `score_grad` separately.
+
 ### Checking backward dispatch on Hopper
 
 Use the updated meon and QuACK checkouts on both nodes. Build the shared proxy in the existing Hopper build directory on each node. The worker loads the Python kernels from `QUACK_ROOT`.

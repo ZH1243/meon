@@ -3698,12 +3698,18 @@ void Proxy::drain_forwarding_iteration_notifications(uint64_t iteration) {
         auto* queue = nvlink_forward_notification_queue_for_source(dst.header, config_.local_gpu_index);
         atomic_store_u64(&queue->completed_iteration, iteration + 1);
     }
-    for (int source = 0; source < config_.num_gpus_per_node; ++source) {
-        auto* queue = nvlink_forward_notification_queue_for_source(
-            nvlink_forward_notification_header_, source);
-        while (atomic_load_u64(&queue->completed_iteration) < iteration + 1 ||
-               (!forwarding_rounds_ && atomic_load_u64(&queue->tail) != atomic_load_u64(&queue->head))) {
-            poll("incoming_drain", source);
+    // In epoch-aware backward the receiver accounts for every source's phase
+    // end, including empty sources. A peer coordinator may publish its watermark
+    // later. Keep publishing ours for peers that still wait for it.
+    const bool epoch_backward = forwarding_rounds_ && receive_epoch_ && is_backward_epoch(iteration);
+    if (!epoch_backward) {
+        for (int source = 0; source < config_.num_gpus_per_node; ++source) {
+            auto* queue = nvlink_forward_notification_queue_for_source(
+                nvlink_forward_notification_header_, source);
+            while (atomic_load_u64(&queue->completed_iteration) < iteration + 1 ||
+                   (!forwarding_rounds_ && atomic_load_u64(&queue->tail) != atomic_load_u64(&queue->head))) {
+                poll("incoming_drain", source);
+            }
         }
     }
     if (forwarding_rounds_) {
@@ -3712,6 +3718,8 @@ void Proxy::drain_forwarding_iteration_notifications(uint64_t iteration) {
         // those must remain gated until local reset, not hold this drain open.
         while (forwarding_round_completed_.load(std::memory_order_acquire) < iteration + 1)
             poll("pending_complete_round", -1);
+        // An already completed round can bypass every polling error check.
+        if (epoch_backward && forwarding_notification_failed_.load()) check_forwarding_error();
     }
 }
 

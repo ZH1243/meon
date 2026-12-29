@@ -115,10 +115,14 @@ class BackwardActivation:
         self.send = metadata.staging.source
         self.mod = dgated_mod("swiglu", has_scale=up.weight_storage is not None, has_reduce=outputs is not None)
         self.score_partials = None
+        self.score_launch = None
         if outputs is not None:
             # One FP32 partial per packed route and activation-gradient N tile, before score scaling.
             n_tiles = math.ceil(up.output.shape[1] / up.tile_n)
             self.score_partials = self.send.new_empty((0, n_tiles), dtype=torch.float32)
+            if self.send.is_cuda:
+                from meon.score_gradients import bind_score_gradients
+                self.score_launch = bind_score_gradients(getattr(metadata, "library", None))
         self.original = self.send.clone() if outputs is None else None
         self.generator = torch.Generator(device=self.send.device) if outputs is None else None
         self._initial_outputs = outputs
@@ -164,7 +168,7 @@ class BackwardActivation:
         return packed
 
     def warmup(self, down):
-        """Warm the backward projections and packed score decoder before the first route."""
+        """Warm the backward projections and score kernels before the first route."""
         with self.torch.inference_mode():
             self._prepare_gradients(down)
             try:
@@ -176,7 +180,13 @@ class BackwardActivation:
             _, launch = self.bind(down)
             launch()
             codes = getattr(down, "packed_score_codes", None)
-            if codes is not None:
+            if self.score_launch is not None:
+                from meon.score_gradients import launch_score_gradients
+                with self.torch.cuda.nvtx.range("meon/setup/score_grad_warmup"):
+                    launch_score_gradients(self.score_launch, self.metadata,
+                                           self.torch.cuda.current_stream(self.send.device),
+                                           down, self.score_partials, warmup=True)
+            elif codes is not None:
                 from meon.score_gradients import decode_packed_score_codes
                 with self.torch.cuda.nvtx.range("meon/setup/score_decode_warmup"):
                     # Use a nonempty scratch vector so the shift launches before any route exists.
@@ -357,10 +367,14 @@ class BackwardActivation:
             try:
                 if grad_output is not None:
                     self.input_grad.output, self.weight_grads.dw1, self.weight_grads.dw2, ds = outputs
-                    from meon.score_gradients import packed_score_slots, scatter_score_gradients
                     with torch.cuda.nvtx.range("meon/backward/score_grad"):
-                        score_positions = packed_score_slots(self.metadata, up, down)
-                        scatter_score_gradients(down, *score_positions, self.score_partials[:down.routes])
+                        if self.score_launch is not None and down.packed_score_codes is not None:
+                            from meon.score_gradients import launch_score_gradients
+                            launch_score_gradients(self.score_launch, self.metadata, stream, down, self.score_partials)
+                        else:
+                            from meon.score_gradients import packed_score_slots, scatter_score_gradients
+                            score_positions = packed_score_slots(self.metadata, up, down)
+                            scatter_score_gradients(down, *score_positions, self.score_partials[:down.routes])
                 self.weight_grads.launch(up, down, packed_x, self.dh, self.weighted_a)
                 with torch.cuda.nvtx.range("meon/backward/up_act_grad_combine"):
                     dx_times = self.input_grad.run(iteration, stream, down, self.dh, native_call,

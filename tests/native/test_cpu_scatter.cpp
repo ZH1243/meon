@@ -1,4 +1,5 @@
 #include "cuda_buffers.hpp"
+#include "score_gradients.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1009,6 +1010,42 @@ static void test_packed_score_codes(uint8_t top_k) {
                 const auto base = bases[shorter || i % 2 ? 63 : 31];
                 require(std::memcmp(destination.data() + 16*i, &base, sizeof(base)) == 0);
             }
+
+            // Feed the actual forward codes and tile addresses to the same
+            // per-route function as the CUDA kernel. Preserve the dX gaps.
+            uint16_t codes[4];
+            uint64_t addresses[8];
+            std::memcpy(codes, destination.data() + layout.score_code_offset, routes * sizeof(uint16_t));
+            std::memcpy(addresses, destination.data(), 2 * routes * sizeof(uint64_t));
+            const unsigned columns = shorter ? 3 : 8, stride = 2 * top_k + 11;
+            std::vector<float> partials(columns * routes), scores(sources * stride, -1.0f);
+            auto reference = scores;
+            RdmaProxyScoreGradients g{sizeof(g), routes, sources, 2, top_k, stride, 2, 4, columns,
+                                      codes, addresses, bases, partials.data(), scores.data()};
+            for (unsigned i = 0; i < routes; ++i) {
+                const unsigned source = shorter || i % 2 ? 63 : 31;
+                const unsigned slot = shorter ? short_slot[0] : (source == 63 ? slots63 : slots31)[i / 2];
+                float expected_sum = 0;
+                for (unsigned tile = 0; tile < columns; ++tile) {
+                    const float value = float(i * columns + tile) - 0.5f;
+                    partials[i * columns + tile] = value;
+                    expected_sum += value;
+                }
+                reference[source * stride + slot] = expected_sum;
+                require(write_score_gradient(g, i));
+            }
+            require(scores == reference);
+            addresses[0] += g.tile_bytes;
+            require(write_score_gradient(g, 0));
+            const unsigned first = (shorter ? 63 : 31) * stride + (shorter ? 2 : last_slot);
+            reference[first + top_k] = reference[first];
+            addresses[0] += 1;
+            require(!write_score_gradient(g, 0));
+            addresses[0] += g.tile_bytes - 1;
+            require(!write_score_gradient(g, 0));
+            codes[0] = code(sources, 0);
+            require(!write_score_gradient(g, 0));
+            require(scores == reference);
         }
         buffers.retire_borrowed_expert_metadata();
     }

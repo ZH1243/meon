@@ -102,7 +102,8 @@ class BackwardActivationTests(unittest.TestCase):
         raw = torch.full((16,), 511, dtype=torch.int16, device=device)
         codes = raw.view(getattr(torch, "uint16", torch.int16))
         down = Mock(routes=len(codes), packed_score_codes=codes)
-        model = Mock(send=raw, up=SimpleNamespace(output_storage=raw), metadata=SimpleNamespace(top_k=16))
+        model = Mock(send=raw, up=SimpleNamespace(output_storage=raw), metadata=SimpleNamespace(top_k=16),
+                     score_launch=None)
         model._workspace.return_value = (raw, raw)
         model.bind.return_value = (1, Mock())
         stream = Mock(wraps=torch.cuda.current_stream(device)) if device.type == "cuda" else Mock()

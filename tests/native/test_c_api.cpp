@@ -74,6 +74,13 @@ void check_dynamic_rank(int gpu, const std::string& run_id, const std::string& p
     require(rdma_proxy_get_down_wave_capacity(handle, &geometry, &words) != 0);
     ++geometry.struct_size;
     require(rdma_proxy_get_down_wave_capacity(handle, &geometry, &words) == 0 && words);
+    if (gpu) {
+        auto dx = geometry;
+        dx.max_wave_work_ids = 6;
+        uint64_t dx_words = 0;
+        require(rdma_proxy_get_down_wave_capacity(handle, &dx, &dx_words) == 0);
+        words = (words + 3) / 4 * 4 + dx_words;
+    }
     down_schedule.assign(words + 1, -99);
     const auto slab = reinterpret_cast<uintptr_t>(down_schedule.data());
     const int32_t address_columns = gpu + 1;  // Exercise both supported layouts.
@@ -111,8 +118,12 @@ void check_dynamic_rank(int gpu, const std::string& run_id, const std::string& p
         require(rdma_proxy_prepare_routing(handle, i + 1) != 0);
         require(rdma_proxy_prepare_routing(handle, i) == 0 && rdma_proxy_prepare_routing(handle, i) == 0);
         if (!i) {
-            require(rdma_proxy_configure_down_wave_schedule(handle, &geometry, slab, words - 1) != 0);
-            require(rdma_proxy_configure_down_wave_schedule(handle, &geometry, slab, words) == 0);
+            const auto configure = [&](uint64_t size) {
+                return gpu ? rdma_proxy_configure_down_wave_schedule_with_dx(handle, &geometry, 6, slab, size)
+                           : rdma_proxy_configure_down_wave_schedule(handle, &geometry, slab, size);
+            };
+            require(configure(words - 1) != 0);
+            require(configure(words) == 0);
             require(configure_maps(map_words, 2) != 0);
             require(configure_maps(map_words - 1, gpu == 0) != 0);
             require(configure_maps(map_words, gpu == 0) == 0);
@@ -233,6 +244,11 @@ void check_dynamic_rank(int gpu, const std::string& run_id, const std::string& p
         require(return_maps.back() == -99);
         require(rdma_proxy_wait_down_wave_schedule(handle, i, 1, 5000) == 0);
         require(down_schedule[4 * down_rows + prefix_entries - 1] == 3 && down_schedule.back() == -99);
+        if (gpu) {
+            const auto offset = (4 * down_rows + prefix_entries + 3) / 4 * 4;
+            const auto end = offset + 4 * down_rows + (down_rows * geometry.group_size + 5) / 6;
+            require(end <= words && down_schedule[end - 1] == 3);
+        }
         require(build_rows(handle) != 0 && build_inter(handle) != 0);  // Completed generation.
     }
     require(rdma_proxy_finish(handle) == 0 && rdma_proxy_shutdown(handle) == 0);

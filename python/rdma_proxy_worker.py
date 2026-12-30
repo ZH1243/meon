@@ -851,7 +851,8 @@ def add_down_arguments(parser):
                         help="queue saved X and metadata after down GEMM when per-group combine, "
                              "reserved slots, native return maps and packed score codes are available")
     parser.add_argument("--save-gather-ctas", type=int, default=None,
-                        help="CTA count for overlapped packed-X gather (default: down SM budget, "
+                        help="CTA count for overlapped packed-X gather (default: --down-sm-count "
+                             "capped by space left by forward combine, "
                              "0: prewarmed PyTorch index_select)")
     parser.add_argument("--trace-save-for-backward", action="store_true",
                         help="log forward submission stages and pending GPU events during a slow reset wait")
@@ -877,7 +878,10 @@ def add_down_arguments(parser):
                         help="publish completed intra-node output column-group prefix in HBM")
     parser.add_argument("--check-intra-node-combine", action=argparse.BooleanOptionalAction, default=False,
                         help="compare intra-node output with an FP32 reference each iteration")
-    parser.add_argument("--intra-node-combine-ctas", type=int, default=4)
+    parser.add_argument("--intra-node-combine-ctas", type=int, default=4,
+                        help="intra-node combine CTAs for backward and the default for forward")
+    parser.add_argument("--forward-intra-node-combine-ctas", type=int, default=None,
+                        help="override --intra-node-combine-ctas for forward only")
     parser.add_argument("--intra-node-combine-match-down-cluster",
                         action=argparse.BooleanOptionalAction, default=False,
                         help="launch intra-node combine in clusters of --down-cluster-m CTAs; "
@@ -909,9 +913,11 @@ def add_down_arguments(parser):
     )
     parser.add_argument(
         "--down-sm-count", type=int, default=None,
-        help="cap down GEMM persistent CTAs; positive multiple of --down-cluster-m. "
+        help="cap persistent CTAs for down GEMM and backward dX; positive multiple of --down-cluster-m. "
              "Defaults to hardware capacity; does not reserve physical SMs",
     )
+    parser.add_argument("--forward-down-sm-count", type=int, default=None,
+                        help="override --down-sm-count for forward down GEMM only")
     parser.add_argument("--trace-down-ready", action="store_true",
                         help="poll down-output readiness in the C++ notification receiver")
     parser.add_argument("--local-gpu-combine", action="store_true",
@@ -1009,6 +1015,11 @@ def validate_down_arguments(args):
     match_down_cluster = getattr(args, "intra_node_combine_match_down_cluster", False)
     if match_down_cluster and not args.intra_node_combine:
         raise ValueError("--intra-node-combine-match-down-cluster requires --intra-node-combine")
+    if args.forward_intra_node_combine_ctas is not None:
+        if not args.intra_node_combine or args.forward_intra_node_combine_ctas <= 0:
+            raise ValueError("--forward-intra-node-combine-ctas requires --intra-node-combine and a positive count")
+    if args.forward_down_sm_count is not None and not args.down_projection2:
+        raise ValueError("--forward-down-sm-count requires --down-projection2")
     if args.intra_node_combine:
         if not (args.local_gpu_combine and args.return_token_results_per_group):
             raise ValueError("--intra-node-combine requires --local-gpu-combine and "
@@ -1050,13 +1061,15 @@ def validate_down_arguments(args):
     for name in ("tile_m", "tile_n", "cluster_m", "max_swizzle_size"):
         if getattr(args, "down_" + name) <= 0:
             raise ValueError(f"--down-{name.replace('_', '-')} must be positive")
-    if args.down_sm_count is not None and (
-        args.down_sm_count <= 0 or args.down_sm_count % args.down_cluster_m
-    ):
-        raise ValueError("--down-sm-count must be positive and divisible by --down-cluster-m")
+    for name, count in (("--down-sm-count", args.down_sm_count),
+                        ("--forward-down-sm-count", args.forward_down_sm_count)):
+        if count is not None and (count <= 0 or count % args.down_cluster_m):
+            raise ValueError(f"{name} must be positive and divisible by --down-cluster-m")
     if match_down_cluster:
         from intra_node_combine import combine_cluster_shape
         combine_cluster_shape(args.intra_node_combine_ctas, args.down_cluster_m)
+        if args.forward_intra_node_combine_ctas is not None:
+            combine_cluster_shape(args.forward_intra_node_combine_ctas, args.down_cluster_m)
     if args.down_scatter_table and args.down_epilogue_store == "tma":
         raise ValueError("down scatter requires a bulk-row epilogue")
     if (args.down_multi_buffer_scatter or args.down_n_tile_major_output) and not args.down_scatter_table:
@@ -1330,6 +1343,8 @@ class _DownKernelOptions:
     """QuACK configuration and read-only down indices shared across routing iterations."""
 
     def __init__(self, pregather, up, options, *, reuse_identity_indices):
+        from down_wave_schedule import DownWaveGeometry
+
         parser = argparse.ArgumentParser()
         pregather.add_kernel_arguments(parser)
         args = parser.parse_args([])
@@ -1348,6 +1363,10 @@ class _DownKernelOptions:
             args.epilogue_store = "bulk_rows_reduce"
             args.scatter_output_buffers = len(up.x_buffers)
         self._fixed_args = vars(args)
+        # Keep the original SM budget for backward. Only forward launches
+        # override it, including warmup and every dynamic route refresh.
+        self.forward_sm_count = getattr(options, "forward_down_sm_count", None)
+        self.dx_geometry = DownWaveGeometry.for_dx_if_distinct(up, options)
         prepare_parameters = inspect.signature(pregather.prepare_grouped_inputs).parameters
         self.external_scatter_addresses = (
             options.local_gpu_combine and options.cpu_scatter_preparation
@@ -1389,6 +1408,9 @@ class DownProjectionRunner:
                 pregather, up, options, reuse_identity_indices=reuse_identity_indices)
         self.kernel_options = kernel_options
         args = self.kernel_options.for_routes(routes)
+        if self.kernel_options.forward_sm_count is not None:
+            args.sm_count = self.kernel_options.forward_sm_count
+        self.dx_wave = None
         hidden, output_dim = args.hidden, args.output_dim
         self.combine = options.local_gpu_combine
         self.output_reset_policy = options.down_output_reset
@@ -1565,6 +1587,7 @@ class DownProjectionRunner:
         return self.inputs.output_buffers()
 
     def _prepare_gemm(self, args, counts, external, trace_configure=None):
+        from down_wave_schedule import DownWavePair
         from run import hopper_pregather_gemm as pregather
 
         up, torch = self.up, self.torch
@@ -1572,8 +1595,14 @@ class DownProjectionRunner:
             identity_indices = self.kernel_options.identity_row_indices
             if identity_indices is not None:
                 external["identity_row_indices"] = identity_indices[:self.routes]
+            waves = external.get("external_wave_schedule")
+            if isinstance(waves, DownWavePair):
+                external["external_wave_schedule"] = waves.forward
+                self.dx_wave = waves.dx
             inputs = pregather.prepare_grouped_inputs(
                 args, up.output[:self.routes], self.weights, counts, **external)
+            if self.dx_wave is None and self.kernel_options.dx_geometry is not None:
+                self.dx_wave = self.kernel_options.dx_geometry.build_dx_wave(torch, counts, inputs)
         else:
             inputs = EmptyDownInputs(torch, args, up.output, external.get("output_buffers"))
         if (self.cpu_scatter and self.cpu_scatter_metadata is None
@@ -2954,7 +2983,7 @@ def proxy_iterations(
             if refresh_compute:
                 async_scatter = AsyncScatterLookup.reserve_if_supported(library, down, down_options, return_exchange)
             if return_exchange is not None and down_options.intra_node_combine:
-                from intra_node_combine import IntraNodeCombine
+                from intra_node_combine import IntraNodeCombine, forward_combine_ctas
                 if async_scatter is not None:
                     from return_maps import ReturnMaps
                     return_maps = ReturnMaps.reserve_if_supported(
@@ -3036,8 +3065,13 @@ def proxy_iterations(
         can_overlap_save = (save_before_transport_join and down_options.overlap_save_for_backward
                             and down_options.pack_score_codes and return_maps is not None)
         save_gather_ctas = down_options.save_gather_ctas if can_overlap_save else None
-        if can_overlap_save and save_gather_ctas is None:
-            save_gather_ctas = down_options.down_sm_count
+        if can_overlap_save:
+            combine_ctas = forward_combine_ctas(down_options)
+            if save_gather_ctas is None:
+                # Gather runs after down, alongside the forward combine. Keep
+                # its own default unless the larger combine needs more room.
+                total_sms = torch.cuda.get_device_properties(cuda_device_id).multi_processor_count
+                save_gather_ctas = min(down_options.down_sm_count, total_sms - combine_ctas)
         trace_save = getattr(down_options, "trace_save_for_backward", False)
 
         def log_save(message):
@@ -3061,7 +3095,7 @@ def proxy_iterations(
                     backward.saved_forward_pool = training.reserve_saved_forwards(down, down_options, async_scatter)
                     if can_overlap_save and backward.saved_forward_pool is not None:
                         backward.saved_forward_pool.warmup_gather(
-                            grouped_gemm, kernel_stream, save_gather_ctas, down_options.intra_node_combine_ctas,
+                            grouped_gemm, kernel_stream, save_gather_ctas, combine_ctas,
                             trace=log_save if trace_save else None)
                     if (use_native_publication and return_maps is not None
                             and getattr(library, "rdma_proxy_prepare_backward_receivers", None) is not None

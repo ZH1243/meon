@@ -58,6 +58,32 @@ void compare_reference_table() {
     assert(slab[short_expected.size()] == canary);
 }
 
+void check_paired_schedules() {
+    const DownWaveGeometry forward{2, 4, 2, 6}, dx{2, 4, 2, 8}, pair{2, 4, 2, 6, 8};
+    const auto words = [](DownWaveLayout l) { return l.bytes / sizeof(std::int32_t); };
+    const auto aligned = [](std::size_t n) { return (n + 3) / 4 * 4; };
+    const auto capacity = down_wave_capacity(pair, 12, 4);
+    assert(words(capacity) == aligned(words(down_wave_capacity(forward, 12, 4))) +
+                              words(down_wave_capacity(dx, 12, 4)));
+    std::vector<std::int32_t> slab(words(capacity) + 1);
+    for (const auto& counts : std::vector<std::vector<std::size_t>>{{3, 0, 1, 2}, {0, 0, 0, 0},
+                                                                    {9, 1, 1, 1}, {0, 2, 0, 0}}) {
+        std::fill(slab.begin(), slab.end(), canary);
+        std::vector<std::int32_t> expected(slab.size(), canary);
+        const auto f = build_down_wave_schedule(forward, counts, expected.data(), capacity.bytes);
+        const auto start = aligned(words(f));
+        std::fill(expected.begin() + words(f), expected.begin() + start, 0);
+        const auto b = build_down_wave_schedule(dx, counts, expected.data() + start,
+                                               capacity.bytes - start * sizeof(std::int32_t));
+        const auto result = build_down_wave_schedule(pair, counts, slab.data(), capacity.bytes);
+        assert(result.table_rows == f.table_rows && result.prefix_entries == f.prefix_entries);
+        assert(words(result) == start + words(b) && expected == slab);
+        if (result.bytes)
+            expect_error([&] { build_down_wave_schedule(pair, counts, slab.data(), result.bytes - 1); });
+    }
+    expect_error([] { down_wave_layout({2, 4, 2, 6, 7}, {3, 1}); });
+}
+
 void check_capacity_and_prefix() {
     const DownWaveGeometry g{3, 5, 2, 8};
     for (std::size_t max_routes = 0; max_routes <= 24; ++max_routes) {
@@ -149,6 +175,7 @@ void check_geometry_and_bounds() {
 
 int main() {
     compare_reference_table();
+    check_paired_schedules();
     check_capacity_and_prefix();
     check_geometry_and_bounds();
     std::cout << "test_down_wave_schedule passed\n";

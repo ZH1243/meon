@@ -25,6 +25,40 @@ except ImportError:
 
 @patch.dict(os.environ, RDMA_DEVICE_MAP="nic0,nic1,nic2,nic3,nic4,nic5,nic6,nic7")
 class ConfigurationTests(unittest.TestCase):
+    def test_forward_launch_budgets_in_training_and_forward_only(self):
+        from intra_node_combine import combine_budgets
+
+        with patch.dict(os.environ, RANK="0", LOCAL_RANK="0", GROUP_RANK="0", LOCAL_WORLD_SIZE="8", WORLD_SIZE="16"), \
+                TemporaryDirectory() as directory:
+            profile = Path(directory) / "profile.args"
+            profile.write_text((ROOT / "config/h800_training.args").read_text().rstrip() +
+                               "\n--forward-down-sm-count=120\n--forward-intra-node-combine-ctas=12\n")
+            for training in (True, False):
+                _, native, _ = resolve_config([], {}, enable_backward=training)
+                for selected, flags, overrides, expected in (
+                        (None, [], {}, (124, 8)),
+                        (None, ["--forward-down-sm-count=116"], {}, (116, 8)),
+                        (None, [], {"forward_intra_node_combine_ctas": 4}, (124, 4)),
+                        (profile, [], {}, (120, 12)),
+                        (profile, ["--forward-down-sm-count=128"], {"forward_intra_node_combine_ctas": 4}, (128, 4))):
+                    with self.subTest(training=training, expected=expected):
+                        args, other, _ = resolve_config(flags, overrides, training_args_file=selected,
+                                                        enable_backward=training)
+                        self.assertEqual(combine_budgets(132, args), (expected, (124, 8) if training else None))
+                        self.assertEqual((args.down_sm_count, args.intra_node_combine_ctas), (124, 8))
+                        self.assertEqual(other, native)
+                args, _, _ = resolve_config(["--down-sm-count=128", "--intra-node-combine-ctas=4"], {},
+                                             enable_backward=training)
+                self.assertEqual(combine_budgets(132, args), ((128, 4), (128, 4) if training else None))
+            for flags, message in (
+                    (["--forward-down-sm-count=0"], "forward-down-sm-count"),
+                    (["--forward-down-sm-count=121", "--down-cluster-m=2"], "divisible by --down-cluster-m"),
+                    (["--forward-intra-node-combine-ctas=-1"], "forward-intra-node-combine-ctas"),
+                    (["--forward-intra-node-combine-ctas=7", "--intra-node-combine-match-down-cluster",
+                      "--down-cluster-m=2"], "divisible by cluster M")):
+                with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, message):
+                    resolve_config(flags, {})
+
     def test_forward_input_copy_is_opt_in_and_stays_out_of_native_argv(self):
         with patch.dict(os.environ, RANK="0", LOCAL_RANK="0", GROUP_RANK="0", LOCAL_WORLD_SIZE="8", WORLD_SIZE="16"):
             for training in (True, False):

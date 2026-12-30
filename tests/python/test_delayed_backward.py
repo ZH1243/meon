@@ -31,6 +31,7 @@ class DownInputs:
     wave_ready_prefix: object
     scatter_row_addresses: object
     route_weights: object
+    wave_work_ids: int = 1
 
 
 def init_test_group(test):
@@ -249,7 +250,7 @@ class DelayedBackwardTests(unittest.TestCase):
         self.check_replay_with_overwritten_operands(reserve=True)
 
     def check_replay_with_overwritten_operands(self, reserve):
-        from down_wave_schedule import DownWaveGeometry
+        from down_wave_schedule import DownWaveGeometry, DxWave, input_gradient_inputs
         from meon.saved_forward import SavedForward, SavedForwardPool
         from meon.score_gradients import packed_score_slots, scatter_score_gradients
         from rdma_proxy_worker import DownProjectionRunner
@@ -316,6 +317,13 @@ class DelayedBackwardTests(unittest.TestCase):
             prefix.copy_(torch.tensor([1, 2, 3]) + layer)
             offsets = torch.tensor([0, 0, min(2, rows), rows])
             down.inputs = DownInputs(pool, pool, offsets, up.work_table, prefix, addresses[:rows], weights[:rows])
+            if reserve and rows:
+                # Save the dX schedule, then overwrite both native views in the next forward.
+                down.dx_wave = DxWave(up.work_table, prefix, 2)
+                down.inputs.gather_work_table = torch.full_like(up.work_table, -9)
+                down.inputs.wave_ready_prefix = torch.full_like(prefix[:1], -9)
+            else:
+                down.dx_wave = None
             down.publish_empty_down = Mock()
             saved = SavedForward(meta, down, validate=False, slot=slot)
             self.assertEqual(saved.h.data_ptr(), up.saved_h.data_ptr())
@@ -341,6 +349,8 @@ class DelayedBackwardTests(unittest.TestCase):
                 self.assertEqual(saved.local_x3.tolist(), torch.arange(7).roll(layer)[2:5].tolist())
                 torch.testing.assert_close(replay.route_weights, torch.arange(rows).float() + layer * 0.25)
                 if rows:
+                    self.assertIs(input_gradient_inputs(replay), replay.inputs)
+                    self.assertEqual(replay.inputs.wave_work_ids, 2 if reserve else 1)
                     self.assertEqual(replay.inputs.cu_seqlens_m.tolist(), [0, 0, 2, rows])
                     self.assertEqual(replay.inputs.wave_ready_prefix.tolist(), [1 + layer, 2 + layer, 3 + layer])
                     self.assertTrue((replay.inputs.gather_work_table == layer).all())

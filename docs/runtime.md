@@ -1055,8 +1055,8 @@ single-input, four-column gather table. The historical helper filename remains
 architectures. Blackwell uses static persistence, `use_tma_gather=False`, and
 `pingpong=False`. Hopper wave launches retain pingpong. The helper computes row
 spans from `cta_tile_shape_m` and queries resident clusters using the same device,
-cluster size, and `--down-sm-count` as the cooperative kernel. This cap limits
-CTAs; it does not reserve physical SMs. Leave capacity for concurrent combine
+cluster size and effective CTA budget as the cooperative kernel. This cap limits
+the grid size. CUDA chooses the physical SMs. Leave capacity for concurrent combine
 and communication kernels, and validate residency with the full concurrent run.
 
 Input visibility still precedes descriptor readiness: the native RDMA owner-flush
@@ -2153,6 +2153,13 @@ worker applies a conservative software check by default:
 `down_sm_count <= total_sms - combine_ctas * down_cluster_m`. It allows one
 whole down cluster's worth of placement headroom per combine CTA; it does not
 physically reserve SMs for either kernel.
+
+For [separate forward budgets](python-library.md#forward-down-gemm-and-intra-node-combine-budgets),
+use `--forward-down-sm-count` and `--forward-intra-node-combine-ctas`.
+Each inherits its base setting independently. The worker checks forward down
+and combine together, then checks backward dX and combine using the base
+settings if backward is enabled. The two combine grids share completion storage
+sized for the larger grid and reset before each pass.
 
 Append `--intra-node-combine-relax-sm-guard` to use the less conservative check
 `down_sm_count <= total_sms - combine_ctas` instead. The flag defaults to false;

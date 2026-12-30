@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import replace
 
+from down_wave_schedule import input_gradient_inputs
 from .score_gradients import packed_score_slots, score_slot_bits
 
 
@@ -173,7 +174,7 @@ class SavedForward:
             self.codes = codes.to(up.torch.int16) if slot is None else snapshot(codes, "codes")
         else:
             self.codes = snapshot(codes[:rows], "codes")
-        self.inputs = down.inputs
+        self.inputs = input_gradient_inputs(down)
         if rows:
             # QuACK's expert offsets and identity indices are immutable. Its
             # wave table, prefixes and scatter addresses can alias native slabs.
@@ -196,6 +197,7 @@ class SavedForward:
         """Bind saved operands. Packed return maps can wait until dispatch is running."""
         down, up = copy(current), copy(current.up)
         down.up, down.inputs = up, self.inputs
+        down.dx_wave = None  # The snapshot already owns this route's dX descriptors.
         down.routes = len(self.h)
         up.saved_h, up.weights, down.weights = self.h, self.w1, self.w2
         up.output = up.output_storage[:down.routes]

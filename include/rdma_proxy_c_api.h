@@ -57,6 +57,16 @@ RDMA_PROXY_C_API int rdma_proxy_get_down_wave_capacity(
 RDMA_PROXY_C_API int rdma_proxy_configure_down_wave_schedule(
     RdmaProxyHandle* handle, const RdmaProxyDownWaveGeometry* geometry, uintptr_t device_slab,
     uint64_t capacity_words);
+/* Optional paired upload for dX with the same row/column geometry. Zero
+ * dx_max_wave_work_ids selects the original single schedule. Otherwise query
+ * capacity for each geometry and round the first word count up to a multiple
+ * of four before adding the second. Start returns the forward lengths. The dX
+ * table starts after the live forward payload rounded up to four words, with
+ * the same row count and ceil(table_rows * group_size / dx_max_wave_work_ids)
+ * prefix entries. The same wait covers both schedules. */
+RDMA_PROXY_C_API int rdma_proxy_configure_down_wave_schedule_with_dx(
+    RdmaProxyHandle* handle, const RdmaProxyDownWaveGeometry* geometry,
+    uint64_t dx_max_wave_work_ids, uintptr_t device_slab, uint64_t capacity_words);
 /* Start after installing this route and before prepare_iteration. The call
  * copies the counts synchronously. The allocation contains int32[table_rows,4] followed
  * immediately by int32[prefix_entries]. Empty routes return two zero lengths.

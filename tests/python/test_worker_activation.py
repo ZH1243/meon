@@ -863,6 +863,11 @@ class ActivationCliTests(unittest.TestCase):
         result = self.run_cli(*common[:-1], "--down-sm-count=40")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--down-* options require --down-projection2", result.stderr)
+        for option, requires in (("--forward-down-sm-count=40", "--down-projection2"),
+                                 ("--forward-intra-node-combine-ctas=8", "--intra-node-combine")):
+            result = self.run_cli(*common[:-1], option)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requires " + requires, result.stderr)
 
     def test_local_combine_cli(self):
         result = self.run_cli("--local-gpu-combine", "--down-projection2",

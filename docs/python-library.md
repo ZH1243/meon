@@ -164,6 +164,26 @@ The bundled H800 profile enables fixed order and epoch receivers for both forwar
 
 Use identical settings and call schedules on all ranks. For collective validation and retries, disable both schedule options. The v4 examples check the schedule once at startup if either `ep.fixed_order` or `ep.epoch_receivers` is enabled. With `enable_backward=False`, Meon keeps both schedule settings and disables backward ping-pong.
 
+### Forward down GEMM and intra-node combine budgets
+
+To tune only the forward pass, add either or both lines to [h800_training.args](../config/h800_training.args) on both hosts. The same flags work after `examples/run_meon4.py` and `examples/run_forward4.py`.
+
+```text
+--forward-down-sm-count=120
+--forward-intra-node-combine-ctas=12
+```
+
+With the bundled H800 settings, this example gives the following grids.
+
+| Pass | GEMM CTA cap | Intra-node combine CTAs |
+| --- | --- | --- |
+| Forward down projection | 120 | 12 |
+| Backward up-projection activation gradient (dX) | 124 | 8 |
+
+Python callers can use `initialize_proxy(forward_down_sm_count=120, forward_intra_node_combine_ctas=12)`. Each omitted override inherits its own base setting, `--down-sm-count` or `--intra-node-combine-ctas`. The base settings always govern dX. Inter-node combine keeps its own grid. The startup log reports both pairs.
+
+The worker checks each active pair against device capacity. For the H800 profile with cluster M of 1 and swizzle of 4, choose a down budget divisible by four and leave one SM per combine CTA. Rebuild the native library on both hosts to publish different forward and dX schedules in one transfer. An older library uses QuACK to prepare the extra dX schedule in Python. [Verification](development.md#forward-and-backward-cta-budgets)
+
 ### Expert count and top-k
 
 On one or two Hopper nodes with eight GPUs each, choose **64, 128 or 256 global experts** and **top-4, top-8 or top-16** independently. All nine combinations use `--benchmark-metadata-exchange`. The H800 profile selects 256 and 8. Rebuild both shared libraries and update Python on every host before changing the shape. The [installation command](#install-on-both-hosts) builds both libraries.
@@ -394,7 +414,7 @@ With per-call agreement, GPU input staging automatically overlaps native or Gloo
 
 The H800 profile enables `--overlap-save-for-backward`. The compute stream gathers X and saves metadata after down GEMM while the intra-node combine and returns can continue. Final combine waits for both the save and the local reduction. The saved context and output are ready at the local clear event. [Deferring completion](#deferring-forward-and-backward-completion) allows the call to return there while the coordinator finishes transport and retirement.
 
-The overlapped X gather uses a fixed grid of eight-warp CTAs. By default `--save-gather-ctas` follows `--down-sm-count` (124 with eight local combine CTAs on a 132-SM H800). A smaller positive value reduces the grid. CUDA decides which SMs execute the blocks. Set `--save-gather-ctas=0` or `initialize_proxy(save_gather_ctas=0)` to compare with PyTorch. Both paths warm up before the first route.
+The overlapped X gather uses a fixed grid of eight-warp CTAs. By default `--save-gather-ctas` follows `--down-sm-count` (124 with eight local combine CTAs on a 132-SM H800). The automatic count is capped at the visible SM count minus the forward combine grid. With 12 forward combine CTAs on that H800 the cap is 120. An explicit positive value must fit the same limit. CUDA decides which SMs execute the blocks. Set `--save-gather-ctas=0` or `initialize_proxy(save_gather_ctas=0)` to compare with PyTorch. Both paths warm up before the first route.
 
 Use `--no-overlap-save-for-backward` or `initialize_proxy(overlap_save_for_backward=False)` to restore capture after the clear. Early capture requires per-group inter-node combine, end-of-iteration reset, at least one reserved saved-forward slot, native return maps, packed score codes and worker result checks off. The example's `--check` compares returned tensors and can exercise the overlap. Worker checks and older libraries keep their existing capture order. [Two-node checks and profiling](#check-saved-forward-overlap-on-h800)
 

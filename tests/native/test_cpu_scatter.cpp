@@ -1130,7 +1130,7 @@ static void test_async_scatter_lookup_retirement(bool fail) {
     require(destination[0] == -1 && destination[1] == -1);
 }
 
-static void test_down_wave_publication(bool cuda, bool inject_failure = false) {
+static void test_down_wave_publication(bool cuda, bool inject_failure = false, uint64_t dx_wave = 0) {
     ProxyConfig c;
     c.mock_mode = !cuda;
     c.router_routing_enabled = c.router_dynamic_routing_enabled = c.nvlink_forwarding_enabled = true;
@@ -1144,7 +1144,7 @@ static void test_down_wave_publication(bool cuda, bool inject_failure = false) {
     const auto destroy = [&](void* stream) { destroy_cuda_stream(stream, c.mock_mode); };
     std::unique_ptr<void, decltype(destroy)> consumer(create_cuda_stream(0, true, c.mock_mode), destroy);
     const auto stream = cuda ? reinterpret_cast<uintptr_t>(consumer.get()) : uintptr_t{1};
-    constexpr std::size_t words = 64;
+    constexpr std::size_t words = 96;
     int32_t mock[words];
     auto* destination = mock;
 #if RDMA_PROXY_HAVE_CUDA
@@ -1156,7 +1156,7 @@ static void test_down_wave_publication(bool cuda, bool inject_failure = false) {
         destination = static_cast<int32_t*>(allocation);
     }
 #endif
-    const DownWaveGeometry geometry{2, 2, 1, 3};
+    const DownWaveGeometry geometry{2, 2, 1, 3, dx_wave};
     CudaBuffers buffers(c);
     buffers.initialize();
     const auto install = [&](uint64_t epoch, std::size_t per_source) {
@@ -1262,6 +1262,7 @@ int main(int argc, char** argv) {
     test_threaded_dynamic_reuse(false, cuda);
     test_threaded_dynamic_reuse(true, cuda, true);
     test_down_wave_publication(cuda);
+    test_down_wave_publication(cuda, false, 4);
     if (!cuda) {
         for (auto top_k : {4, 8, 16}) test_packed_score_codes(top_k);
         test_async_scatter_lookup_retirement(false);

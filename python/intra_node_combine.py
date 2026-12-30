@@ -1,5 +1,6 @@
 """Source-side intra-node reduction, concurrent with readiness-publishing down GEMM."""
 import ctypes
+from copy import copy
 
 
 def combine_cluster_shape(ctas, cluster_m):
@@ -21,21 +22,45 @@ def combine_cta_capacity(properties, device_id, cluster_m):
 
 
 def validate_intra_node_sm_budget(total_sms, down_sm_count, combine_ctas, down_cluster_m,
-                                  *, relax_guard=False, match_down_cluster=False):
+                                  *, relax_guard=False, match_down_cluster=False, sm_flag="--down-sm-count"):
     """Check persistent CTAs against the usable capacity for this launch geometry."""
     if match_down_cluster:
         combine_cluster_shape(combine_ctas, down_cluster_m)
         if down_sm_count is not None and (down_sm_count <= 0 or down_sm_count % down_cluster_m):
-            raise ValueError("--down-sm-count must be positive and divisible by --down-cluster-m")
+            raise ValueError(f"{sm_flag} must be positive and divisible by --down-cluster-m")
     # Independent blocks can fragment the down clusters. With matching clusters
     # both grids consume whole clusters from the same capacity.
     cost = 1 if match_down_cluster or relax_guard else down_cluster_m
     available = total_sms - combine_ctas * cost
     if down_sm_count is None or down_sm_count > available:
-        raise ValueError(f"intra-node combine requires --down-sm-count <= {available} "
+        raise ValueError(f"intra-node combine requires {sm_flag} <= {available} "
                          "to leave room for persistent combine CTAs "
                          f"(CTA capacity={total_sms}, combine CTAs={combine_ctas}, "
                          f"budget per combine CTA={cost})")
+
+
+def forward_combine_ctas(options):
+    return getattr(options, "forward_intra_node_combine_ctas", None) or options.intra_node_combine_ctas
+
+
+def combine_budgets(capacity, options):
+    """Check each concurrent GEMM/combine pair against the same physical device."""
+    override = getattr(options, "forward_down_sm_count", None)
+    forward = (override or options.down_sm_count, forward_combine_ctas(options))
+    backward = ((options.down_sm_count, options.intra_node_combine_ctas)
+                if getattr(options, "benchmark_backward", False) else None)
+    for phase, budget in (("forward", forward), ("backward", backward)):
+        if budget is None:
+            continue
+        try:
+            validate_intra_node_sm_budget(
+                capacity, *budget, options.down_cluster_m,
+                relax_guard=getattr(options, "intra_node_combine_relax_sm_guard", False),
+                match_down_cluster=getattr(options, "intra_node_combine_match_down_cluster", False),
+                sm_flag="--forward-down-sm-count" if phase == "forward" and override else "--down-sm-count")
+        except ValueError as exc:
+            raise ValueError(f"{phase} {exc}") from exc
+    return forward, backward
 
 
 def contribution_indices(masks, world):
@@ -76,7 +101,6 @@ class IntraNodeCombine:
         tile = options.down_tile_n
         vec = options.intra_node_combine_elements_per_thread
         threads = options.intra_node_combine_threads_per_cta
-        ctas = options.intra_node_combine_ctas
         if width % tile or tile % vec:
             raise ValueError("intra-node combine requires tile_n dividing width and elements/thread dividing tile_n")
         properties = torch.cuda.get_device_properties(self.device)
@@ -84,10 +108,9 @@ class IntraNodeCombine:
         match_down_cluster = getattr(options, "intra_node_combine_match_down_cluster", False)
         cluster_m = options.down_cluster_m if match_down_cluster else 1
         capacity = combine_cta_capacity(properties, exchange.down.up.cuda_device_id, cluster_m)
-        validate_intra_node_sm_budget(
-            capacity, options.down_sm_count, ctas, options.down_cluster_m,
-            relax_guard=relax_sm_guard, match_down_cluster=match_down_cluster,
-        )
+        forward, backward = combine_budgets(capacity, options)
+        ctas = forward[1]
+        backward_ctas = backward[1] if backward is not None else ctas
         query = exchange.library.rdma_proxy_get_intra_node_source_masks
         query.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint8),
                           ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
@@ -102,7 +125,8 @@ class IntraNodeCombine:
         self.num_groups = (width // tile + self.group_tiles - 1) // self.group_tiles
         self.ready_groups = (torch.zeros(1, dtype=torch.int32, device=self.device)
                              if options.intra_node_combine_publish_ready else None)
-        self.completion_slots = (torch.zeros(self.num_groups * ctas, dtype=torch.int32,
+        # Passes are serialized. Each grid indexes the reset slots with its own stride.
+        self.completion_slots = (torch.zeros(self.num_groups * max(ctas, backward_ctas), dtype=torch.int32,
                                             device=self.device)
                                  if self.ready_groups is not None else None)
         self.addresses = torch.tensor([device.value, self.cancel.data_ptr(),
@@ -160,17 +184,15 @@ class IntraNodeCombine:
             while (tile // vec) % lanes:
                 lanes //= 2
             kernel.lanes_per_group = lanes
+            self.backward_args = ()
             if self.score_storage is not None:
                 kernel.output_domain_stride = self.score_storage.row_elements
                 score_inputs = tuple(exchange.down.score_storage.scores[exchange.down.up.source_pairs.index((node, peer))]
                                      if peer == exchange.rank else exchange.received_scores[peer, node]
                                      for node, peer, _, _, _ in active)
-                self.score_args = (tuple(from_dlpack(b) for b in score_inputs),
-                                   tuple(from_dlpack(b) for b in self.score_storage.scores.unbind()))
-                self.score_compiled = cute.compile(kernel, *self.arguments, cuda.CUstream(self.stream.cuda_stream),
-                                                   *self.score_args)
-            self.compiled = cute.compile(kernel, *self.arguments,
-                                         cuda.CUstream(self.stream.cuda_stream))
+                self.backward_args = (tuple(from_dlpack(b) for b in score_inputs),
+                                      tuple(from_dlpack(b) for b in self.score_storage.scores.unbind()))
+            self._compile_kernels(cute, kernel, backward_ctas)
         # Compilation/metadata uploads finish before any readiness-gated launch.
         torch.cuda.synchronize(self.device)
         self._warmup()
@@ -181,8 +203,20 @@ class IntraNodeCombine:
               f"{[(n, c) for n, _, c in self.domains]} CTAs={ctas}, cluster M={cluster_m}, "
               f"outputs={'N-tile-major' if self.output_tile_n else 'row-major'} "
               "in staging/RDMA input-row order; "
-              f"SM guard={guard}, down CTA budget={options.down_sm_count}, "
+              f"SM guard={guard}, forward (down, combine)={forward}, backward (dX, combine)={backward}, "
               f"device CTA capacity={capacity}", flush=True)
+
+    def _compile_kernels(self, cute, kernel, backward_ctas):
+        stream = self.cuda.CUstream(self.stream.cuda_stream)
+        # Embedded dX returns scores. The standalone benchmark also needs a
+        # distinct dX grid when the budgets differ, even without score returns.
+        if self.backward_args or backward_ctas != kernel.num_ctas:
+            dx_kernel = copy(kernel)
+            dx_kernel.num_ctas = backward_ctas
+            self.backward_compiled = cute.compile(dx_kernel, *self.arguments, stream, *self.backward_args)
+        else:
+            self.backward_compiled = None
+        self.compiled = cute.compile(kernel, *self.arguments, stream)
 
     def _init_routes(self, *, defer_routes=False):
         exchange, torch, capacity = self.exchange, self.torch, self.dynamic_capacity
@@ -359,8 +393,8 @@ class IntraNodeCombine:
             self.cancel.fill_(1)
             stream = self.cuda.CUstream(self.stream.cuda_stream)
             self.compiled(*self.arguments, stream)
-            if self.score_storage is not None:
-                self.score_compiled(*self.arguments, stream, *self.score_args)
+            if self.backward_compiled is not None:
+                self.backward_compiled(*self.arguments, stream, *self.backward_args)
             self.finished.record(self.stream)
         # Do not clear cancellation until every warmup CTA has exited.
         self.stream.synchronize()
@@ -389,7 +423,7 @@ class IntraNodeCombine:
             if stream is None:
                 self.control_stream.synchronize()
 
-    def launch(self, *, scores=False):
+    def launch(self, *, backward=False):
         # Called on the down stream after mapping/reset and down launch. This
         # event was recorded BEFORE down launch, so it does not wait for down.
         trace = self.exchange.down._log_combine_startup
@@ -401,8 +435,8 @@ class IntraNodeCombine:
         if self.compiled is not None:
             trace("intra-node combine compiled invocation begin")
             stream = self.cuda.CUstream(self.stream.cuda_stream)
-            if scores:
-                self.score_compiled(*self.arguments, stream, *self.score_args)
+            if backward and self.backward_compiled is not None:
+                self.backward_compiled(*self.arguments, stream, *self.backward_args)
             else:
                 self.compiled(*self.arguments, stream)
             trace("intra-node combine compiled invocation returned")

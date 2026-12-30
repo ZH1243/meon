@@ -1,8 +1,31 @@
 """Bind the per-proxy CPU wave builder to a reusable CUDA int32 allocation."""
 
 import ctypes as C
+from dataclasses import replace
 import inspect
 import math
+from typing import NamedTuple
+
+
+class DxWave(NamedTuple):
+    gather_work_table: object
+    wave_ready_prefix: object
+    wave_work_ids: int
+
+
+class DownWavePair(NamedTuple):
+    forward: tuple
+    dx: DxWave
+
+
+def input_gradient_inputs(down):
+    """Select dX descriptors before binding a launch or snapshotting a saved route."""
+    wave = getattr(down, "dx_wave", None)
+    return down.inputs if wave is None else replace(down.inputs, **wave._asdict())
+
+
+def _aligned_words(words):
+    return (words + 3) // 4 * 4
 
 
 class DownWaveGeometry(C.Structure):
@@ -10,7 +33,7 @@ class DownWaveGeometry(C.Structure):
         "struct_size", "cluster_rows", "num_groups", "group_size", "max_wave_work_ids")]
 
     @classmethod
-    def for_options(cls, up, options):
+    def for_options(cls, up, options, *, forward=False):
         from quack.cute_dsl_utils import get_device_capacity, get_max_active_clusters
         from quack.gemm_config import cta_tile_shape_m
 
@@ -21,9 +44,31 @@ class DownWaveGeometry(C.Structure):
         group_size = min(options.down_max_swizzle_size, clusters_n)
         if clusters_n % group_size:
             raise ValueError("down wave schedule requires whole column groups")
+        # Saved slots and dX always use the base budget.
+        sm_count = getattr(options, "forward_down_sm_count", None) if forward else None
         max_ids = get_max_active_clusters(cluster_m, device_capacity=get_device_capacity(device),
-                                          device_id=up.cuda_device_id, sm_count=options.down_sm_count)
+                                          device_id=up.cuda_device_id, sm_count=sm_count or options.down_sm_count)
         return cls(C.sizeof(cls), cluster_rows, clusters_n // group_size, group_size, max_ids)
+
+    @classmethod
+    def for_dx_if_distinct(cls, up, options):
+        override = getattr(options, "forward_down_sm_count", None)
+        if getattr(options, "benchmark_backward", False) and override is not None and override != options.down_sm_count:
+            return cls.for_options(up, options)
+        return None
+
+    def build_dx_wave(self, torch, counts, inputs):
+        """Warmup, eager routes and libraries predating paired native publication."""
+        work_ids = min(self.max_wave_work_ids, len(inputs.gather_work_table) * self.group_size)
+        if work_ids == inputs.wave_work_ids:
+            return None
+        from run.wave_ready import build_expert_wave_schedule
+
+        table, prefix = build_expert_wave_schedule(
+            counts, cluster_rows=self.cluster_rows, num_groups=self.num_groups,
+            group_size=self.group_size, wave_work_ids=work_ids)
+        device = inputs.gather_work_table.device
+        return DxWave(table.to(device), torch.tensor(prefix, dtype=torch.int32, device=device), work_ids)
 
     def saved_extents(self, rows, experts):
         # As in down_wave_capacity, the first row of each active expert needs
@@ -55,29 +100,46 @@ class DownWaveSchedule:
             return None
 
         device = up.output.device
-        geometry = DownWaveGeometry.for_options(up, options)
+        geometry = DownWaveGeometry.for_options(up, options, forward=True)
+        dx = DownWaveGeometry.for_dx_if_distinct(up, options)
         geo_ptr, count_ptr = C.POINTER(DownWaveGeometry), C.POINTER(C.c_uint64)
         capacity.argtypes = [C.c_void_p, geo_ptr, count_ptr]
-        configure.argtypes = [C.c_void_p, geo_ptr, C.c_size_t, C.c_uint64]
+        extra = ()
+        if dx is not None:
+            paired = getattr(library, "rdma_proxy_configure_down_wave_schedule_with_dx", None)
+            if paired is None or dx.max_wave_work_ids == geometry.max_wave_work_ids:
+                dx = None
+            else:
+                configure = paired
+                extra = (dx.max_wave_work_ids,)
+        configure.argtypes = [C.c_void_p, geo_ptr, *([C.c_uint64] if extra else []), C.c_size_t, C.c_uint64]
         start.argtypes = [C.c_void_p, C.c_uint64, count_ptr, C.c_uint64, count_ptr, count_ptr]
         wait.argtypes = [C.c_void_p, C.c_uint64, C.c_size_t, C.c_uint64]
         for fn in (capacity, configure, start, wait):
             fn.restype = C.c_int
-        words = C.c_uint64()
-        check(capacity(handle, C.byref(geometry), C.byref(words)), "querying down-wave capacity")
-        slab = torch.empty(words.value, dtype=torch.int32, device=device)
-        check(configure(handle, C.byref(geometry), slab.data_ptr(), words.value), "reserving down-wave storage")
-        print(f"Native down-wave schedule reserved: device_bytes={words.value * 4} "
-              f"cluster_rows={geometry.cluster_rows} column_groups={geometry.num_groups}", flush=True)
-        return cls(slab, handle, start, wait, check, math.ceil(options.return_token_timeout * 1000))
 
-    def __init__(self, slab, handle, start, wait, check, timeout_ms):
+        def capacity_words(config):
+            words = C.c_uint64()
+            check(capacity(handle, C.byref(config), C.byref(words)), "querying down-wave capacity")
+            return words.value
+
+        words = capacity_words(geometry)
+        if dx is not None:
+            words = _aligned_words(words) + capacity_words(dx)
+        slab = torch.empty(words, dtype=torch.int32, device=device)
+        check(configure(handle, C.byref(geometry), *extra, slab.data_ptr(), words), "reserving down-wave storage")
+        print(f"Native down-wave schedule reserved: device_bytes={words * 4} paired_dx={dx is not None} "
+              f"cluster_rows={geometry.cluster_rows} column_groups={geometry.num_groups}", flush=True)
+        return cls(slab, handle, start, wait, check, math.ceil(options.return_token_timeout * 1000), dx)
+
+    def __init__(self, slab, handle, start, wait, check, timeout_ms, dx=None):
         self.slab = slab  # Native writes here. Keep the owner live until after proxy shutdown.
         self.handle = handle
         self._start = start
         self._wait = wait
         self.check = check
         self.timeout_ms = timeout_ms
+        self.dx = dx
 
     def start(self, iteration, counts):
         """Start CPU construction and return shape-only views into this iteration's upload."""
@@ -88,6 +150,12 @@ class DownWaveSchedule:
         table_words = rows.value * 4
         table = self.slab.narrow(0, 0, table_words).view(rows.value, 4)
         prefix = self.slab.narrow(0, table_words, prefixes.value)
+        if self.dx is not None and rows.value:
+            offset = _aligned_words(table_words + prefixes.value)
+            work = rows.value * self.dx.group_size
+            dx_table = self.slab.narrow(0, offset, table_words).view(rows.value, 4)
+            dx_prefix = self.slab.narrow(0, offset + table_words, math.ceil(work / self.dx.max_wave_work_ids))
+            return DownWavePair((table, prefix), DxWave(dx_table, dx_prefix, min(work, self.dx.max_wave_work_ids)))
         return table, prefix
 
     def wait(self, iteration, stream):

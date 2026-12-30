@@ -4,6 +4,7 @@ RDMA_PROXY_TEST_CUDA=1 QUACK_ROOT=/path/to/quack_for_communication_overlap \
 python -m unittest discover -s tests/python -p test_intra_node_combine.py -v
 """
 import os
+from contextlib import nullcontext
 from itertools import product
 from pathlib import Path
 import sys
@@ -14,8 +15,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
-from intra_node_combine import (combine_cluster_shape, combine_cta_capacity, contribution_indices,
-                                validate_intra_node_sm_budget)
+from intra_node_combine import (IntraNodeCombine, combine_budgets, combine_cluster_shape, combine_cta_capacity,
+                                contribution_indices, validate_intra_node_sm_budget)
 
 
 class MappingTests(unittest.TestCase):
@@ -41,6 +42,51 @@ class MappingTests(unittest.TestCase):
 
 
 class SmBudgetTests(unittest.TestCase):
+    def test_forward_and_backward_check_their_own_concurrent_grids(self):
+        options = SimpleNamespace(benchmark_backward=True, down_sm_count=124, intra_node_combine_ctas=8,
+                                  forward_down_sm_count=128, forward_intra_node_combine_ctas=4,
+                                  down_cluster_m=2, intra_node_combine_match_down_cluster=True)
+        self.assertEqual(combine_budgets(132, options), ((128, 4), (124, 8)))
+        with self.assertRaisesRegex(ValueError, "forward .*--forward-down-sm-count <= 126"):
+            combine_budgets(130, options)
+        options.down_sm_count = 128
+        with self.assertRaisesRegex(ValueError, "backward .*--down-sm-count <= 124"):
+            combine_budgets(132, options)
+        options.benchmark_backward = False
+        self.assertEqual(combine_budgets(132, options), ((128, 4), None))
+
+    def test_warmup_and_launch_select_each_compiled_grid_with_and_without_scores(self):
+        for ctas, scores in ((8, ()), (12, ()), (4, ("scores",)), (8, ("scores",))):
+            with self.subTest(ctas=ctas, scores=scores):
+                combine = IntraNodeCombine.__new__(IntraNodeCombine)
+                combine.torch = SimpleNamespace(cuda=SimpleNamespace(stream=lambda _: nullcontext()))
+                combine.cuda = SimpleNamespace(CUstream=int)
+                combine.stream, combine.exchange = Mock(cuda_stream=5), Mock()
+                combine.cancel, combine.finished, combine.mapping_ready = Mock(), Mock(), Mock()
+                combine.ready_groups, combine.completion_slots = Mock(), Mock()
+                combine.arguments, combine.backward_args = ("input",), scores
+                calls = []
+
+                def compile_grid(kernel, *args):
+                    def launch(*live):
+                        self.assertEqual(live, args)
+                        calls.append((kernel.num_ctas, live))
+                    return launch
+
+                cute = Mock()
+                cute.compile.side_effect = compile_grid
+                combine._compile_kernels(cute, SimpleNamespace(num_ctas=ctas), 8)
+                combine._warmup()
+                forward = (ctas, ("input", 5))
+                backward = (8, ("input", 5, *scores))
+                self.assertEqual(calls, [forward] if forward == backward else [forward, backward])
+                self.assertEqual(cute.compile.call_count, len(calls))
+                calls.clear()
+                for dx in (False, True, False):
+                    combine.launch(backward=dx)
+                    combine.launched = False
+                self.assertEqual(calls, [forward, backward, forward])
+
     def test_two_cta_clusters_share_the_hopper_budget(self):
         self.assertIsNone(combine_cluster_shape(8, 1))
         self.assertEqual(combine_cluster_shape(8, 2), (2, 1, 1))

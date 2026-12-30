@@ -1176,6 +1176,33 @@ bash scripts/run_node1_torchrun.sh --num_tokens=1024 --num_iterations=3 --check-
 
 Each launcher should exit successfully, and every worker should print `Projection numerical checks passed: iteration=2`. The two-node run also checks the reverse RDMA path and prints `RDMA return transport check: PASSED`.
 
+## Forward and backward CTA budgets
+
+Host verification used an Apple M1 Max running macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1. The Debug mock build had CUDA and verbs disabled. The native suite passed 50 tests and skipped eight. The Python suite passed 399 tests and skipped 25. The tests cover paired table offsets and prefixes, cancellation, saved route replay, profile overrides and both combine launches.
+
+The standalone schedule test also passed under AddressSanitizer and UndefinedBehaviorSanitizer. A CPU comparison against QuACK `d57a58d` matched both tables and prefixes for 148 cases using 192 rows per cluster, 14 column groups and four work IDs per group.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -g -O1 -fsanitize=undefined,address -fno-omit-frame-pointer -I native/include native/src/down_wave_schedule.cpp tests/native/test_down_wave_schedule.cpp -o build/mock/test_forward_dx_waves_asan
+build/mock/test_forward_dx_waves_asan
+git diff --check
+```
+
+The following GPU and transport checks remain outstanding. After rebuilding and installing on both H800 hosts, run the dX numerical and publication test on one GPU. Use the [two-node launcher](python-library.md#compare-on-two-h800-nodes) on both hosts for the two example commands.
+
+```bash
+PYTHONPATH=tests/python python -m unittest -v test_backward_activation.HopperBackwardTests.test_input_gradient_scatter_add_and_wave_publication
+budgets=(--forward-down-sm-count=120 --forward-intra-node-combine-ctas=12)
+"${launch[@]}" examples/run_meon4.py --num_iterations=2 --check "${budgets[@]}"
+"${launch[@]}" examples/run_forward4.py --num_iterations=2 --check "${budgets[@]}"
+```
+
+With the [H800 profile](python-library.md#forward-down-gemm-and-intra-node-combine-budgets), check for `paired_dx=True` during training and `paired_dx=False` during forward-only setup. For Nsight Systems, repeat without `--check` and add `--forward-sleep-ms=2.0 --trace-up-launch`. On a full route, expect 120 and 12 CTAs for forward down GEMM and intra-node combine. Verify 124 and 8 for backward dX and intra-node combine. Repeat with 128 and 4 for forward to exercise a larger backward combine grid.
+
 ## Pooled early publication on H800
 
 Report 48 used the pooled kernel with ordinary host dispatch. The following checks exercise the prepared pooled kernel, native early publication and batched pooled uploads on that workload. On both hosts, use the updated meon checkout, point `QUACK_ROOT` at the updated QuACK checkout, and rebuild the native library. The single-GPU checks cover repeated bindings, a polling kernel released with empty descriptors, and weighted projection and combine.

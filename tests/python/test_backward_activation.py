@@ -595,7 +595,7 @@ class BackwardActivationTests(unittest.TestCase):
                 "start.record", "gemm", "gemm_done.record", "combine.launch", "finish_backward_returns",
                 "combine.inter_node_combine.run", "exchange.finish_iteration", "combine.finish",
                 "gemm_done.synchronize", "start.elapsed_time", "start.elapsed_time"])
-            combine.launch.assert_called_once_with(scores=True)
+            combine.launch.assert_called_once_with(backward=True)
             combine.inter_node_combine.run.assert_called_once_with(local_finished=combine.finished, output=stage.output,
                                                                    scores=scores)
             calls.exchange.finish_iteration.assert_called_once_with("backward-7")
@@ -627,6 +627,7 @@ class BackwardActivationTests(unittest.TestCase):
             combine.inter_node_combine.finish.assert_not_called()
 
     def test_input_gradient_binds_current_wave_and_scatter_storage(self):
+        from down_wave_schedule import DxWave
         from rdma_proxy_worker import DownProjectionRunner
 
         @dataclass
@@ -639,15 +640,18 @@ class BackwardActivationTests(unittest.TestCase):
             scatter_row_addresses: object
             wave_store_workspace: object
             wave_ready_host_address: object
+            wave_work_ids: int = 120
+            wave_ready_prefix: object = None
 
         kernel = Mock()
-        opts = SimpleNamespace(for_routes=lambda routes: SimpleNamespace(routes=routes, hidden=16))
+        opts = SimpleNamespace(for_routes=lambda routes: SimpleNamespace(routes=routes, hidden=16, sm_count=124))
         up = SimpleNamespace(weights=torch.randn(2, 32, 64).mT)
         for packed in (interleaved_input_weights(up.weights), None):
             for count in (4, 2, 0, 3):
                 dh = torch.empty(count, 32)
                 inputs = Inputs(*(object() for _ in range(8)))
                 down = SimpleNamespace(up=up, inputs=inputs, routes=count, kernel_options=opts)
+                down.dx_wave = DxWave(object(), object(), 124) if count == 4 else None
                 if not count:
                     inputs.groups, inputs.ready_groups = 3, torch.zeros(1, dtype=torch.int32)
                     down.publish_empty_down = None
@@ -663,6 +667,7 @@ class BackwardActivationTests(unittest.TestCase):
                     continue
                 args, bound = kernel.make_launch.call_args.args
                 self.assertEqual((args.routes, args.hidden), dh.shape)
+                self.assertEqual(args.sm_count, 124)
                 self.assertIs(bound.X, dh)
                 self.assertIs(bound.A, dh)
                 if packed is None:
@@ -674,8 +679,11 @@ class BackwardActivationTests(unittest.TestCase):
                     self.assertIs(bound.W_up, packed)
                 self.assertIsNone(bound.route_weights)
                 self.assertIsNotNone(inputs.route_weights)
-                for name in ("gather_work_table", "scatter_row_addresses", "wave_store_workspace", "wave_ready_host_address"):
+                for name in ("scatter_row_addresses", "wave_store_workspace", "wave_ready_host_address"):
                     self.assertIs(getattr(bound, name), getattr(inputs, name))
+                for name in DxWave._fields:
+                    self.assertIs(getattr(bound, name), getattr(down.dx_wave or inputs, name))
+                self.assertEqual(inputs.wave_work_ids, 120)
 
     @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
     def test_input_gradient_reference_across_gloo_ranks(self):
@@ -729,6 +737,8 @@ class HopperBackwardTests(unittest.TestCase):
                     gather(source, indices[1:2], out[:1])
 
     def test_input_gradient_scatter_add_and_wave_publication(self):
+        from down_wave_schedule import DownWaveGeometry
+
         root = Path(os.environ.get("QUACK_ROOT", Path(__file__).resolve().parents[3] / "quack_for_communication_overlap"))
         sys.path.insert(0, str(root))
         from run import hopper_pregather_gemm as pregather
@@ -755,11 +765,16 @@ class HopperBackwardTests(unittest.TestCase):
         # An accidental second route-weight multiplication would zero all of dX.
         inputs = pregather.prepare_grouped_inputs(args, a, w2, counts, output_buffers=outputs,
                     scatter_mapping=mapping, route_weights=torch.zeros(routes, device="cuda"))
-        down = SimpleNamespace(up=SimpleNamespace(weights=w1), routes=routes, inputs=inputs, kernel_options=SimpleNamespace(
-            for_routes=lambda n: argparse.Namespace(**vars(args))))
+        down = SimpleNamespace(up=SimpleNamespace(weights=w1), routes=routes, inputs=inputs)
         from projection_validation import _assert_values
         dx = a.new_empty((tokens, hidden))
-        for use_forward in (False, True):
+        for use_forward, dx_sms in ((False, 4), (True, 4), (True, 2)):
+            dx_args = argparse.Namespace(**vars(args))
+            dx_args.sm_count = dx_sms
+            down.kernel_options = SimpleNamespace(for_routes=lambda n: argparse.Namespace(**vars(dx_args)))
+            geometry = DownWaveGeometry(0, args.tile_m, hidden // tile, 1, dx_sms)
+            down.dx_wave = geometry.build_dx_wave(torch, counts, inputs)
+            self.assertEqual(down.dx_wave is None, dx_sms == args.sm_count)
             down.up.weights = w1.clone()
             torch.cuda.reset_peak_memory_stats()
             before = torch.cuda.memory_allocated()

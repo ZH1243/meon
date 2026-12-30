@@ -15,7 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
 import rdma_proxy_worker as worker
-from down_wave_schedule import DownWaveGeometry, DownWaveSchedule
+from down_wave_schedule import DownWaveGeometry, DownWavePair, DownWaveSchedule, DxWave
 
 
 class PublicationOptionsTests(unittest.TestCase):
@@ -282,6 +282,80 @@ class MetadataSlabTests(unittest.TestCase):
             lib.rdma_proxy_wait_down_wave_schedule.assert_called_with(1, epoch, 2**40, 125)
         self.assertEqual(lib.rdma_proxy_configure_down_wave_schedule.call_count, 1)
 
+    def test_forward_and_dx_views_share_one_native_upload_across_live_shapes(self):
+        torch = self.torch
+        up = SimpleNamespace(output=torch.empty(1), x_buffers=(torch.empty(0, 1024),),
+                             device_capacity=9, cuda_device_id=0)
+        options = SimpleNamespace(cpu_scatter_preparation=True, cpu_scatter_publication="threaded",
+                                  down_gather_table_publish_ready=True, down_cluster_m=1, down_tile_m=2,
+                                  down_tile_n=128, down_max_swizzle_size=2, down_sm_count=8,
+                                  forward_down_sm_count=6, benchmark_backward=True, return_token_timeout=1)
+        pregather = SimpleNamespace(prepare_grouped_inputs=lambda *, scatter_row_addresses, external_wave_schedule: None)
+
+        def capacity(handle, ptr, words):
+            words._obj.value = {6: 70, 8: 68}[ptr._obj.max_wave_work_ids]
+            return 0
+
+        def start(handle, epoch, counts, experts, rows, prefixes):
+            rows._obj.value = sum((c + 1) // 2 for c in counts[:experts]) * 4
+            prefixes._obj.value = (rows._obj.value + 2) // 3
+            return 0
+
+        lib = SimpleNamespace(rdma_proxy_get_down_wave_capacity=mock.Mock(side_effect=capacity),
+                              rdma_proxy_configure_down_wave_schedule=mock.Mock(return_value=0),
+                              rdma_proxy_start_down_wave_schedule=mock.Mock(side_effect=start),
+                              rdma_proxy_wait_down_wave_schedule=mock.Mock(return_value=0))
+
+        def reserve():
+            return DownWaveSchedule.reserve_if_supported(torch, lib, 1, up, options,
+                                                         lambda status, op: self.assertEqual(status, 0, op))
+
+        with mock.patch.dict(sys.modules, {
+            "run": SimpleNamespace(hopper_pregather_gemm=pregather),
+            "quack.cute_dsl_utils": SimpleNamespace(get_device_capacity=lambda _: (9, 0),
+                                                    get_max_active_clusters=lambda *a, **kw: kw["sm_count"]),
+            "quack.gemm_config": SimpleNamespace(cta_tile_shape_m=lambda tile, cluster, arch: tile),
+        }):
+            # An older native library supplies the forward schedule only.
+            self.assertIsNone(reserve().dx)
+            paired = lib.rdma_proxy_configure_down_wave_schedule_with_dx = mock.Mock(return_value=0)
+            schedule = reserve()
+            self.assertEqual(paired.call_args.args[1]._obj.max_wave_work_ids, 6)
+            self.assertEqual(paired.call_args.args[2:], (8, schedule.slab.data_ptr(), 140))
+            self.assertEqual(schedule.slab.numel(), 140)
+            self.assertEqual(DownWaveGeometry.for_options(up, options).saved_extents(6, 2), (16, 4))
+            options.benchmark_backward = False
+            self.assertIsNone(reserve().dx)
+            options.benchmark_backward, options.forward_down_sm_count = True, 8
+            self.assertIsNone(reserve().dx)
+            paired.assert_called_once()
+        for epoch, (counts, rows, prefixes, offset) in enumerate((([5, 1], 16, 6, 72), ([0, 1], 4, 2, 20))):
+            waves = schedule.start(epoch, counts)
+            table, prefix = waves.forward
+            self.assertEqual((table.shape, prefix.numel()), ((rows, 4), prefixes))
+            self.assertEqual(waves.dx.gather_work_table.shape, table.shape)
+            self.assertEqual(waves.dx.gather_work_table.storage_offset(), offset)
+            self.assertEqual(waves.dx.wave_ready_prefix.storage_offset(), offset + 4 * rows)
+            self.assertEqual(waves.dx.wave_ready_prefix.numel(), rows // 4)
+            self.assertEqual(waves.dx.wave_work_ids, 8)
+            schedule.wait(epoch, SimpleNamespace(cuda_stream=11))
+        self.assertEqual(lib.rdma_proxy_wait_down_wave_schedule.call_count, 2)
+
+    def test_eager_dx_schedule_uses_base_wave_size_and_skips_identical_short_waves(self):
+        torch = self.torch
+        geometry = DownWaveGeometry(0, 2, 4, 2, 8)
+        table = torch.ones(16, 4, dtype=torch.int32)
+        inputs = SimpleNamespace(gather_work_table=table.clone(), wave_work_ids=6)
+        build = mock.Mock(return_value=(table, [0, 1, 3, 4]))
+        with mock.patch.dict(sys.modules, {"run.wave_ready": SimpleNamespace(build_expert_wave_schedule=build)}):
+            dx = geometry.build_dx_wave(torch, [5, 1], inputs)
+            self.assertIs(dx.gather_work_table, table)
+            self.assertEqual(dx.wave_ready_prefix.tolist(), [0, 1, 3, 4])
+            self.assertEqual(dx.wave_work_ids, 8)
+            inputs.wave_work_ids = 8
+            self.assertIsNone(geometry.build_dx_wave(torch, [5, 1], inputs))
+        build.assert_called_once_with([5, 1], cluster_rows=2, num_groups=4, group_size=2, wave_work_ids=8)
+
     def test_byte_layout_alignment_and_single_copy_round_trip(self):
         torch = self.torch
         for routes in (1, 3, 4, 257):
@@ -424,6 +498,7 @@ class MetadataSlabTests(unittest.TestCase):
         options = parser.parse_args([
             "--local-gpu-combine", "--cpu-scatter-preparation", "--cpu-scatter-publication=threaded",
             "--down-gather-table", "--down-gather-table-expert-waves", "--down-gather-table-publish-ready",
+            "--down-sm-count=124", "--forward-down-sm-count=120",
             "--down-n-tile-major-output",
         ])
         options.weighted_contributions = True
@@ -470,6 +545,8 @@ class MetadataSlabTests(unittest.TestCase):
             self.assertEqual(identity_row_indices.tolist(), list(range(sum(counts))))
             self.assertEqual((args.tokens, args.routes, args.experts), (sum(counts), sum(counts), len(counts)))
             self.assertEqual(args.tile_k, 32)
+            self.assertEqual(args.sm_count, 120)
+            self.assertEqual(runner.kernel_options.for_routes(sum(counts)).sm_count, 124)
             self.assertTrue(args.multi_buffer_scatter)
             self.assertIs(output_buffers[0], outputs[0])
             self.assertEqual(scatter_row_addresses.data_ptr(), runner.cpu_scatter_metadata.data_ptr())
@@ -508,6 +585,8 @@ class MetadataSlabTests(unittest.TestCase):
                     count_before = len(submitted)
                     address = previous.inputs.wave_ready_host_address
                     external_views = (torch.empty(2, 4), torch.empty(1)) if epoch in (2, 4) else None
+                    dx = DxWave(torch.empty(2, 4), torch.empty(1), 2) if epoch == 2 else None
+                    waves = DownWavePair(external_views, dx) if dx is not None else external_views
                     registered = lookup.register_reserved(library, 123, up, sum(counts)) if external_views else None
                     if registered is not None:
                         self.assertIs(lookup.registered_slab, registered[0])
@@ -522,7 +601,7 @@ class MetadataSlabTests(unittest.TestCase):
                                                          registered_scatter=registered,
                                                          trace_configure=lambda groups: ready_address.item(),
                                                          kernel_options=previous.kernel_options,
-                                                         defer_wave_schedule=True, external_wave_schedule=external_views)
+                                                         defer_wave_schedule=True, external_wave_schedule=waves)
                     if registered is not None:
                         calls = library.rdma_proxy_configure_cpu_scatter_async.call_count
                         runner.configure_cpu_scatter(library, 123, already_registered=True)
@@ -566,6 +645,7 @@ class MetadataSlabTests(unittest.TestCase):
                         runner.launch(wait_for_metadata=wait_for_metadata,
                                       wait_for_wave_schedule=wait_for_schedule if external_views is not None else None)
                     runner.launch_gemm.assert_called_once()
+                    self.assertIs(runner.dx_wave, dx)
                     self.assertEqual(submitted[-1], tuple(counts))
                     # QuACK may retain the argument namespace captured by a launch.
                     # Its changes must not affect the next route's argument defaults.

@@ -165,7 +165,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    worker_check=None, defer_completion=None, iteration_done=None, proxy=None, abort_event=None,
                    hold_payload_until_save=(), on_phase=None, receiver_support="all", world_size=16, score_launch=None,
                    overlap_save=False, save_gather_ctas=None, reserve_save=True, trace_save=False,
-                   overlap_forward_input_copy=False):
+                   overlap_forward_input_copy=False, forward_down_sm_count=None, forward_combine_ctas=None):
         events, output = [], io.StringIO()
         saving = {epoch: threading.Event() for epoch in hold_payload_until_save}
 
@@ -658,6 +658,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
         compute_done = SimpleNamespace(record=record_compute, synchronize=lambda: None)
         torch = SimpleNamespace(inference_mode=contextlib.nullcontext, cuda=SimpleNamespace(
             get_device_capability=lambda _: (9, 0), Stream=lambda **_: next(streams),
+            get_device_properties=lambda _: SimpleNamespace(multi_processor_count=132),
             Event=lambda **_: compute_done,
             device=lambda _: contextlib.nullcontext(), stream=use_stream, current_stream=current_stream,
             synchronize=lambda _: events.append(("device-sync",)),
@@ -679,6 +680,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   overlap_forward_input_copy=overlap_forward_input_copy,
                                   trace_save_for_backward=trace_save,
                                   down_sm_count=124, intra_node_combine_ctas=8,
+                                  forward_down_sm_count=forward_down_sm_count,
+                                  forward_intra_node_combine_ctas=forward_combine_ctas,
                                   rdma_return_token_results=inter_combine and world_size > 8,
                                   trace_return_tail=trace_return_tail, prebind_combine_output=prebind_combine_output,
                                   return_token_timeout=2, down_output_reset=down_output_reset,
@@ -2512,6 +2515,19 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 detail = f"save_gather_ctas={ctas}" if ctas else "save_gather=torch"
                 self.assertIn(detail if reserved else "forward_save=after_reset", log)
                 self.assertEqual("forward=0] reset complete" in log, reserved)
+
+    def test_auto_save_gather_uses_base_budget_with_space_for_forward_combine(self):
+        def scenario(ep, forward, events):
+            output, ctx = forward(0)
+            self.assertIn(("warmup-gather", expected, combine), events)
+            ep.backward_pass(output, ctx)
+            ep.close()
+
+        for combine, explicit, expected in ((8, None, 124), (12, None, 120), (12, 96, 96)):
+            with self.subTest(combine=combine, explicit=explicit):
+                self.run_forward_session(scenario, backward=True, overlap_save=True,
+                                         forward_down_sm_count=112, forward_combine_ctas=combine,
+                                         save_gather_ctas=explicit)
 
     def test_slow_save_trace_queries_current_forward_events(self):
         runner, finished, log, packed = Mock(), Mock(), Mock(), Mock()

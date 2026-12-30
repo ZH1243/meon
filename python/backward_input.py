@@ -2,6 +2,8 @@
 
 from dataclasses import replace
 
+from down_wave_schedule import input_gradient_inputs
+
 
 def interleaved_input_weights(w1):
     """Convert [expert, input, gate | up] to [expert, gate0/up0/..., input]."""
@@ -21,7 +23,7 @@ def bind_input_gradient(down, dh, weights):
     args.hidden = dh.shape[1]
     # The forward and backward have identical packed M rows and output N columns.
     # dH already contains the router weight from the fused activation backward.
-    inputs = replace(down.inputs, X=dh, A=dh, W_up=down.up.weights.mT if weights is None else weights,
+    inputs = replace(input_gradient_inputs(down), X=dh, A=dh, W_up=down.up.weights.mT if weights is None else weights,
                      route_weights=None)
     if weights is None:
         # make_launch transposes [E, 2I, D] back to N-major B[E, D, 2I].
@@ -87,7 +89,7 @@ class InputGradient:
                 launch()
             self.gemm_done.record(stream)
             with self.torch.cuda.nvtx.range("meon/backward/intra_node_combine"):
-                combine.launch(scores=scores is not None)
+                combine.launch(backward=True)
             if inter.per_group:
                 with self.torch.cuda.nvtx.range("meon/backward/inter_node_combine"):
                     inter.enqueue(local_finished=combine.finished, output=self.output, scores=scores)

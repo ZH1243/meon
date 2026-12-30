@@ -570,6 +570,9 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     Use the same num_experts (64, 128 or 256) and top_k (4, 8 or 16) on all
     8 or 16 ranks. Each GPU owns num_experts // WORLD_SIZE consecutive experts.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
+    Set forward_down_sm_count and forward_intra_node_combine_ctas to tune
+    forward only. Each defaults to its corresponding down_sm_count or
+    intra_node_combine_ctas setting, which also governs backward dX.
     The H800 training profile enables backward_down_act_pingpong for the
     down-projection activation gradient, halving its N tile if needed.
     It also enables fixed_order and epoch_receivers for both training and
@@ -590,7 +593,8 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     With inter_node_combine_per_group=True and down_output_reset="end-of-iteration",
     overlap_save_for_backward=True queues saved X and metadata after down GEMM
     when slots are reserved, native maps and packed score codes are available
-    and worker checks are off. save_gather_ctas defaults to down_sm_count.
+    and worker checks are off. save_gather_ctas defaults to down_sm_count
+    capped by the SMs left available by forward intra-node combine.
     Set it to zero to compare with prewarmed PyTorch index_select.
     trace_save_for_backward=True logs submission and pending GPU events.
     defer_iteration_completion=True lets unchecked passes return after the local

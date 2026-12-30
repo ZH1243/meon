@@ -23,19 +23,34 @@ void check_geometry(const DownWaveGeometry& g, std::size_t num_experts) {
     }
 }
 
-DownWaveLayout layout_for_blocks(const DownWaveGeometry& g, std::uint64_t blocks) {
+std::uint64_t aligned_words(std::uint64_t words) {
+    return (words + 3) / 4 * 4;
+}
+
+DownWaveLayout layout_for_blocks(const DownWaveGeometry& g, std::uint64_t blocks,
+                                 bool capacity = false) {
     if (!blocks) return {};
     // QuACK addresses cluster work IDs with signed int32.
     if (blocks > int32_max / g.num_groups / g.group_size) {
         throw std::runtime_error("down wave work ID count exceeds int32");
     }
     const auto rows = blocks * g.num_groups;
-    const auto wave = std::min(rows * g.group_size, g.max_wave_work_ids);
-    if (wave % g.group_size) {
+    const auto wave_size = [&](std::uint64_t limit) {
+        const auto wave = std::min(rows * g.group_size, limit);
+        if (wave % g.group_size == 0) return wave;
+        // Short iterations can still fit in a single aligned wave. Reserve
+        // one prefix and check the actual work count at launch.
+        if (capacity) return rows * g.group_size;
         throw std::runtime_error("down wave must contain whole column groups");
-    }
+    };
+    const auto wave = wave_size(g.max_wave_work_ids);
     const auto prefixes = ceil_div(rows, wave / g.group_size);
-    const auto bytes = (4 * rows + prefixes) * sizeof(std::int32_t);
+    auto words = 4 * rows + prefixes;
+    if (g.dx_max_wave_work_ids) {
+        const auto dx_wave = wave_size(g.dx_max_wave_work_ids);
+        words = aligned_words(words) + 4 * rows + ceil_div(rows, dx_wave / g.group_size);
+    }
+    const auto bytes = words * sizeof(std::int32_t);
     if (bytes > std::numeric_limits<std::size_t>::max()) {
         throw std::runtime_error("down wave payload exceeds addressable size");
     }
@@ -61,14 +76,7 @@ DownWaveLayout down_wave_capacity(const DownWaveGeometry& g, std::uint64_t max_r
     // block costs cluster_rows additional rows, regardless of the expert.
     const auto active = std::min<std::uint64_t>(max_routes, num_experts);
     const auto blocks = active + (max_routes - active) / g.cluster_rows;
-    if (g.max_wave_work_ids % g.group_size) {
-        // QuACK can still launch short iterations: their entire work fits in
-        // a single aligned wave. Bound the table normally and allow one prefix.
-        auto single_wave = g;
-        single_wave.max_wave_work_ids = std::numeric_limits<std::uint64_t>::max();
-        return layout_for_blocks(single_wave, blocks);
-    }
-    return layout_for_blocks(g, blocks);
+    return layout_for_blocks(g, blocks, true);
 }
 
 DownWaveLayout down_wave_layout(const DownWaveGeometry& g,
@@ -143,6 +151,15 @@ DownWaveLayout build_down_wave_schedule(const DownWaveGeometry& g,
             ++ready_groups;
         }
         *out++ = static_cast<std::int32_t>(ready_groups);
+    }
+    if (g.dx_max_wave_work_ids) {
+        // Reuse the same publication and event for both schedules. Wave
+        // boundaries affect descriptor order as well as the prefix length.
+        const auto offset_words = aligned_words(out - packed);
+        std::fill(out, packed + offset_words, 0);
+        const DownWaveGeometry dx{g.cluster_rows, g.num_groups, g.group_size, g.dx_max_wave_work_ids};
+        build_down_wave_schedule(dx, counts, packed + offset_words,
+                                 capacity_bytes - offset_words * sizeof(std::int32_t));
     }
     return layout;
 }

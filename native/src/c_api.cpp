@@ -147,12 +147,20 @@ extern "C" int rdma_proxy_get_down_wave_capacity(
 extern "C" int rdma_proxy_configure_down_wave_schedule(
     RdmaProxyHandle* handle, const RdmaProxyDownWaveGeometry* geometry, uintptr_t device_slab,
     uint64_t capacity_words) {
+    return rdma_proxy_configure_down_wave_schedule_with_dx(handle, geometry, 0, device_slab, capacity_words);
+}
+
+extern "C" int rdma_proxy_configure_down_wave_schedule_with_dx(
+    RdmaProxyHandle* handle, const RdmaProxyDownWaveGeometry* geometry, uint64_t dx_max_wave_work_ids,
+    uintptr_t device_slab, uint64_t capacity_words) {
     clear_error();
     try {
         if (!handle || !handle->initialized || handle->finished || handle->shut_down)
             throw std::runtime_error("invalid down wave configuration handle");
         select_proxy_cuda_device(*handle);
-        handle->proxy.configure_down_wave_schedule(down_wave_geometry(geometry), device_slab, capacity_words);
+        auto config = down_wave_geometry(geometry);
+        config.dx_max_wave_work_ids = dx_max_wave_work_ids;
+        handle->proxy.configure_down_wave_schedule(config, device_slab, capacity_words);
         return 0;
     } catch (...) { return record_current_exception(); }
 }

@@ -16,6 +16,14 @@ class UpLaunchTiming:
         if self.iterations.maxlen != 0:
             self.marks[name] = perf_counter_ns()
 
+    def observe_pooled_plan(self, name):
+        # Persistent sessions can trace launch selection without retaining timings.
+        if name == "plan_reused":
+            self.nvtx.mark("meon/up/plan_reused")
+        elif name == "key_start":
+            self.nvtx.mark("meon/up/plan_lookup")
+        self.mark(name)
+
     def timed(self, name, call):
         """Time the host call on its invoking thread with an NVTX range."""
         label = f"meon/up/{name}"

@@ -290,13 +290,16 @@ class CompositionCudaTests(unittest.TestCase):
             pooled_table = torch.empty(len(rows), 4, dtype=torch.int32, device="cuda")
             buffers.tensors[(worker.DEVICE_BUFFER_POOLED_A_IDX, -1, -1, -1)] = flat_indices
             buffers.tensors[(worker.DEVICE_BUFFER_POOLED_GATHER_TABLE, -1, -1, -1)] = pooled_table
+        # Session warmup receives caller weights before the first live H checkout.
+        w1 = (torch.randn(2, 2 * intermediate, hidden, dtype=torch.bfloat16, device="cuda")
+              .mul_(1 / math.sqrt(hidden)).mT if direct_h else None)
         up = worker.GroupedGemmRunner(
             torch, buffers, cuda_device_id=torch.cuda.current_device(), world_size=1,
             num_experts=2, output_dimension=intermediate, activation="swiglu",
             tile_m=tile_m, tile_n=tile_n, tile_k=None, cluster_m=cluster_m,
             max_swizzle_size=1, quack_root=root,
             routing_extents=(capacity, len(rows)) if prepared_pool or direct_h else None,
-            prepared_up_gemm=prepared_pool if prepared_pool or direct_h else None, save_preact=direct_h,
+            prepared_up_gemm=prepared_pool if prepared_pool or direct_h else None, save_preact=direct_h, weights=w1,
             sm_count=None if up_sm_counts is None else up_sm_counts[0])
         expert_counts = [sum(values[expert] for values in counts) for expert in range(2)]
         routes = sum(expert_counts)
@@ -476,8 +479,10 @@ class CompositionCudaTests(unittest.TestCase):
         saved_h = []
         for iteration in range(3):
             if direct_h:
-                # Same weights and pooled inputs, different live H destinations.
-                # Leave padding on one launch and use the exact row count on the others.
+                # Change H every time and W1 after the first launch. Leave padding
+                # on one launch and use the exact row count on the others.
+                if iteration:
+                    up.bind_weights(up.weights.mT.mul(-0.75).mT)
                 dest = up.output.new_full((routes + iteration % 2, 2 * intermediate), float("nan"))
                 up.bind_routing(capacity, len(rows), reserve_saved_h=lambda _: dest)
                 self.assertEqual(up.saved_h.data_ptr(), dest.data_ptr())
@@ -539,8 +544,9 @@ class CompositionCudaTests(unittest.TestCase):
                     down.cpu_scatter_metadata.fill_(255)
             host_ready.zero_()
             torch.cuda.synchronize()
+            marks = []
             with torch.cuda.stream(producer):
-                up.launch()  # Enqueue before any descriptor/input publication.
+                up.launch(plan_observer=marks.append if direct_h and prepared_pool else None)
                 if single_upload:
                     publication_up_done = torch.cuda.Event()
                     publication_up_done.record(producer)
@@ -575,6 +581,8 @@ class CompositionCudaTests(unittest.TestCase):
             producer.synchronize()
             publication.synchronize()
             consumer.synchronize()
+            if direct_h and prepared_pool:
+                self.assertEqual(marks, ["plan_reused"])
             self.assertEqual(host_ready.item(), hidden // tile_n)
             self.assertEqual(down.inputs.ready_groups.item(), hidden // tile_n)
             self.assertTrue(torch.isnan(up.output[routes:]).all().item())

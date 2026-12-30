@@ -116,6 +116,8 @@ Omitting the mode in a finite session preserves the existing native full history
 
 `--trace-up-launch` keeps NVTX ranges even with statistics disabled. Plan-cache and up-launch duration histories require both tracing and statistics. The examples' `--report-timings` and `--report-peak-memory` are independent. The forward example retains one application latency per call when timing is requested. Leave that option off when measuring long-run resident memory.
 
+The H800 profile enables [prepared pooled up-GEMM replay](architecture.md#up-scatter-and-down) automatically. Look for `pooled_up_plan_replay=True` at setup. With `--trace-up-launch`, each nonempty `meon/up/up_call` marks either `meon/up/plan_reused` for direct replay or `meon/up/plan_lookup` when entering QuACK's frontend. The frontend can hit its own cache. A lookup alone does not imply compilation. Different layers can share the resolved plan across changes to W1, saved H and live row counts. The first call with a different save mode can require a lookup. [H800 verification](#pooled-up-gemm-plan-reuse-across-layers)
+
 Keep the bundled H800 worker checks off for long runs. Some optional worker-side return and projection checks publish per-iteration records in QuACK's fixed-size local IPC control area. They can exhaust that area independently of statistics. The examples' application-level `--check` uses a separate dense reference.
 
 ### Selecting launch profiles
@@ -1209,6 +1211,32 @@ Keep node and process ID together when combining CSVs. Compare `host_step_ms` at
 For a long CPU memory comparison, rerun each command with a larger outer count such as `--num_iterations=10000` and omit `--report-timings` and Nsight. Sample the worker PIDs with `pidstat -r -p ALL 10` on each host. Compare resident memory after warmup and near the end of the loop with the same number of live contexts. Send logs to files to keep terminal capture separate from the worker measurements.
 
 ## Verification
+
+### Pooled up-GEMM plan reuse across layers
+
+On arm64 macOS 15.6.1 with Python 3.9.12, CPU PyTorch 1.13.1 and a Debug mock build, 50 native tests passed and eight CUDA tests skipped. Python discovery with the mock library ran 399 tests with 25 skips and no failures. The [host regression](../tests/python/test_dynamic_routing.py) uses stand-ins for QuACK dispatch and checks the current W1, activation destinations, independent storage growth, empty routes, save-mode changes and retries after a failed plan lookup. The inspected external QuACK checkout was `d57a58d`.
+
+```bash
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+export QUACK_ROOT="${QUACK_ROOT:-$PWD/../quack_for_communication_overlap}"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+export MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib"
+/Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -v
+```
+
+Hopper numerical and latency checks remain pending. Run the [composition test](../tests/python/test_worker_composition.py) on one Hopper GPU. It changes W1 and H, checks replay against the independent projection reference and verifies that earlier saved H slots stay unchanged. For the distributed commands use the [two-node launcher](#compare-on-two-h800-nodes) on both hosts.
+
+```bash
+PYTHONPATH=tests/python python -m unittest -v test_worker_composition.CompositionCudaTests.test_pooled_hopper_direct_saved_h
+args=(examples/run_meon4.py --forward-sleep-ms=2.0 --epoch-receivers --fixed-order --backward-down-act-pingpong)
+"${launch[@]}" "${args[@]}" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+nsys profile --trace=cuda,nvtx --sample=none -o "meon4-up-replay-node${NODE_RANK}" \
+    "${launch[@]}" "${args[@]}" --trace-up-launch
+"${launch[@]}" "${args[@]}" --num_iterations=220 --report-timings
+```
+
+With unchanged geometry and all three layers saving H, expect `meon/up/plan_reused` on each nonempty forward after warmup. Compare against the same run before this change. For each GPU, measure from the later of local staging graph completion and `meon/metadata/native_ready_published` to the SwiGLU kernel start. Also compare `meon/up/bind_routing`, the interval from `meon/up/up_call` entry to its CUDA launch API, the first ready prefix, kernel completion and unprofiled step times. An earlier launch can spend more time polling for descriptors.
 
 ### Direct SwiGLU preactivation stores
 

@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -201,6 +202,146 @@ class DynamicRoutingTests(unittest.TestCase):
                     else:
                         self.assertIsNone(operand)
                         self.assertIsNone(up.saved_h)
+
+    def test_session_pooled_replay_rotates_weights_slots_and_live_extents(self):
+        torch = self.torch
+        if torch is None:
+            self.skipTest("requires PyTorch")
+        calls, marks = [], []
+        trace = UpLaunchTiming(SimpleNamespace(mark=marks.append), capacity=0)
+        plans = {save: object() for save in (False, True)}
+
+        def run(x, wt, h, out, idx, table, ready):
+            self.assertIs(x, up.x_pool)
+            self.assertIs(ready, up.ready_rows)
+            self.assertEqual(len(table), ready.item())
+            self.assertEqual(len(out), len(idx))
+            self.assertEqual((idx.data_ptr(), table.data_ptr(), out.data_ptr()),
+                             (up.pooled_a_idx.data_ptr(), up.pooled_work_table.data_ptr(), up.output.data_ptr()))
+            self.assertEqual(wt.data_ptr(), up.weights.data_ptr())
+            if h is not None:
+                self.assertEqual((len(h), h.data_ptr()), (len(out), up.saved_h.data_ptr()))
+            for expert, start, end, _ in table.tolist():
+                gate, value = (x[idx[start:end].long()].float() @ wt[expert].float().T).chunk(2, dim=1)
+                out[start:end].copy_(torch.nn.functional.silu(gate) * value)
+                if h is not None:
+                    h[start:end, ::2].copy_(gate)
+                    h[start:end, 1::2].copy_(value)
+
+        def resolve(x, wt, h, c, *, epi_args, A_idx, gather_work_table, gather_work_table_ready,
+                    plan_observer, **options):
+            self.assertIsNone(c)
+            self.assertEqual(options["concat_layout"], ("B",))
+            self.assertFalse(options["is_dynamic_persistent"])
+            self.assertEqual(options["sm_count"], up.sm_count)
+            if plan_observer:
+                plan_observer("key_start")
+                plan_observer("cache_hit")
+            calls.append(("resolve", h is not None))
+            run(x, wt, h, epi_args["mAuxOut"], A_idx, gather_work_table, gather_work_table_ready)
+            return plans[h is not None]
+
+        def replay(plan, x, wt, h, c, args, *, A_idx, gather_table, gather_table_ready):
+            self.assertIsNone(c)
+            self.assertIs(plan, plans[h is not None])
+            calls.append(("replay", h is not None))
+            run(x, wt, h, args["mAuxOut"], A_idx, gather_table, gather_table_ready)
+
+        mod = Mock(return_value=SimpleNamespace(gemm=resolve))
+        modules = {"quack.gemm_interface": SimpleNamespace(gemm_act=Mock(side_effect=AssertionError)),
+                   "quack.hopper_swiglu_gather": SimpleNamespace(
+                       HopperSwiGLUGatherPlan=SimpleNamespace(from_pooled=Mock(side_effect=AssertionError))),
+                   "quack.epilogue.library": SimpleNamespace(linear_act_mod=mod),
+                   "quack.gemm_runtime.host": SimpleNamespace(run_gemm_epi_plan=replay)}
+        with self.up_runner_factory(pooled=True, **modules) as make_up:
+            warm = torch.ones(2, 32, 8, dtype=torch.bfloat16).mT
+            up = make_up(activation="swiglu", prepared_up_gemm=True, save_preact=True, weights=warm,
+                         initial_assignment_rows=4, sm_count=4)
+            mod.assert_called_once_with("swiglu", gated=True, has_c=False, has_rowvec=False, has_colvec=False)
+            up.warmup_pooled()
+            refs = [weakref.ref(t) for t in (warm, up.preact_storage)]
+            up.release_preact()
+            up.bind_weights(None)
+            del warm
+            self.assertTrue(all(ref() is None for ref in refs))
+
+            # Repeat a three-layer schedule with padding, independent A/H growth,
+            # an empty receiver and a switch to forward-only and back.
+            weights = [torch.full((2, 32, 8), i + 1, dtype=torch.bfloat16).mT for i in range(3)]
+            previous = []
+            for i, (extent, rows, work, save) in enumerate(
+                    [(3, 5, 1, True), (3, 5, 2, True), (12, 20, 2, True), (1, 0, 0, True),
+                     (6, 12, 1, False), (5, 10, 2, False), (3, 6, 1, True)]):
+                w = weights[i % 3]
+                w.add_(1)
+                up.bind_weights(w)
+                up.set_save_preact(save)
+                slot = up.output_storage.new_full((rows, 32), -1)
+                up.bind_routing(extent, work, reserve_saved_h=lambda _: slot)
+                self.assertEqual([len(t) for t in up.a_idx], [extent, extent])
+                self.assertEqual(len(up.output), rows)
+                up.ready_rows.fill_(work)
+                up.x_pool[:rows].fill_(0.125)
+                up.pooled_a_idx.copy_(torch.arange(rows, dtype=torch.int32))
+                if work:
+                    up.pooled_work_table[0] = torch.tensor([0, 0, rows if work == 1 else 1, 0])
+                    if work == 2:
+                        up.pooled_work_table[1] = torch.tensor([1, 1, rows, 0])
+                up.launch(plan_observer=trace.observe_pooled_plan)
+                expected = w[0, 0, 0].float()
+                self.assertTrue((up.output == (torch.nn.functional.silu(expected) * expected).bfloat16()).all())
+                if save:
+                    self.assertTrue((slot == expected).all())
+                    previous.append((slot, slot.clone()))
+                else:
+                    self.assertIsNone(up.saved_h)
+                    self.assertTrue((slot == -1).all())
+            for slot, expected in previous:
+                torch.testing.assert_close(slot, expected)
+            self.assertEqual(calls, [("resolve", True)] + [("replay", True)] * 3 +
+                             [("resolve", False), ("replay", False), ("replay", True)])
+            self.assertEqual(marks, ["meon/up/plan_reused"] * 3 + ["meon/up/plan_lookup"] +
+                             ["meon/up/plan_reused"] * 2)
+            self.assertFalse(trace.marks)
+
+    def test_session_pooled_replay_revalidates_changes_and_retries_failed_resolution(self):
+        if self.torch is None:
+            self.skipTest("requires PyTorch")
+        from meon.pooled_up import PooledUpPlans
+
+        torch = self.torch
+        first, changed = object(), object()
+        resolve = Mock(side_effect=[first, RuntimeError("failed resolution"), changed, object(), object()])
+        replay = Mock()
+        modules = {"quack.epilogue.library": SimpleNamespace(
+                       linear_act_mod=lambda *a, **kw: SimpleNamespace(gemm=resolve)),
+                   "quack.gemm_runtime.host": SimpleNamespace(run_gemm_epi_plan=replay)}
+        with patch.dict(sys.modules, modules):
+            plans = PooledUpPlans()
+        config = SimpleNamespace(tile_m=128, tile_n=128, tile_k=None, cluster_m=2, cluster_n=1,
+                                 pingpong=False, max_swizzle_size=1, use_tma_gather=False)
+        x, wt = torch.empty(32, 8), torch.empty(2, 32, 8)
+        idx, table, ready = (torch.zeros(shape, dtype=torch.int32) for shape in ((16,), (4, 4), (1,)))
+        output = torch.empty(16, 16)
+
+        def bind(weights=wt, sm=4, rows=16):
+            return plans.bind_launch(x, weights, None, output[:rows], idx[:rows], table, ready, config, sm)
+
+        with self.assertRaisesRegex(ValueError, "live extents"):
+            bind(rows=0)
+        original = bind()
+        original()
+        with self.assertRaisesRegex(RuntimeError, "failed resolution"):
+            bind(sm=8)()
+        original()
+        self.assertIs(replay.call_args.args[0], first)
+        bind(sm=8)()
+        bind(sm=8, rows=4)()
+        self.assertIs(replay.call_args.args[0], changed)
+        # A distinct stride or base alignment must take the validating frontend.
+        bind(torch.empty(2, 32, 16)[:, :, :8], sm=8)()
+        bind(torch.empty(2 * 32 * 16 + 1)[1:].view(2, 32, 16)[:, :, :8], sm=8)()
+        self.assertEqual((resolve.call_count, replay.call_count), (5, 2))
 
     def test_direct_saved_h_changes_with_fixed_weights_and_independent_capacities(self):
         def launch(*args, A_idx, postact_out, preact_out, **kwargs):

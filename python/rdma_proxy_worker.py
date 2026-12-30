@@ -356,6 +356,7 @@ class GroupedGemmRunner:
     _prepared_plan = None
     _prepared_launch = None
     _prepared_binding = None
+    _pooled_up_plans = None
 
     def __init__(
         self,
@@ -498,12 +499,14 @@ class GroupedGemmRunner:
             (local_experts, self.gemm_dimension, hidden_dimension)
             if self.gated else (local_experts, hidden_dimension, self.gemm_dimension)
         )
+        caller_weights = weights is not None
         if weights is None:
             weights = torch_module.randn(weight_shape, dtype=first_x.dtype, device=first_x.device)
             if self.gated:
                 weights = weights.transpose(1, 2)
             weights.mul_(1.0 / math.sqrt(hidden_dimension))
         self.weights = weights
+        self.transposed_weights = weights.transpose(1, 2)
         if initial_assignment_rows is not None:
             # A single M tile for compute-only warmup. No exchange slot is read.
             routing_extents = (1, clusters_n // group_size)
@@ -571,9 +574,13 @@ class GroupedGemmRunner:
             if prepared_up_gemm and self._prepared_plan_factory is None:
                 raise RuntimeError("--prepared-up-gemm requires an updated QuACK checkout for the "
                                    "selected gather layout. Set --quack-root or QUACK_ROOT.")
+            if caller_weights and pooled and self._prepared_plan_factory is not None:
+                # The embedding API rotates W1 and saved H. The fixed-operand
+                # QuACK wrapper remains useful for the synthetic worker.
+                from meon.pooled_up import PooledUpPlans
+                self._pooled_up_plans = PooledUpPlans()
         if routing_extents is not None:
             self.bind_routing(*routing_extents)
-        self.transposed_weights = self.weights.transpose(1, 2)
         self.tile_m = tile_m
         self.tile_n = tile_n
         self.tile_k = tile_k
@@ -594,7 +601,8 @@ class GroupedGemmRunner:
             f"A_idx={tuple(index_shape)} W={tuple(self.weights.shape)} "
             f"output={tuple(self.output.shape)} table={tuple(table_shape)} pooled_up_gemm={pooled} "
             f"prepared_up_gemm={self._prepared_plan_factory is not None} "
-            f"prepared_up_launch_binding={self._prepared_binding is not None}",
+            f"prepared_up_launch_binding={self._prepared_binding is not None or self._pooled_up_plans is not None} "
+            f"pooled_up_plan_replay={self._pooled_up_plans is not None}",
             flush=True,
         )
 
@@ -651,8 +659,9 @@ class GroupedGemmRunner:
         return rows
 
     def bind_weights(self, weights):
-        """A prepared QuACK plan captures the weight storage and its transposed view."""
-        if weights is None or self.weights is None or self.weights.data_ptr() != weights.data_ptr():
+        """Drop bound operands on replacement. Session executables own no weight storage."""
+        if (self._pooled_up_plans is not None or weights is None or self.weights is None
+                or self.weights.data_ptr() != weights.data_ptr()):
             self._prepared_plan = self._prepared_launch = self._prepared_binding = None
         self.weights = weights
         self.transposed_weights = weights.transpose(1, 2) if weights is not None else None
@@ -695,7 +704,21 @@ class GroupedGemmRunner:
             elif preact is None:
                 preact = storage.new_empty((storage.shape[0], self.gemm_dimension))
             self.saved_h = preact[:output_rows]
-        if self._prepared_plan_factory is not None:
+        if self._pooled_up_plans is not None:
+            # Each launch owns just this route's views. Keep the logical source
+            # lists lazy for scatter and the independent projection checks.
+            self.pooled_a_idx = self.pooled_index_storage[:output_rows]
+            self.pooled_work_table = self.pooled_table_storage[:table_rows]
+            output = storage[:output_rows]
+            table = self.table_storage[:table_rows]
+            bind_launch = self._pooled_up_plans.bind_launch
+            if timed is not None:
+                bind_launch = timed("quack_bind_launch", bind_launch)
+            self._prepared_launch = bind_launch(
+                self.x_pool, self.transposed_weights, self.saved_h, output, self.pooled_a_idx,
+                self.pooled_work_table, self.ready_rows, self.activation_config, self.sm_count)
+            self.__dict__.pop("a_idx", None)
+        elif self._prepared_plan_factory is not None:
             plan = self._prepared_plan
             if plan is None or storage is not self.output_storage or preact is not self.preact_storage:
                 # QuACK requires equal M capacities for both fixed outputs.
@@ -3255,7 +3278,9 @@ def proxy_iterations(
             up_trace = UpLaunchTiming(torch.cuda.nvtx, capacity=history_limit)
             bind_routing = up_trace.timed("bind_routing", partial(bind_routing, timed=up_trace.timed))
             submit_coordinator = up_trace.timed("coordinator_submit", submit_coordinator)
-            if report_timings:
+            if getattr(grouped_gemm, "_pooled_up_plans", None) is not None:
+                launch_up = partial(launch_up, plan_observer=up_trace.observe_pooled_plan)
+            elif report_timings:
                 launch_up = partial(launch_up, plan_observer=up_trace.mark)
             launch_up = up_trace.timed("up_call", launch_up)
             query_launch_state = up_trace.timed("publication_state", publication_state)

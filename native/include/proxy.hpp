@@ -325,7 +325,7 @@ private:
     bool publish_prepared_forwarding_batch(uint64_t iteration, std::size_t peer_index,
                                           PreparedBatchCursor cursor, std::size_t count, std::size_t& published);
     void request_benchmark_local_input(uint64_t iteration);
-    void release_benchmark_local_forwarding(uint64_t iteration);
+    void release_prepared_local_forwarding(uint64_t epoch);
     bool wait_for_local_staging_receivers(uint64_t iteration);
     bool uses_benchmark_staging_event() const;
     std::future<void> start_benchmark_staging_query_warmup();

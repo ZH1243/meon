@@ -26,6 +26,7 @@ struct MockStagingEvent {
 };
 std::atomic<unsigned> setup_queries{0};
 enum class FirstIteration { Eager, Reserved, FailQuery };
+enum class BackwardStop { None, BeforeLastAcceptance, BeforePayload };
 template<class F> void expect_error(F operation) {
     try { operation(); } catch (const std::runtime_error&) { return; }
     throw std::runtime_error("accepted invalid benchmark routing operation");
@@ -465,13 +466,64 @@ std::array<uint64_t, gpus> vote_backward(std::array<Rank, gpus>& ranks, uint64_t
     return rows;
 }
 
+void check_gradient_rows(const std::array<Rank, gpus>& ranks, int id, bool first_reserved, bool local_only) {
+    for (int source = 0; source < gpus; ++source) {
+        std::array<std::size_t, nodes> row{};
+        for (int token = 0; token < tokens; ++token) {
+            const int node = destination_node(id, token);
+            if (local_only && node != 0) continue;
+            const auto& rank = ranks[destination_gpu(id, source, node, first_reserved)];
+            const auto* input = rank.inputs[node*gpus + source] + row[node]++ * row_bytes;
+            const auto value = static_cast<uint8_t>(payload_value(id, source, token) + 128);
+            if (!std::all_of(input, input + row_bytes, [value](uint8_t b) { return b == value; }))
+                throw std::runtime_error("delayed gradient reached the wrong receiver or row");
+        }
+    }
+}
+
+// Hold every run_backward_payload call until the local phase has retired. This
+// also exercises empty phases and saved IDs different from the transport epoch.
+std::array<uint64_t, gpus> release_test_gradients(std::array<Rank, gpus>& ranks, int id,
+                                                 uint64_t operation, bool hold_last = false) {
+    std::array<uint64_t, gpus> rows{};
+    std::array<std::pair<uint64_t, uint64_t>, gpus> before;
+    for (int gpu = 0; gpu < gpus; ++gpu) {
+        auto& rank = ranks[gpu];
+        auto& proxy = *rank.proxy;
+        before[gpu] = BenchmarkRoutingTestAccess::forward_completions(proxy);
+        stage_test_gradient(rank, gpu, id, rank.forwards[id % 3]);
+        rows[gpu] = proxy.prepare_backward_receivers(id, operation);
+        if (gpu == gpus - 1) {
+            for (auto& other : ranks)
+                if (BenchmarkRoutingTestAccess::completed_local_iterations(*other.proxy) != operation)
+                    throw std::runtime_error("backward forwarding passed an uncommitted receiver");
+            if (hold_last) return rows;
+        }
+        proxy.resolve_backward_receivers(id, true);
+        expect_error([&] { proxy.resolve_backward_receivers(id, true); });
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (int gpu = 0; gpu < gpus; ++gpu) {
+        const auto& proxy = *ranks[gpu].proxy;
+        while (BenchmarkRoutingTestAccess::completed_local_iterations(proxy) < operation + 1) {
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("local backward forwarding waited for payload dispatch");
+            std::this_thread::yield();
+        }
+        if (BenchmarkRoutingTestAccess::forward_completions(proxy) != before[gpu])
+            throw std::runtime_error("local backward release started RDMA");
+    }
+    check_gradient_rows(ranks, id, /*first_reserved=*/true, /*local_only=*/true);
+    return rows;
+}
+
 void dispatch_test_gradient(Rank& rank, int gpu, int epoch, const ExpectedForward& saved,
-                            std::optional<uint64_t> prepared = std::nullopt) {
+                            std::optional<uint64_t> prepared = std::nullopt, bool resolved = false) {
     // Combined admission must preserve the payload staged before route restoration.
     if (!prepared) stage_test_gradient(rank, gpu, epoch, saved);
     const auto& pub = rank.proxy->router_notification_publication_buffers();
     const auto* indices = static_cast<const int32_t*>(pub.device_pooled_a_idx.ptr);
-    if (prepared) {
+    if (prepared && !resolved) {
         rank.proxy->resolve_backward_receivers(epoch, true);
         expect_error([&] { rank.proxy->resolve_backward_receivers(epoch, true); });
     }
@@ -1466,7 +1518,7 @@ void run_local_stack(bool backward, bool fixed_order = false, bool epoch_receive
 void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = false, bool batch_sync = false,
          bool early_rdma = true, bool pooled = false, bool weighted = false, bool event_forwarding = false,
          bool backward = false, FirstIteration first = FirstIteration::Eager, bool delayed = false,
-         bool skip_middle = false, bool epoch_receivers = false) {
+         bool skip_middle = false, bool epoch_receivers = false, BackwardStop stop = BackwardStop::None) {
     const bool first_reserved = first == FirstIteration::Reserved;
     ProxyConfig config;
     config.num_nodes = nodes;
@@ -1792,6 +1844,11 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 }
             }
         }
+        if (stop != BackwardStop::None && epoch == 0) {
+            release_test_gradients(ranks, 0, 1, stop == BackwardStop::BeforeLastAcceptance);
+            on_all_gpus([&](int gpu) { ranks[gpu].proxy->shutdown(); });
+            return;
+        }
         if (delayed && !epoch_receivers && epoch == 0) {
             // A rejected tentative backward can be followed by a forward
             // at the same transport epoch and a later retry of context zero.
@@ -1806,23 +1863,29 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
         // Replaying a context must reproduce its exact maps, packed rows and gradient payload.
         uint64_t operation = epoch == 2 ? 3 : (skip_middle ? 8 : 9), vote_round = 0;
         for (int id = epoch; id > epoch - 3; --id) {
-            // First FFFBBB uses combined admission, second uses backward_start.
+            // Run the mixed route both with a delayed receiver and with
+            // dispatch withheld. Route 1 has an empty local phase.
             std::optional<std::array<uint64_t, gpus>> prepared_rows;
-            if (!epoch_receivers && epoch == 2 && !(skip_middle && id == 1)) {
+            const bool unsaved = skip_middle && id % 3 == 1;
+            const bool delay_receiver = epoch_receivers && id == 2 && !skip_middle;
+            const bool released = epoch_receivers && !delay_receiver && !unsaved;
+            if (released) {
+                prepared_rows = release_test_gradients(ranks, id, operation);
+            } else if (!epoch_receivers && epoch == 2 && !unsaved) {
                 vote_backward(ranks, id, operation, ++vote_round, true);
                 prepared_rows = vote_backward(ranks, id, operation++, ++vote_round, false);
             }
             const auto markers = BenchmarkRoutingTestAccess::forward_completions(*ranks[0].proxy).second;
             on_all_gpus([&](int gpu) {
                 auto& rank = ranks[gpu];
-                if (skip_middle && id % 3 == 1) {
+                if (unsaved) {
                     expect_error([&] { rank.proxy->activate_saved_forward(id); });
                     return;
                 }
                 auto& forward = rank.forwards[id % 3];
                 std::optional<uint64_t> rows;
-                if (epoch_receivers) {
-                    if (gpu == gpus - 1 && id == 2)
+                if (delay_receiver) {
+                    if (gpu == gpus - 1)
                         BenchmarkRoutingTestAccess::wait_for_early_send(*ranks[0].proxy, markers);
                     stage_test_gradient(rank, gpu, id, forward);
                     rows = rank.proxy->prepare_backward_receivers(id, operation);
@@ -1832,7 +1895,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                     rank.proxy->original_router_weights() != forward.weights)
                     throw std::runtime_error("restored source assignments disagree with original forward");
                 if (rows) {
-                    dispatch_test_gradient(rank, gpu, id, forward, rows);
+                    dispatch_test_gradient(rank, gpu, id, forward, rows, released);
                 } else {
                     const std::array<int32_t, nodes> domain_nodes{1, 0};
                     std::array<uint64_t, nodes> counts{};
@@ -1847,19 +1910,9 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                 rank.proxy->complete_iteration_step(id);
                 expect_error([&] { rank.proxy->activate_saved_forward(id); });
             });
-            if (skip_middle && id % 3 == 1) continue;
+            if (unsaved) continue;
             if (epoch_receivers) ++operation;
-            for (int source = 0; source < gpus; ++source) {
-                std::array<std::size_t, nodes> row{};
-                for (int token = 0; token < tokens; ++token) {
-                    const int node = destination_node(id, token);
-                    const auto& rank = ranks[destination_gpu(id, source, node, first_reserved)];
-                    auto* input = rank.inputs[node*gpus + source] + row[node]++ * row_bytes;
-                    if (!std::all_of(input, input + row_bytes, [&](uint8_t value) {
-                            return value == static_cast<uint8_t>(payload_value(id, source, token) + 128); }))
-                        throw std::runtime_error("delayed gradient reached the wrong receiver or row");
-                }
-            }
+            check_gradient_rows(ranks, id, first_reserved, /*local_only=*/false);
         }
     }
     if (backward) {
@@ -1995,6 +2048,9 @@ int main() {
     for (bool skip_middle : {false, true})
         run(true, false, true, true, true, true, true, true, true, true, FirstIteration::Reserved,
             /*delayed=*/true, skip_middle, /*epoch_receivers=*/true);
+    for (auto stop : {BackwardStop::BeforeLastAcceptance, BackwardStop::BeforePayload})
+        run(true, false, true, true, true, true, true, true, true, true, FirstIteration::Reserved,
+            /*delayed=*/true, /*skip_middle=*/false, /*epoch_receivers=*/true, stop);
     run(true, false, true, false, true, true, /*pooled=*/true, /*weighted=*/true,
         /*event_forwarding=*/true, /*backward=*/false, FirstIteration::FailQuery);
 }

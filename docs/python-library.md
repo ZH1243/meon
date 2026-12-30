@@ -500,6 +500,7 @@ Use this mode only when every rank will execute the same valid calls, choose the
 | Forward payload `iteration_start` | Skipped, including the separate early RDMA and subsequent local start waits |
 | Forward metadata vote | Retained unless using `--fixed-order` |
 | Backward `call_agreement` / `backward_start` | Skipped after local staging and receiver preparation |
+| Backward local NVLink forwarding | Released at receiver acceptance, before saved operand replay and payload submission. The first batch waits for all local receivers. |
 | Backward dispatch completion | Waits for local sends and all source phases at the receiver. Skips the additional wait for peer CPU coordinators |
 | `forward_done`, `iteration_done`, NVLink batch synchronization and close | Retained |
 | External barriers in `run_meon4.py` | Unchanged |
@@ -528,6 +529,8 @@ done
 ```
 
 Expect `meon forward_start=epoch_receivers` and, for training, `meon backward_start=epoch_receivers`. In the training trace verify each backward contains staging, receiver preparation, binding, the local staging wait, submission and launch, with no `meon/control/call_agreement` inside the backward. Compare steady `meon/forward_pass` and `meon/backward_pass` durations separately from the external barriers. Measure gather end to first GEMM and first outgoing NVLink copy, and check `join_pending` for work carried over from the previous pass. A kernel can start polling before any rows arrive.
+
+To check [early backward forwarding](development.md#checking-early-backward-nvlink-forwarding), rebuild the native library on both hosts and keep `--epoch-receivers`. With `--trace-up-launch`, look for `meon/backward/local_forwarding_requested` between the end of `meon/backward/wait_input_staging` and the start of `meon/backward/submit_payload`. The mark carries the transport epoch. Measure the actual first outgoing NVLink copy in CUDA activity. Its start also depends on the other local senders.
 
 To measure the training forward vote separately, keep epoch receivers and the backward kernel fixed. Use the same `launch` array on both hosts.
 

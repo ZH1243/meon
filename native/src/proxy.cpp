@@ -715,13 +715,14 @@ void Proxy::start_benchmark_local_forwarding(uint64_t iteration, const RdmaProxy
         benchmark_expert_lists_borrowed_)
         throw std::runtime_error("local forwarding requires a refreshed bound route after retirement");
     if (!config_.nvlink_forward_local_staging_prepared_enabled || !forwarding_rounds_) return;
-    if (prepared_forwarding_->staging.epoch == forward_epoch(iteration) + 1)
+    const auto epoch = forward_epoch(iteration);
+    if (prepared_forwarding_->staging.epoch == epoch + 1)
         throw std::runtime_error("benchmark local forwarding already released for this iteration");
     prepared_forwarding_->staging = staging;
-    prepared_forwarding_->staging.epoch = forward_epoch(iteration) + 1;
+    prepared_forwarding_->staging.epoch = epoch + 1;
     prepared_forwarding_->staging_chunks = staging.rows / config_.tokens_per_chunk +
         (staging.rows % config_.tokens_per_chunk != 0);
-    release_benchmark_local_forwarding(iteration);
+    release_prepared_local_forwarding(epoch);
     if (config_.router_benchmark_staging_release_nvtx_enabled)
         mark_iteration("router/staging_release/local_forwarding_requested", iteration);
 }
@@ -1280,17 +1281,18 @@ void Proxy::prepare_local_publication(uint64_t iteration) {
 }
 
 void Proxy::request_benchmark_local_input(uint64_t iteration) {
-    request_local_router_input_ready(forward_epoch(iteration));
+    const auto epoch = forward_epoch(iteration);
+    request_local_router_input_ready(epoch);
     if (!config_.nvlink_forward_local_staging_prepared_enabled) return;
-    const auto marker = forward_epoch(iteration) + 1;
+    const auto marker = epoch + 1;
     if (forwarding_rounds_) forwarding_round_requested_.store(marker, std::memory_order_release);
     // An event-backed sender may already have advanced to round one or later.
     if (prepared_forwarding_->local_iteration.load(std::memory_order_acquire) != marker)
-        release_benchmark_local_forwarding(iteration);
+        release_prepared_local_forwarding(epoch);
 }
 
-void Proxy::release_benchmark_local_forwarding(uint64_t iteration) {
-    const auto marker = forward_epoch(iteration) + 1;
+void Proxy::release_prepared_local_forwarding(uint64_t epoch) {
+    const auto marker = epoch + 1;
     // Round zero advertises reusable destination storage. The first real batch
     // still participates in the existing per-round bandwidth handshake.
     auto& arrival = local_iteration_sync_slot(config_.local_gpu_index)->prepared_arrivals[
@@ -1630,7 +1632,16 @@ void Proxy::resolve_backward_receivers(uint64_t iteration, bool accepted) {
     if (payload_state_ != PayloadState::BackwardVoting || !selected_backward(iteration))
         throw std::runtime_error("no matching backward receiver preparation to resolve");
     if (accepted) {
-        commit_backward_receivers(backward_epoch(iteration));
+        const auto epoch = backward_epoch(iteration);
+        commit_backward_receivers(epoch);
+        if (receive_epoch_) {
+            // The caller joined the dO gather before acceptance. Release only
+            // the staged x3 rows while it replays the saved compute operands.
+            // run_backward_payload still owns RDMA and remote forwarding.
+            release_prepared_local_forwarding(epoch);
+            if (config_.router_benchmark_staging_release_nvtx_enabled || config_.nvlink_forward_prepared_nvtx_enabled)
+                mark_iteration("meon/backward/local_forwarding_requested", epoch);
+        }
         return;
     }
     if (receive_epoch_) {
@@ -6968,7 +6979,8 @@ bool Proxy::wait_for_local_staging_receivers(uint64_t iteration) {
     ScopedPreparedRange wait(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/local_receivers_ready");
     const auto marker = iteration + 1;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.completion_timeout_ms);
-    if (prepared_forwarding_->staging.epoch == marker) {
+    const bool backward = is_backward_epoch(iteration);
+    if (!backward && prepared_forwarding_->staging.epoch == marker) {
         ScopedPreparedRange staging(config_.nvlink_forward_prepared_nvtx_enabled, "nvlink_prepared/staging_event_wait");
         while (!benchmark_staging_event_ready_(prepared_forwarding_->staging.staging_event, config_.mock_mode)) {
             if (forwarding_stop_.load() || prepared_forwarding_->failed.load()) return false;
@@ -6978,14 +6990,20 @@ bool Proxy::wait_for_local_staging_receivers(uint64_t iteration) {
         }
     }
     for (int gpu = 0; gpu < config_.num_gpus_per_node; ++gpu) {
-        const auto& arrival = local_iteration_sync_slot(gpu)->prepared_arrivals[
+        const auto* slot = local_iteration_sync_slot(gpu);
+        const auto& arrival = slot->prepared_arrivals[
             static_cast<std::size_t>(LocalNvlinkBatchSyncPhase::kLocalInputStaging)];
         uint64_t polls = 0;
         while (atomic_load_u64(&arrival.iteration) < marker) {
             if (forwarding_stop_.load() || prepared_forwarding_->failed.load()) return false;
-            // A rank using synchronous installation may never advertise round zero.
-            // Passing the ordinary payload barrier also proves every receiver has reset.
-            if (prepared_forwarding_->active_iteration.load(std::memory_order_acquire) >= marker) return true;
+            // Epoch backward has no payload start barrier. Even if our own
+            // payload has started, wait for each receiver. An older empty
+            // sender can retire the phase without announcing round zero.
+            if (backward) {
+                if (atomic_load_u64(&slot->nvlink_local_staging_completed_iteration) >= marker) break;
+            } else if (prepared_forwarding_->active_iteration.load(std::memory_order_acquire) >= marker) {
+                return true;
+            }
             if ((++polls & 0x3ffULL) == 0) {
                 if (config_.nvlink_return_completion_notifications_enabled) drain_return_notifications();
                 if (std::chrono::steady_clock::now() >= deadline)
@@ -7084,9 +7102,10 @@ void Proxy::prepared_forwarding_ready_loop() {
             if (packed_staging) {
                 // The first batch needs only its packed row range and seven cursors.
                 local_router_next_destination_token_.resize(forwarding_destinations_.size());
-            } else if (state.local_iteration.load(std::memory_order_acquire) == marker) {
-                // This producer owns local chunks and cursors. The borrowed source stays live
-                // through the final scan and iteration_done. Peer transport owns separate tables.
+            } else if (state.local_iteration.load(std::memory_order_acquire) == marker &&
+                       !is_backward_epoch(iteration)) {
+                // Only split forwards need the producer to build these tables.
+                // Backward already installed them in arm_backward_receivers.
                 prepare_local_forwarding_routing_table();
             }
             const auto chunks = packed_staging ? state.staging_chunks : local_router_forwarding_chunks_.size();

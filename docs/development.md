@@ -2176,6 +2176,35 @@ On Hopper, build `rdma_cpu_proxy_shared` on both nodes and run `test_cpu_scatter
 
 For the report 10 trace change, the Debug build and full native test commands above passed 49 tests with eight CUDA skips on arm64 macOS 15.6.1. The reserved weighted-backward regression uses staging-release NVTX with detailed forwarding NVTX disabled. The ThreadSanitizer build and run of `test_benchmark_routing` also passed. The Python suite command with both thread limits passed 193 tests with 12 skips on CPU PyTorch 1.13.1. Measuring the change in the forwarding gap requires a fresh two-node H800 capture.
 
+### Checking early backward NVLink forwarding
+
+The [eight-rank mock](../tests/native/test_benchmark_routing.cpp#L486) withholds every `run_backward_payload` call and checks the local gradient bytes and unchanged RDMA send counters. It covers a late receiver, a mixed route, empty local phases, repeated stacks, skipped contexts and shutdown before the last acceptance or after local forwarding. The [Python regression](../tests/python/test_benchmark_routing_worker.py#L2031) fails saved replay after acceptance and checks that shutdown precedes slot reuse.
+
+Host verification used an Apple M1 Max on arm64 macOS 15.6.1, Apple Clang 14.0.3, Python 3.9.12 and CPU PyTorch 1.13.1. Both builds used Debug with CUDA and verbs disabled. The native suite passed 50 tests with eight skips. Python passed 389 with 25 skips. The routing regression also passed under ThreadSanitizer.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+cmake -S . -B build/mock-tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+cmake --build build/mock-tsan --target test_benchmark_routing -j4
+ctest --test-dir build/mock-tsan -R '^test_benchmark_routing$' --output-on-failure
+```
+
+The two-node H800 check remains outstanding. Use the [same launch array and fabric settings](python-library.md#compare-on-two-h800-nodes) on both hosts. Rebuild the shared library for each revision, set `LABEL` to a unique run name and keep epoch receivers enabled in both runs.
+
+```bash
+cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
+args=(examples/run_meon4.py --forward-sleep-ms=2.0 --epoch-receivers --fixed-order --backward-down-act-pingpong)
+"${launch[@]}" "${args[@]}" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+nsys profile --trace=cuda,nvtx --sample=none -o "meon4-${LABEL}-node${NODE_RANK}" \
+    "${launch[@]}" "${args[@]}" --trace-up-launch
+"${launch[@]}" "${args[@]}" --report-timings --num_iterations=100
+```
+
+For each layer on each node, subtract the latest `meon/backward/wait_input_staging` end across local ranks from the earliest outgoing NVLink copy start. Report 13 had a median of 219 µs on node 0 over steps 1–4. Check the new `meon/backward/local_forwarding_requested` mark against `meon/backward/submit_payload`. For a separate diagnostic run add `--nvlink_forward_prepared_nvtx_enabled=true` to inspect receiver waits and the first batch barrier. Compare first peer-dependent ready publication, the activation-to-dW2 gap and the slowest rank's untraced step time as well.
+
 ### Checking backward completion with epoch receivers
 
 The [notification regression](../tests/native/test_forward_round_protocol.cpp) withholds one coordinator's completion marker and alternates the delayed rank across two backward calls. The other rank can finish once its sends and all source phases are complete. Missing notifications still block dispatch. The [worker regression](../tests/python/test_benchmark_routing_worker.py) checks that a failed dispatch stops before score gradients and returns.

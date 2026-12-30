@@ -2028,6 +2028,37 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 self.assertIn("meon forward_start=epoch_receivers", report)
                 self.assertIn("meon backward_start=epoch_receivers", report)
 
+    def test_epoch_receivers_drain_local_forwarding_if_replay_fails_before_dispatch(self):
+        def scenario(ep, forward, events):
+            grad, ctx = forward(0)
+            slot = ctx._saved.slot
+            library = ep._metadata.library
+            shutdown = library.rdma_proxy_shutdown
+
+            def fail_replay(current):
+                # Accepted receivers may already be reading the local x3 slice.
+                self.assertEqual(events.count(("resolve-receivers", 0, 1)), 1)
+                self.assertLess(events.index(("range-end", "meon/backward/wait_input_staging")),
+                                events.index(("resolve-receivers", 0, 1)))
+                raise RuntimeError("saved replay failed")
+
+            def drain(handle):
+                self.assertTrue(slot.in_use)
+                return shutdown(handle)
+
+            ctx._saved.replay = fail_replay
+            with patch.object(library, "rdma_proxy_shutdown", drain), \
+                    self.assertRaisesRegex(RuntimeError, "saved replay failed"):
+                ep.backward_pass(grad, ctx)
+            self.assertEqual(events.count(("shutdown",)), 1)
+            self.assertNotIn(("gradient-dispatch", 0), events)
+            self.assertNotIn(("launch-activation", 0), events)
+            self.assertFalse(slot.in_use)
+            self.assertIsNone(ep._engine)
+
+        self.run_forward_session(scenario, backward=True, persistent=True, fixed_order=True,
+                                 epoch_receivers=True, trace_up_launch=True)
+
     def test_epoch_receivers_join_failed_dispatch_before_score_grad(self):
         def scenario(ep, forward, events):
             grad, ctx = forward(0)

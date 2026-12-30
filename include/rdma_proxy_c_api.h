@@ -623,7 +623,10 @@ RDMA_PROXY_C_API int rdma_proxy_prepare_backward(RdmaProxyHandle* handle, uint64
  * and iteration (training_vote or equivalent). Resolve each successful
  * preparation once, with accepted=0 on rejection or close to retain the saved
  * context, or accepted=1 after unanimous success and local gradient staging.
- * Only then launch the GEMM and run_backward_payload. Tear down on a broken
+ * With epoch receivers, acceptance can immediately start local NVLink copies.
+ * Keep staged gradients and receive storage live through payload completion
+ * or shutdown. Only after acceptance launch the GEMM and run_backward_payload
+ * once, which starts outbound RDMA and joins forwarding. Tear down on a broken
  * collective. Neither of these calls performs inter-rank synchronization. */
 RDMA_PROXY_C_API int rdma_proxy_prepare_backward_receivers(
     RdmaProxyHandle* handle, uint64_t iteration, uint64_t operation, uint64_t* table_rows);

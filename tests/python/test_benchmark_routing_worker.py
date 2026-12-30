@@ -347,6 +347,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             reuse_after_agreement = proxy is not None and benchmark_peer_reuse
             fixed_order = False
             agreed_forward = None
+            pending_submission = None
             uniform_iterations = False
             config = SimpleNamespace(num_tokens=8192)
             _all = staticmethod(lambda value: [value] * world_size)
@@ -417,6 +418,18 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             def enable_native_forwarding(self):
                 events.append(("enable-native-forwarding",))
 
+            def submit_admitted_forward(self, epoch):
+                test.assertTrue(self.uniform_iterations and self.reuse_after_agreement)
+                test.assertFalse(overlap_forward_input_copy)
+                test.assertIsNone(self.pending_submission)
+                test.assertEqual(self.agreed_forward, epoch)
+                self.agreed_forward = None
+                started = time.perf_counter_ns() if self.collect_statistics else 0
+                self.pending_submission = SimpleNamespace(iteration=epoch, started=started)
+                events.append(("exchange-submitted", epoch))
+                if on_phase:
+                    on_phase("exchange-submitted", epoch)
+
             def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
                         split_staging_wait=False, on_metadata_installed=None, caller_input=None):
                 nonlocal epoch_installed, native_state
@@ -425,7 +438,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     test.assertTrue(self.overlap_forward_input_copy)
                     self.staging.source.copy_(caller_input)
                     events.append(("copy-input", epoch))
-                if self.reuse_after_agreement:
+                if self.pending_submission is not None:
+                    test.assertEqual(self.pending_submission.iteration, epoch)
+                    test.assertTrue(split_staging_wait)
+                    test.assertIsNone(self.agreed_forward)
+                elif self.reuse_after_agreement:
                     test.assertEqual(self.agreed_forward, epoch)
                     self.agreed_forward = None
                 test.assertIs(current_stream(0), setup_stream)
@@ -436,7 +453,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 test.assertEqual(on_metadata_installed is not None,
                                  split_staging_wait and up_gemm_bind_thread == "coordinator")
                 if on_exchange_submitted is not None:
-                    events.append(("exchange-submitted", epoch))
+                    if self.pending_submission is None:
+                        events.append(("exchange-submitted", epoch))
                     on_exchange_submitted()
                     events.append(("exchange-wait", epoch))
                     expected = stream if split_staging_wait and up_gemm_bind_thread == "submission" else setup_stream
@@ -465,6 +483,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 if split_staging_wait:
                     events.append(("release", epoch))
                 staging_released.set()
+                self.pending_submission = None
                 self.stats = dict(r_ready_ns=time.perf_counter_ns(), generation_elapsed_ns=1000,
                                   exchange_staging_elapsed_ns=2000, install_elapsed_ns=3000,
                                   view_collection_elapsed_ns=375, route_view_mode="batched",
@@ -1292,6 +1311,77 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 training_driver=drive, proxy=ep, native_training_control=native, combine_per_group=True, backward=backward,
                 prebind_combine_output=True, defer_completion=defer, **kwargs)
 
+    def test_admitted_exchange_precedes_weight_binding_and_training_setup(self):
+        def scenario(ep, forward, events):
+            saved = []
+            for epoch in range(3):
+                start = len(events)
+                save = ep.enable_backward and epoch != 1
+                result = forward(epoch, save_for_backward=save)
+                if save:
+                    saved.append(result)
+                batch = events[start:]
+                order = [] if ep.fixed_order else [("range-end", "meon/control/call_agreement")]
+                order += [("range-end", "meon/forward/wait_input_staging"),
+                         ("exchange-submitted", epoch), ("range-end", "meon/forward/submit_metadata"),
+                         ("range-start", "meon/forward/compute_setup"), next(e for e in batch if e[0] == "weights")]
+                if ep.enable_backward:
+                    order.append(("begin-forward", epoch, int(save)))
+                order.extend([("range-end", "meon/forward/compute_setup"), ("exchange-wait", epoch), ("install", epoch)])
+                self.assertEqual(sorted(order, key=batch.index), order)
+            for output, ctx in reversed(saved):
+                ep.backward_pass(output, ctx)
+            ep.close()
+            self.assertEqual([e[1] for e in events if e[0] == "gradient-dispatch"], [2, 0] if saved else [])
+
+        for backward, fixed in itertools.product((False, True), repeat=2):
+            with self.subTest(backward=backward, fixed=fixed):
+                events, report = self.run_forward_session(
+                    scenario, persistent=True, backward=backward, fixed_order=fixed, epoch_receivers=fixed,
+                    trace_up_launch=True)
+                self.assertEqual([e[1] for e in events if e[0] == "exchange-submitted"], [0, 1, 2])
+                self.assertIn("meon forward_metadata_submit=after_admission", report)
+
+    def test_separate_reuse_check_keeps_inline_submission(self):
+        def scenario(ep, forward, events):
+            forward(0, save_for_backward=False)
+            ep.close()
+
+        events, report = self.run_forward_session(
+            scenario, persistent=True, backward=True, benchmark_peer_reuse=False, trace_up_launch=True)
+        self.assertNotIn("forward_metadata_submit=after_admission", report)
+        self.assertEqual(events.count(("exchange-submitted", 0)), 1)
+        self.assertLess(events.index(("begin-forward", 0, 0)), events.index(("exchange-submitted", 0)))
+
+    def test_interruption_between_exchange_submit_and_wait_joins_before_payload_shutdown(self):
+        for failure in ("submission", "training"):
+            def interrupt(name, epoch):
+                if failure == "submission" and name == "exchange-submitted":
+                    raise KeyboardInterrupt("after submit")
+
+            def scenario(ep, forward, events):
+                if failure == "submission":
+                    with self.assertRaisesRegex(KeyboardInterrupt, "after submit"):
+                        forward(0)
+                else:
+                    with patch.object(ep._metadata.library, "rdma_proxy_begin_training_forward",
+                                      side_effect=RuntimeError("setup failed")):
+                        with self.assertRaisesRegex(RuntimeError, "setup failed"):
+                            forward(0)
+                self.assertIsNone(ep._engine)
+                ep.close()
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    forward(0)
+
+            with self.subTest(failure=failure):
+                events, _ = self.run_forward_session(scenario, backward=True, persistent=True, on_phase=interrupt)
+                self.assertEqual(events.count(("exchange-submitted", 0)), 1)
+                self.assertNotIn(("exchange-wait", 0), events)
+                self.assertNotIn(("install", 0), events)
+                self.assertEqual(events.count(("close", False)), 1)
+                self.assertLess(events.index(("close", False)), events.index(("shutdown",)))
+                self.assertLess(events.index(("shutdown",)), events.index(("destroy",)))
+
     def test_forward_copy_reaches_exchange_for_ordinary_empty_and_repeated_routes(self):
         def scenario(ep, forward, events):
             saved = []
@@ -1315,6 +1405,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     trace_up_launch=True, overlap_forward_input_copy=True)
                 self.assertEqual([e[1] for e in events if e[0] == "copy-input"], [0, 1, 2])
                 self.assertIn("meon overlap_forward_input_copy=True", report)
+                self.assertNotIn("forward_metadata_submit=after_admission", report)
+                self.assertNotIn(("range-start", "meon/forward/submit_metadata"), events)
 
     def test_fixed_order_waits_for_inputs_and_previous_completion_but_votes_only_at_close(self):
         from meon.control import CLOSE
@@ -2275,8 +2367,10 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             buf = ep._torch.empty(2, 4)
             with self.assertRaisesRegex(ValueError, "rank 1.*out"):
                 forward(0, out=buf[:1] if rank == 1 else buf)
+            self.assertNotIn(("exchange-submitted", 0), events)
             self.assertNotIn(("install", 0), events)
             output, ctx = forward(0, out=buf)
+            self.assertEqual(events.count(("exchange-submitted", 0)), 1)
             grads = ep._allocate_gradients()
             with self.assertRaisesRegex(ValueError, "rank 0.*dw1.*strides"):
                 ep.backward_pass(output, ctx, out=grads if rank else

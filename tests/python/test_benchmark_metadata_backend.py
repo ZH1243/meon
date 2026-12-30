@@ -21,6 +21,7 @@ class ProviderTests(unittest.TestCase):
         p.native_forwarding_submit = None
         p.next_iteration = 0
         p.agreed_forward = None
+        p.pending_submission = None
         p._pending_retirement = None
         p.weighted = False
         p.direct_weights = False
@@ -359,6 +360,8 @@ class ProviderTests(unittest.TestCase):
     def test_input_copy_records_each_generation_before_submit_and_joins_before_install(self):
         events = []
         p = self.input_copy_provider(events)
+        with self.assertRaisesRegex(RuntimeError, "fully staged"):
+            p.submit_admitted_forward(0)
         with self.assertRaisesRegex(RuntimeError, "caller input"):
             p.prepare(0)
         self.assertEqual(events, [])
@@ -398,6 +401,46 @@ class ProviderTests(unittest.TestCase):
                     p.session.submit.assert_not_called()
                     p.send_ready.synchronize.assert_not_called()
 
+    def test_admitted_exchange_waits_for_matching_preparation_before_installing(self):
+        events = []
+        p = self.input_copy_provider(events)
+        p.overlap_forward_input_copy = False
+        p.native_forwarding_submit = p.session.submit
+        p.submit_admitted_forward(0)
+        p.stream.synchronize.assert_called_once_with()
+        self.assertIsNone(p.agreed_forward)
+        self.assertEqual(p.next_iteration, 0)
+        with self.assertRaisesRegex(RuntimeError, "already submitted"):
+            p.submit_admitted_forward(0)
+        with self.assertRaisesRegex(RuntimeError, "already submitted"):
+            p.check_forward_ready(0)
+        with self.assertRaisesRegex(RuntimeError, "consecutive"):
+            p.prepare(1, split_staging_wait=True)
+        with self.assertRaisesRegex(RuntimeError, "matching split"):
+            p.prepare(0)
+        self.assertEqual(events, ["submit"])
+        p.prepare(0, split_staging_wait=True, on_exchange_submitted=lambda: events.append("setup"))
+        self.assertEqual(events, ["submit", "setup", "metadata-ready", "install-early", "gather-done", "release"])
+        p.session.submit.assert_called_once_with(1, p.plan, p.stream)
+        self.assertIsNone(p.pending_submission)
+        self.assertEqual(p.next_iteration, 1)
+        p.retire_completed(0)
+
+    def test_close_aborts_admitted_exchange_before_prepare(self):
+        p = self.input_copy_provider([])
+        p.overlap_forward_input_copy = False
+        p.connected = p.exposed = True
+        p.native_forwarding_submit = p.session.submit
+        p.session.lib.rme2_abort.return_value = 0
+        with patch.object(backend, "_RETAINED", []):
+            p.submit_admitted_forward(0)
+            p.close()
+            p.close()
+            p.session.lib.rme2_abort.assert_called_once_with(p.session.handle)
+            self.assertIn(p, backend._RETAINED)
+            p.session.disconnect.assert_not_called()
+            p.session.close.assert_not_called()
+
     def check_graph_admission(self, fixed_order, training):
         p = self.provider()
         p.fixed_order = fixed_order
@@ -420,9 +463,14 @@ class ProviderTests(unittest.TestCase):
             for wrong in (None, i - 1):
                 p.agreed_forward = wrong
                 with self.assertRaisesRegex(RuntimeError, "fixed-order forward" if fixed_order else "requires call agreement"):
-                    p.prepare(i)
+                    if i == 1:
+                        p.prepare(i)
+                    else:
+                        p.submit_admitted_forward(i)
             self.assertEqual(p.session.submit.call_count, i)
             p.agreed_forward = i
+            if i != 1:
+                p.submit_admitted_forward(i)
             p.prepare(i, split_staging_wait=i != 1)
             self.assertIsNone(p.agreed_forward)
             p.session.submit.assert_called_with(i + 1, p.plan, p.stream)
@@ -443,6 +491,8 @@ class ProviderTests(unittest.TestCase):
                 patch.object(backend, "_PreparationStats", side_effect=AssertionError("retained metadata")):
             for i in (3, 4):
                 p.agreed_forward = i
+                if i == 4:
+                    p.submit_admitted_forward(i)
                 self.assertEqual(p.prepare(i, split_staging_wait=i == 4)[1], 0)
                 self.assertFalse(p._last_stats)
                 p.retire_completed(i)

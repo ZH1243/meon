@@ -480,8 +480,20 @@ class Proxy:
             if reuse_after_agreement:
                 # The caller's staging event has completed. Admit one graph.
                 self._metadata.agreed_forward = self._iteration
-            with torch.autocast("cuda", enabled=False):
-                output, saved = self._resume(worker.ForwardCall(*inputs, save_for_backward, staging.deferred_input))
+            try:
+                # At this point previous readers have retired, admission succeeded
+                # and the input event completed. Routing does not depend on W1/W2.
+                if self._control.submit_forward_metadata is not None:
+                    with self._control.scope("meon/forward/submit_metadata"):
+                        self._control.submit_forward_metadata(self._iteration)
+                with torch.autocast("cuda", enabled=False):
+                    output, saved = self._resume(worker.ForwardCall(*inputs, save_for_backward, staging.deferred_input))
+            except BaseException:
+                # Submission can fail or be interrupted before the generator resumes.
+                # Peers may already be using our records. Never retry this admission.
+                if self._engine is not None:
+                    self._abort()
+                raise
             ctx = None
             if save_for_backward:
                 ctx = ForwardContext(self, self._iteration, saved, (w1, w2))

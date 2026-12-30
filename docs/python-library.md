@@ -419,6 +419,26 @@ Before voting, each rank joins pending completion and checks that its previous r
 
 If a worker or library lacks support, the session keeps the separate reuse check and local launch barrier. To force a separate Gloo reuse barrier and the local launch barrier, pass `--no-benchmark-peer-reuse` or `initialize_proxy(benchmark_peer_reuse=False)`. Selecting `MEON_TRAINING_CONTROL=gloo` only changes how ranks agree on the call.
 
+### Submitting metadata before weight binding
+
+With the default input copy, prepared sessions that reuse metadata at admission submit the exchange as soon as the input event completes and admission succeeds. This applies to training and forward-only sessions, including fixed order. Rank 0 prints `meon forward_metadata_submit=after_admission`. Update the Python package on both hosts. This change requires no extra flag or native rebuild.
+
+The exchange can run while the worker binds W1 and W2 and sets the training save flag. Route installation still waits for this setup. Sessions with a separate reuse barrier, an unprepared route or `--overlap-forward-input-copy` keep submission in the worker after setup. [Ordering and failure handling](architecture.md#processes-storage-and-setup)
+
+For a two-node H800 comparison, use the [launcher below](#compare-on-two-h800-nodes) on each host. Keep the same settings on both revisions. Omit `--fixed-order` on both to measure the ordinary forward vote.
+
+```bash
+args=(examples/run_meon4.py --forward-sleep-ms=2.0 --fixed-order --epoch-receivers --backward-down-act-pingpong)
+"${launch[@]}" "${args[@]}" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+nsys profile --trace=cuda,nvtx --sample=none -o "meon4-submit-node${NODE_RANK}" \
+    "${launch[@]}" "${args[@]}" --trace-up-launch
+"${launch[@]}" "${args[@]}" --num_iterations=220 --report-timings
+```
+
+In each steady-state forward, `meon/forward/submit_metadata` should follow `meon/forward/wait_input_staging` and precede `meon/forward/compute_setup`. These are CPU ranges. The host timer `exchange_metadata_elapsed_ns` includes concurrent setup until the worker observes metadata readiness.
+
+On the GPU, measure from the end of the score DtoD copy after `unrolled_elementwise_kernel` to the start of the metadata graph and to `exchange_two_kernel`. Also compare the first outgoing NVLink copy and up-GEMM start relative to forward entry, and the slowest rank's unprofiled `end_to_end_ms` per step.
+
 ### Overlapping the forward input copy
 
 Pass `--overlap-forward-input-copy` to `examples/run_meon4.py` or `examples/run_forward4.py` on every rank, or use `initialize_proxy(overlap_forward_input_copy=True)`. Rank 0 prints `meon overlap_forward_input_copy=True` at startup. Omit the flag or use `--no-overlap-forward-input-copy` to keep the default copy during admission. The setting works with ordinary call agreement and fixed order. It leaves backward dispatch unchanged.
@@ -1233,6 +1253,20 @@ Keep node and process ID together when combining CSVs. Compare `host_step_ms` at
 For a long CPU memory comparison, rerun each command with a larger outer count such as `--num_iterations=10000` and omit `--report-timings` and Nsight. Sample the worker PIDs with `pidstat -r -p ALL 10` on each host. Compare resident memory after warmup and near the end of the loop with the same number of live contexts. Send logs to files to keep terminal capture separate from the worker measurements.
 
 ## Verification
+
+### Early metadata submission on the Mac
+
+On an Apple M1 Max running macOS 15.6.1 arm64, Python 3.9.12 and CPU PyTorch 1.13.1, the Debug build used mock transports with CUDA and verbs disabled. The native proxy suite passed 50 tests with eight CUDA skips and the exchange host suite passed 11. Python discovery passed 386 proxy tests with 25 skips, 29 exchange tests with one CUDA skip and all five shared metadata tests.
+
+The native local forwarding test hands off the staging descriptor before setting the training save flag. Python regressions check submission order, saved and unsaved forwards, empty routes, backward calls in reverse order and abort before route installation. Tests with two Gloo ranks exercised a save failure and a rejected forward followed by a retry. GPU correctness and performance still require the [two-node H800 comparison](#submitting-metadata-before-weight-binding).
+
+Use the [host build and discovery commands below](#forward-input-copy-overlap-on-the-mac) with these additional checks.
+
+```bash
+PYTHONPATH=tests/python "$py" -B -m unittest -v test_benchmark_metadata_backend test_training_session test_benchmark_routing_worker
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_fixed_training_save_failure_across_gloo
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_caller_output_gloo_rejection_and_retry
+```
 
 ### Forward input copy overlap on the Mac
 

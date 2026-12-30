@@ -16,6 +16,7 @@ class TrainingControl:
         self.scope = scope
         self.native = None
         self.combined_backward = False
+        self.submit_forward_metadata = None
         self.submit_activation = None
 
     def bind(self, library, handle, prepare):

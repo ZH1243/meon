@@ -1346,7 +1346,6 @@ void run_local_stack(bool backward, bool fixed_order = false, bool epoch_receive
             if (!fixed_order && proxy.training_vote(call, op, epoch, false) != RDMA_PROXY_TRAINING_PROCEED)
                 throw std::runtime_error("single-node forward rejected");
             ++op;
-            if (backward) proxy.begin_training_forward(epoch, true);
             rank.source_offsets = {0, tokens};
             for (int t = 0; t < tokens; ++t) {
                 rank.source_x3[t] = t;
@@ -1392,6 +1391,9 @@ void run_local_stack(bool backward, bool fixed_order = false, bool epoch_receive
             RdmaProxyBenchmarkLocalStaging staging{sizeof(staging), uint64_t(epoch + 1), tokens,
                                                     host.x4, &rank.staging_event};
             proxy.start_benchmark_local_forwarding(epoch, staging);
+            // A submitted exchange can hand off local staging before the
+            // caller sets the save flag. Installation must still come last.
+            if (backward) proxy.begin_training_forward(epoch, true);
             proxy.install_borrowed_benchmark_route_views(epoch, route, host, &slots.device_indices,
                                                          BenchmarkInstall::BeforeStaging);
             proxy.complete_benchmark_staging(epoch);

@@ -106,6 +106,17 @@ def _generation_seed(base, global_rank, iteration):
 
 
 @dataclass
+class _SubmittedExchange:
+    iteration: int
+    started: int
+    r_ready: int
+    reuse_start: int
+    exchange_start: int
+    reuse_barrier: str
+    copy_stream: object
+
+
+@dataclass
 class _PreparationStats:
     started: int
     r_ready: int
@@ -188,6 +199,7 @@ class BenchmarkMetadataBackend:
         self.aborted = False
         self.next_iteration = 0
         self.agreed_forward = None
+        self.pending_submission = None
         self._pending_retirement = None
         self.source_snapshot_view = None
         self.batched_route_view = None
@@ -732,9 +744,11 @@ class BenchmarkMetadataBackend:
         snapshot = self._last_stats
         return snapshot.report if isinstance(snapshot, _PreparationStats) else snapshot
 
-    def _check_next_iteration(self, iteration):
+    def _check_next_iteration(self, iteration, *, joining=False):
         if self.closed or self.failed or iteration != self.next_iteration:
             raise RuntimeError("benchmark metadata requires an active session and consecutive iterations")
+        if self.pending_submission is not None and not joining:
+            raise RuntimeError("benchmark metadata already submitted for this forward")
         if (self.uniform_iterations or self.caller_inputs) and self._pending_retirement is not None:
             raise RuntimeError("retire the completed benchmark route before generating its successor")
 
@@ -743,9 +757,14 @@ class BenchmarkMetadataBackend:
         self._check_next_iteration(iteration)
         self._check(self._check_metadata_ready(self.handle, iteration), "checking metadata reuse before call agreement")
 
-    def prepare(self, iteration, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
-                split_staging_wait=False, on_metadata_installed=None, caller_input=None):
-        """Optionally install metadata before staging completes and expose extents to an early binder."""
+    def submit_admitted_forward(self, iteration):
+        """Start a prepared split exchange while the caller still owns the forward."""
+        if not (self.caller_inputs and self.uniform_iterations and self.reuse_after_agreement
+                and not self.overlap_forward_input_copy):
+            raise RuntimeError("early submission requires a prepared forward with fully staged inputs")
+        self._submit_exchange(iteration, split=True)
+
+    def _submit_exchange(self, iteration, *, split, compute_extents=True, trace_route_views=False, caller_input=None):
         self._check_next_iteration(iteration)
         if self.overlap_forward_input_copy != (caller_input is not None):
             raise RuntimeError("forward input copy mode and caller input disagree")
@@ -755,11 +774,9 @@ class BenchmarkMetadataBackend:
                     raise RuntimeError("metadata submission requires a staged fixed-order forward")
                 raise RuntimeError("metadata submission requires call agreement for this forward")
             self.agreed_forward = None
-        split = split_staging_wait or on_metadata_installed is not None
         if split and not ((iteration or self.first_compute_reserved) and compute_extents and self.supports_metadata_before_staging):
             raise RuntimeError("early metadata requires a refreshed or pre-reserved direct route and compute extents")
         native_submit = self.native_forwarding_submit if split else None
-        caller_forwarding = split and native_submit is None and self.wait_local_staging is not None
         copy_stream = None
         try:
             started = time.perf_counter_ns() if self.collect_statistics else 0
@@ -800,7 +817,31 @@ class BenchmarkMetadataBackend:
                       if trace_route_views else nullcontext()):
                     self.staging.source.copy_(caller_input)
                     self.send_ready.record(copy_stream)
+            # Arm cleanup before the native call can borrow the payload handle,
+            # including an interrupt immediately after it accepts this epoch.
+            self.pending_submission = _SubmittedExchange(
+                iteration, started, r_ready, reuse_start, exchange_start, reuse_barrier, copy_stream)
             (native_submit or self.session.submit)(iteration + 1, self.plan, self.stream)
+        except BaseException:
+            self._fail_exchange(copy_stream, native_submit)
+            raise
+
+    def prepare(self, iteration, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
+                split_staging_wait=False, on_metadata_installed=None, caller_input=None):
+        """Join an admitted exchange or submit inline, then install this iteration's route."""
+        split = split_staging_wait or on_metadata_installed is not None
+        submission = self.pending_submission
+        if submission is not None:
+            self._check_next_iteration(iteration, joining=True)
+            if submission.iteration != iteration or not split or not compute_extents or caller_input is not None:
+                raise RuntimeError("pending forward metadata requires its matching split preparation")
+        native_submit = self.native_forwarding_submit if split else None
+        caller_forwarding = split and native_submit is None and self.wait_local_staging is not None
+        try:
+            if submission is None:
+                self._submit_exchange(iteration, split=split, compute_extents=compute_extents,
+                                      trace_route_views=trace_route_views, caller_input=caller_input)
+                submission = self.pending_submission
             if on_exchange_submitted is not None:
                 on_exchange_submitted()
             if caller_forwarding:
@@ -821,13 +862,13 @@ class BenchmarkMetadataBackend:
             else:
                 record, host = self._collect_route_views(iteration)
             collected = time.perf_counter_ns() if self.collect_statistics else 0
-            if copy_stream is not None:
+            if submission.copy_stream is not None:
                 # A split install can launch the NIC before the gather ends.
                 # The graph's device wait does not protect this host consumer.
                 with (self.torch.cuda.nvtx.range("meon/forward/wait_registered_input")
                       if trace_route_views else nullcontext()):
                     self.send_ready.synchronize()
-                copy_stream = None
+                submission.copy_stream = None
             if split:
                 trace_range = self.torch.cuda.nvtx.range if trace_route_views else nullcontext
                 with trace_range("meon/metadata/install_before_staging"):
@@ -869,35 +910,43 @@ class BenchmarkMetadataBackend:
                 elif caller_forwarding:
                     forwarding_handoff = "caller"
                 snapshot = _PreparationStats(
-                    started, r_ready, reuse_start, exchange_start, exchanged, collected, installed, staged,
+                    submission.started, submission.r_ready, submission.reuse_start, submission.exchange_start,
+                    exchanged, collected, installed, staged,
                     split, counters, batched_views=self.batched_route_view is not None,
                     source_snapshot=has_source_snapshot, borrowed_source=has_source_snapshot and self.borrow_source_route,
                     device_indices=self.device_indices is not None, weight_storage=weight_storage,
-                    forwarding_handoff=forwarding_handoff, reuse_barrier=reuse_barrier)
+                    forwarding_handoff=forwarding_handoff, reuse_barrier=submission.reuse_barrier)
                 self._last_stats = snapshot if split else snapshot.report
             if self.uniform_iterations or self.caller_inputs:
                 self._pending_retirement = iteration
             self.next_iteration += 1
-            return extents, released - started
+            self.pending_submission = None
+            return extents, released - submission.started
         except BaseException:
-            self.failed = True
-            try:
-                if copy_stream is not None:
-                    # A partial copy or failed event record can leave send_ready
-                    # referring to the previous generation. Drain the producer.
-                    copy_stream.synchronize()
-            finally:
-                if native_submit is not None:
-                    # Payload shutdown may run as soon as we unwind. Join the worker
-                    # before its borrowed payload handle can be destroyed.
-                    self._abort_and_retain()
+            # A partial submission already ran its own cleanup. Once accepted,
+            # keep the producer protected even across the return from submit.
+            if self.pending_submission is not None and not self.failed:
+                self._fail_exchange(self.pending_submission.copy_stream, native_submit)
             raise
+
+    def _fail_exchange(self, copy_stream, native_submit):
+        self.failed = True
+        try:
+            if copy_stream is not None:
+                # A failed event record can leave send_ready on the previous generation.
+                copy_stream.synchronize()
+        finally:
+            if native_submit is not None:
+                # Join the exchange worker before teardown can destroy its borrowed payload handle.
+                self._abort_and_retain()
 
     def close(self, clean=True):
         """A clean close requires confirmed shutdown of the payload and its readers of pinned routing data."""
         if self.closed:
             return
         self.closed = True
+        if self.pending_submission is not None:
+            self.failed = True
         if self.exposed and (not clean or self.failed or not self.connected):
             self._abort_and_retain()
             return

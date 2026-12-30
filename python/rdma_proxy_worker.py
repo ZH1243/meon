@@ -2318,14 +2318,16 @@ def shutdown_embedded_proxy(library, handle, buffers, initialized, success, retu
     backend_error = None
     payload_stopped = False
     if (not success and (getattr(benchmark_metadata, "fixed_order", False) or
-                         getattr(benchmark_metadata, "epoch_receivers", False)) and benchmark_metadata.exposed):
-        # A local staging failure has no rejection vote. Wake peers already
-        # waiting for this metadata before payload shutdown waits for their
-        # IPC imports to close. An unclean close retains the exported arenas.
+                         getattr(benchmark_metadata, "epoch_receivers", False) or
+                         getattr(benchmark_metadata, "pending_submission", None) is not None)
+            and benchmark_metadata.exposed):
+        # A forward can fail between submission and prepare, while the
+        # exchange worker still owns a callback into this payload handle.
+        # Also wake fixed-order peers waiting without a rejection vote.
         try:
             benchmark_metadata.close(clean=False)
         except Exception as exc:
-            print(f"fixed-order metadata abort failed: {exc}", file=sys.stderr, flush=True)
+            print(f"metadata abort failed: {exc}", file=sys.stderr, flush=True)
         benchmark_metadata = None
     try:
         # A partially initialized proxy can already have exported its pool.
@@ -3307,6 +3309,11 @@ def proxy_iterations(
 
             uniform_iterations = benchmark_metadata.begin_prepared_iterations(
                 lambda: coordinator.submit(initialize_coordinator).result())
+            if (training is not None and uniform_iterations and benchmark_metadata.reuse_after_agreement
+                    and not benchmark_metadata.overlap_forward_input_copy):
+                control.submit_forward_metadata = benchmark_metadata.submit_admitted_forward
+                if node_rank == 0 and local_gpu_index == 0:
+                    print("meon forward_metadata_submit=after_admission", flush=True)
 
         def wait_payload(iteration, payload, kernel_error):
             log_startup("waiting for proxy result")
@@ -3648,19 +3655,23 @@ def proxy_iterations(
                     outstanding -= 1
                     del call
                     continue
-                grouped_gemm.bind_weights(call.w1)
-                down.weights, output, save = call.w2, call.output, call.save
-                if call.deferred_input is not None:
-                    prepare_forward = partial(prepare_epoch, caller_input=call.deferred_input)
-                if delayed_backward:
-                    grouped_gemm.set_save_preact(save)
-                    down_options.pack_score_codes = score_codes_supported and save
-                    if async_scatter is not None:
-                        async_scatter.pack_score_codes = down_options.pack_score_codes
-                    backward_call("begin_training_forward", iteration, int(save))
+                # Local forwarding can already use the staged descriptor.
+                # Set the save flag before prepare installs the route and arms scatter.
+                with control.scope("meon/forward/compute_setup"):
+                    grouped_gemm.bind_weights(call.w1)
+                    down.weights, output, save = call.w2, call.output, call.save
+                    if call.deferred_input is not None:
+                        prepare_forward = partial(prepare_epoch, caller_input=call.deferred_input)
+                    if delayed_backward:
+                        grouped_gemm.set_save_preact(save)
+                        down_options.pack_score_codes = score_codes_supported and save
+                        if async_scatter is not None:
+                            async_scatter.pack_score_codes = down_options.pack_score_codes
+                        backward_call("begin_training_forward", iteration, int(save))
                 del call
             if report_timings:
-                pipeline_started_ns = time.perf_counter_ns()
+                submitted = getattr(benchmark_metadata, "pending_submission", None)
+                pipeline_started_ns = submitted.started if submitted is not None else time.perf_counter_ns()
             reference_setup_ns = 0
             wave_views = None
             up_submitted_ns = routing_stats = None
@@ -3959,6 +3970,7 @@ def proxy_iterations(
         return results.pop() if training is not None else 0
     finally:
         if control is not None:
+            control.submit_forward_metadata = None
             control.submit_activation = None
         if pending_completion is not None and not pending_completion.done():
             # Also drain on GeneratorExit or an interrupted foreground clear.

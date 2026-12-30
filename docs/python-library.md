@@ -419,6 +419,28 @@ Before voting, each rank joins pending completion and checks that its previous r
 
 If a worker or library lacks support, the session keeps the separate reuse check and local launch barrier. To force a separate Gloo reuse barrier and the local launch barrier, pass `--no-benchmark-peer-reuse` or `initialize_proxy(benchmark_peer_reuse=False)`. Selecting `MEON_TRAINING_CONTROL=gloo` only changes how ranks agree on the call.
 
+### Overlapping the forward input copy
+
+Pass `--overlap-forward-input-copy` to `examples/run_meon4.py` or `examples/run_forward4.py` on every rank, or use `initialize_proxy(overlap_forward_input_copy=True)`. Rank 0 prints `meon overlap_forward_input_copy=True` at startup. Omit the flag or use `--no-overlap-forward-input-copy` to keep the default copy during admission. The setting works with ordinary call agreement and fixed order. It leaves backward dispatch unchanged.
+
+Update the Python package on both hosts, including [the exchange wrapper](../benchmarks/router_metadata_exchange2/native.py). This change requires no native rebuild. The enabled path uses [PyTorch external CUDA events](https://docs.pytorch.org/docs/2.9/generated/torch.cuda.Event.html).
+
+Expert IDs and scores still complete before metadata submission. The worker issues the X copy on the caller stream just before submitting metadata on the exchange stream. The local gather waits for the copy and reads the registered buffer. Route installation also waits for the copy because it can start payload RDMA before the gather finishes. The NVLink handoff and up-GEMM keep their existing dependencies. [Buffer lifetimes](architecture.md#processes-storage-and-setup)
+
+For a paired H800 check, use the [two-node launcher](#compare-on-two-h800-nodes) on both hosts. Keep the same admission settings in both runs. Remove `--fixed-order` from `args` to test the ordinary forward vote.
+
+```bash
+args=(examples/run_meon4.py --forward-sleep-ms=2.0 --epoch-receivers --fixed-order --backward-down-act-pingpong)
+for mode in --no-overlap-forward-input-copy --overlap-forward-input-copy; do
+    "${launch[@]}" "${args[@]}" "$mode" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+    nsys profile --trace=cuda,nvtx --cuda-graph-trace=node --sample=none -o "meon4${mode}-node${NODE_RANK}" \
+        "${launch[@]}" "${args[@]}" "$mode" --trace-up-launch
+    "${launch[@]}" "${args[@]}" "$mode" --num_iterations=220 --report-timings
+done
+```
+
+With overlap enabled, `meon/forward/copy_registered_input` marks the host enqueue and `meon/forward/wait_registered_input` measures any remaining host wait before installation. Use GPU timestamps to check whether the device copy overlaps metadata. For each steady-state forward, measure from `meon/forward_pass` entry to the first outgoing NVLink payload copy and to the up-GEMM kernel start and end. Compare the largest unprofiled `end_to_end_ms` across all 16 ranks, divided by 220. Actual overlap depends on scheduling and memory bandwidth.
+
 ### Ping-pong for the down-projection activation gradient
 
 Add `--backward-down-act-pingpong` to `examples/run_meon4.py` on every rank, or pass `backward_down_act_pingpong=True` to `initialize_proxy`. Omit it or use `--no-backward-down-act-pingpong` for the default cooperative schedule. This switch affects only the pooled `dO @ W2[e].T` GEMM with fused SwiGLU backward. The forward GEMMs and dX retain their own settings.
@@ -1211,6 +1233,29 @@ Keep node and process ID together when combining CSVs. Compare `host_step_ms` at
 For a long CPU memory comparison, rerun each command with a larger outer count such as `--num_iterations=10000` and omit `--report-timings` and Nsight. Sample the worker PIDs with `pidstat -r -p ALL 10` on each host. Compare resident memory after warmup and near the end of the loop with the same number of live contexts. Send logs to files to keep terminal capture separate from the worker measurements.
 
 ## Verification
+
+### Forward input copy overlap on the Mac
+
+On an Apple M1 Max running macOS 15.6.1 arm64, Python 3.9.12 and CPU PyTorch 1.13.1, the Debug proxy suite passed 50 tests and skipped eight CUDA tests. The exchange host suite passed 11 CTests. Python discovery passed 381 proxy tests with 25 skips, 29 exchange tests with one CUDA skip and all five metadata tests. The host regressions cover mode agreement, repeated submissions, empty routes, rejection and retry, and failures during copy, recording, submission and waits.
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake -S benchmarks/router_metadata_exchange2 -B build/rme2-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/rme2-host -j4
+ctest --test-dir build/rme2-host --output-on-failure
+export QUACK_ROOT="$PWD/../quack_for_communication_overlap" OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+export MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib"
+py=/Users/zhuhao/opt/anaconda3/bin/python3
+"$py" -B -m unittest discover -s tests/python -q
+RME2_REFERENCE_BIN="$PWD/build/rme2-host/test_metadata_view" RME2_ABI_BIN="$PWD/build/rme2-host/test_native_abi" \
+    "$py" -B -m unittest discover -s benchmarks/router_metadata_exchange2 -q
+"$py" -B -m unittest discover -s metadata -p test_metadata_cute.py -q
+git diff --check
+```
+
+The single-GPU replay check and [two-node numerical and timing comparison](#overlapping-the-forward-input-copy) remain pending. Run the replay check with `PYTHONPATH=benchmarks/router_metadata_exchange2 python -m unittest -v test_native_abi.NativeAbiTests.test_cuda_staging_replay_waits_for_each_new_source` on a CUDA host.
 
 ### Pooled up-GEMM plan reuse across layers
 

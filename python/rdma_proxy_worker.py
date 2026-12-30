@@ -2609,6 +2609,7 @@ class ForwardCall(NamedTuple):
     w2: object
     output: object
     save: bool
+    deferred_input: object = None
 
 
 class BackwardCall(NamedTuple):
@@ -2760,6 +2761,7 @@ def proxy_iterations(
             if benchmark_metadata is None:
                 raise RuntimeError("the embedded API requires native benchmark metadata exchange")
             benchmark_metadata.collect_statistics = collect_statistics
+            benchmark_metadata.overlap_forward_input_copy = getattr(down_options, "overlap_forward_input_copy", False)
             benchmark_metadata.agree_backward_mode(training.enable_backward, persistent=persistent,
                                                    fixed_order=fixed_order, epoch_receivers=epoch_receivers)
             if delayed_backward:
@@ -2834,6 +2836,8 @@ def proxy_iterations(
             if node_rank == 0 and local_gpu_index == 0:
                 transport = "native_shm" if world_size == 8 else "native_tcp_shm"
                 print("meon training_control=" + (transport if control.native is not None else "gloo"), flush=True)
+                if benchmark_metadata.overlap_forward_input_copy:
+                    print("meon overlap_forward_input_copy=True", flush=True)
                 if fixed_order:
                     reuse = "forward_done" if delayed_backward else "iteration_done"
                     print(f"meon metadata_reuse={reuse} fixed_order=true", flush=True)
@@ -3614,6 +3618,7 @@ def proxy_iterations(
             benchmark_metadata._barrier()
         closing = False
         while persistent or iteration < num_iterations.value or outstanding:
+            prepare_forward = prepare_epoch
             if training is not None:
                 if pending_completion is not None:
                     training._pending_completion = pending_completion
@@ -3645,6 +3650,8 @@ def proxy_iterations(
                     continue
                 grouped_gemm.bind_weights(call.w1)
                 down.weights, output, save = call.w2, call.output, call.save
+                if call.deferred_input is not None:
+                    prepare_forward = partial(prepare_epoch, caller_input=call.deferred_input)
                 if delayed_backward:
                     grouped_gemm.set_save_preact(save)
                     down_options.pack_score_codes = score_codes_supported and save
@@ -3675,13 +3682,14 @@ def proxy_iterations(
                         else:
                             bind_request = Future()
                             on_submit = queue_coordinator_setup
-                        extents, elapsed = prepare_epoch(
+                        extents, elapsed = prepare_forward(
                             iteration, split_staging_wait=True, on_exchange_submitted=on_submit,
                             on_metadata_installed=bind_request.set_result if bind_request is not None else None)
                     elif use_native_publication:
-                        extents, elapsed = prepare_epoch(iteration, on_exchange_submitted=queue_coordinator_setup)
+                        extents, elapsed = prepare_forward(iteration, on_exchange_submitted=queue_coordinator_setup)
                     else:
-                        extents, elapsed = prepare_epoch(iteration)
+                        extents, elapsed = prepare_forward(iteration)
+                    del prepare_forward  # Drop the borrowed X before yielding to the caller again.
                     if report_timings and benchmark_metadata is None:
                         routing_times_ns.append((iteration, elapsed))
                     if can_launch_early and extents[1]:
@@ -4075,6 +4083,8 @@ def worker_parser(parser_class=argparse.ArgumentParser):
     parser.add_argument("--check-router-inputs", action=argparse.BooleanOptionalAction, default=True,
                         help="check caller-supplied expert IDs and scores before each embedded forward. "
                              "Disable only for trusted router outputs")
+    parser.add_argument("--overlap-forward-input-copy", action=argparse.BooleanOptionalAction, default=False,
+                        help="copy the embedded caller's X to registered storage concurrently with forward metadata")
     parser.add_argument("--gemm-arch", choices=("auto", "hopper", "blackwell"), default="auto",
                         help="resolve GEMM/table geometry before native initialization; explicit values are checked against the GPU")
     parser.add_argument("--check-projections", action=argparse.BooleanOptionalAction, default=False,
@@ -4241,6 +4251,8 @@ def compute_options(args, metadata):
 
 def main() -> int:
     args, proxy_argv, metadata = parse_worker_options(sys.argv[1:], worker_parser())
+    if args.overlap_forward_input_copy:
+        raise ValueError("--overlap-forward-input-copy requires caller inputs from an embedded meon session")
     print(
         "starting embedded RDMA CPU proxy "
         f"rank={metadata['rank']} node_rank={metadata['node_rank']} "

@@ -210,11 +210,14 @@ class Proxy:
         plan.launch(stream)
         self.check(self.lib.rme2_capture_end(self.handle, int(launch_barrier)))
 
-    def capture_staging(self, plan, stream):
+    def capture_staging(self, plan, stream, *, source_ready=None):
         # Separate graph: native records exchange readiness before launching it.
-        # Keep the plan (and hence its source/destination tensors) alive.
+        # Keep the plan, tensors and optional external CUDA event alive.
         self._staging_plan, self._staging_stream = plan, stream
+        self._staging_source_ready = source_ready
         self.check(self.lib.rme2_staging_capture_begin(self.handle, stream.cuda_stream))
+        if source_ready is not None:
+            stream.wait_event(source_ready)
         plan.launch(stream)
         self.check(self.lib.rme2_staging_capture_end(self.handle))
 

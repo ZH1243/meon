@@ -162,6 +162,7 @@ class BenchmarkMetadataBackend:
     uniform_iterations = False
     collect_statistics = True
     caller_inputs = False
+    overlap_forward_input_copy = False
     reuse_after_agreement = False
     fixed_order = False
     fixed_order_training = False
@@ -326,12 +327,14 @@ class BenchmarkMetadataBackend:
             mode = None
         elif mode is not None and epoch_receivers:
             mode = ("epoch_receivers", mode)
+        if mode is not None and self.overlap_forward_input_copy:
+            mode = ("overlap_forward_input_copy", mode)
         modes = self._all(mode)
         if None in modes:
             raise ValueError("enable_backward, fixed_order and epoch_receivers must be bools on every rank")
         if len(set(modes)) != 1:
             raise ValueError(f"all ranks must agree on enable_backward, num_experts and top_k, "
-                             f"persistent, fixed_order and epoch_receivers, got {modes}")
+                             f"persistent, fixed_order, epoch_receivers and overlap_forward_input_copy, got {modes}")
         self.score_slots = enabled
         self.fixed_order = fixed_order
         self.fixed_order_training = fixed_order and enabled
@@ -656,9 +659,21 @@ class BenchmarkMetadataBackend:
                 self._generate(0)
             self.plan.launch(self.stream)
             self.staging.launch(self.stream)
+            if self.overlap_forward_input_copy:
+                # Materialize the event outside capture. An external wait is a
+                # graph node, so each replay waits on that forward's recording.
+                try:
+                    self.send_ready = torch.cuda.Event(external=True)
+                except TypeError as exc:
+                    raise RuntimeError("--overlap-forward-input-copy requires PyTorch support for "
+                                       "torch.cuda.Event(external=True)") from exc
+                self.send_ready.record(self.stream)
             self.stream.synchronize()
             self.session.capture_metadata(self.plan, self.stream, launch_barrier=not self.reuse_after_agreement)
-            self.session.capture_staging(self.staging, self.stream)
+            if self.overlap_forward_input_copy:
+                self.session.capture_staging(self.staging, self.stream, source_ready=self.send_ready)
+            else:
+                self.session.capture_staging(self.staging, self.stream)
 
     def _generate(self, iteration):
         seed = _generation_seed(self.config.router_seed, self.rank, iteration)
@@ -729,9 +744,11 @@ class BenchmarkMetadataBackend:
         self._check(self._check_metadata_ready(self.handle, iteration), "checking metadata reuse before call agreement")
 
     def prepare(self, iteration, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
-                split_staging_wait=False, on_metadata_installed=None):
+                split_staging_wait=False, on_metadata_installed=None, caller_input=None):
         """Optionally install metadata before staging completes and expose extents to an early binder."""
         self._check_next_iteration(iteration)
+        if self.overlap_forward_input_copy != (caller_input is not None):
+            raise RuntimeError("forward input copy mode and caller input disagree")
         if self.reuse_after_agreement:
             if self.agreed_forward != iteration:
                 if self.fixed_order:
@@ -743,6 +760,7 @@ class BenchmarkMetadataBackend:
             raise RuntimeError("early metadata requires a refreshed or pre-reserved direct route and compute extents")
         native_submit = self.native_forwarding_submit if split else None
         caller_forwarding = split and native_submit is None and self.wait_local_staging is not None
+        copy_stream = None
         try:
             started = time.perf_counter_ns() if self.collect_statistics else 0
             if not self.caller_inputs:
@@ -773,6 +791,15 @@ class BenchmarkMetadataBackend:
                     reuse_barrier = "gloo"
                     self._barrier()
                 exchange_start = time.perf_counter_ns() if self.collect_statistics else 0
+            if caller_input is not None:
+                # The caller stream has already produced X, IDs and scores.
+                # Record before submit can launch the staging graph on another
+                # thread. Only the gather waits for X, never the metadata graph.
+                copy_stream = self.torch.cuda.current_stream(self.local)
+                with (self.torch.cuda.nvtx.range("meon/forward/copy_registered_input")
+                      if trace_route_views else nullcontext()):
+                    self.staging.source.copy_(caller_input)
+                    self.send_ready.record(copy_stream)
             (native_submit or self.session.submit)(iteration + 1, self.plan, self.stream)
             if on_exchange_submitted is not None:
                 on_exchange_submitted()
@@ -794,6 +821,13 @@ class BenchmarkMetadataBackend:
             else:
                 record, host = self._collect_route_views(iteration)
             collected = time.perf_counter_ns() if self.collect_statistics else 0
+            if copy_stream is not None:
+                # A split install can launch the NIC before the gather ends.
+                # The graph's device wait does not protect this host consumer.
+                with (self.torch.cuda.nvtx.range("meon/forward/wait_registered_input")
+                      if trace_route_views else nullcontext()):
+                    self.send_ready.synchronize()
+                copy_stream = None
             if split:
                 trace_range = self.torch.cuda.nvtx.range if trace_route_views else nullcontext
                 with trace_range("meon/metadata/install_before_staging"):
@@ -847,10 +881,16 @@ class BenchmarkMetadataBackend:
             return extents, released - started
         except BaseException:
             self.failed = True
-            if native_submit is not None:
-                # Payload shutdown may run as soon as we unwind. Join the worker
-                # before its borrowed payload handle can be destroyed.
-                self._abort_and_retain()
+            try:
+                if copy_stream is not None:
+                    # A partial copy or failed event record can leave send_ready
+                    # referring to the previous generation. Drain the producer.
+                    copy_stream.synchronize()
+            finally:
+                if native_submit is not None:
+                    # Payload shutdown may run as soon as we unwind. Join the worker
+                    # before its borrowed payload handle can be destroyed.
+                    self._abort_and_retain()
             raise
 
     def close(self, clean=True):

@@ -32,18 +32,24 @@ def _byte_span(tensor):
 
 
 class _InputStaging(AbstractContextManager):
-    """Keep one call's registered input writes inside its admission attempt."""
+    """Drain writes issued during admission and retain any deferred forward input."""
 
     def __init__(self, control, direction):
         self.control = control
         self.direction = direction
         self.stream = self.done = None
+        self.deferred_input = None
         self.backward_rows = None
         self.activation = None
 
     def enqueue_forward(self, stream, metadata, x, expert_ids, scores):
         self.stream = stream
-        metadata.staging.source.copy_(x)
+        if getattr(metadata, "overlap_forward_input_copy", False):
+            # Admission still drains the route inputs and any upstream producer
+            # of X. Only a successful call can issue the large copy at submit.
+            self.deferred_input = x
+        else:
+            metadata.staging.source.copy_(x)
         metadata.r.copy_(expert_ids)
         metadata.session.weights[0].copy_(scores)
         self.done = stream.record_event()
@@ -79,8 +85,8 @@ class _InputStaging(AbstractContextManager):
             # A copy or event record failed after a partial submission.
             self.stream.synchronize()
             return
-        # Both transports can post NIC reads. Join on the host, including
-        # on rejection, peer close or a broken vote.
+        # Join these writes even on rejection, peer close or a broken vote.
+        # An overlapped forward fences its separate X copy before installation.
         try:
             with self.control.scope(f"meon/{self.direction}/wait_input_staging"):
                 self.done.synchronize()
@@ -475,7 +481,7 @@ class Proxy:
                 # The caller's staging event has completed. Admit one graph.
                 self._metadata.agreed_forward = self._iteration
             with torch.autocast("cuda", enabled=False):
-                output, saved = self._resume(worker.ForwardCall(*inputs, save_for_backward))
+                output, saved = self._resume(worker.ForwardCall(*inputs, save_for_backward, staging.deferred_input))
             ctx = None
             if save_for_backward:
                 ctx = ForwardContext(self, self._iteration, saved, (w1, w2))
@@ -565,6 +571,8 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     Set check_router_inputs=False to skip value checks only if every token has
     top_k distinct expert IDs in [0, num_experts) and finite, nonnegative scores.
     Tensor shape, dtype and device checks remain enabled.
+    Set overlap_forward_input_copy=True to copy X into registered storage
+    alongside the routing exchange. The default copies X during admission.
     With inter_node_combine_per_group=True and down_output_reset="end-of-iteration",
     overlap_save_for_backward=True queues saved X and metadata after down GEMM
     when slots are reserved, native maps and packed score codes are available

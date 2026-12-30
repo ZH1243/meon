@@ -93,7 +93,8 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, allow_abbrev=False,
         epilog="Use --backward-down-act-pingpong to enable ping-pong for the down-projection "
-               "activation gradient (default off). Additional arguments are passed to the meon worker.")
+               "activation gradient (default off). Use --overlap-forward-input-copy to copy X during "
+               "metadata exchange (default off). Additional arguments are passed to the meon worker.")
     parser.add_argument("--num_iterations", type=int, default=5, help="number of complete six-call training steps")
     parser.add_argument("--forward-sleep-ms", type=float, default=0.0, metavar="MS",
                         help="sleep on the host before forwards 2 and 3 of each step (default 0 ms)")

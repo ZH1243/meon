@@ -16,6 +16,8 @@ For an identical schedule on every rank, add `--fixed-order` to `examples/run_me
 
 Both examples also accept `--epoch-receivers` on H800. This prepares receive counters ahead of time and skips the backward call vote and forward payload start handshake. Combine both flags to skip internal start votes in both directions. The training example keeps its per-layer barriers. [Requirements and profiling](docs/python-library.md#epoch-receivers)
 
+Add `--overlap-forward-input-copy` on every rank to let routing metadata run while Meon copies input tokens into the registered send buffer. Both examples keep the original copy order by default. [Dependencies and H800 comparison](docs/python-library.md#overlapping-the-forward-input-copy)
+
 ## First run on a Mac or Linux CPU
 
 From this checkout, with CMake 3.18+ and a C++17 compiler:

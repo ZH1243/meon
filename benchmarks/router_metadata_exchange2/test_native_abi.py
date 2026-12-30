@@ -199,6 +199,52 @@ class NativeAbiTests(unittest.TestCase):
         self.assertIs(proxy._staging_plan, plan)
         self.assertIs(proxy._staging_stream, stream)
 
+        calls.clear()
+        ready = object()
+        stream.wait_event = lambda event: calls.append(('wait', event))
+        proxy.capture_staging(plan, stream, source_ready=ready)
+        self.assertEqual(calls, [('begin', 123, 456), ('wait', ready), ('gather', 456), ('end', 123)])
+        self.assertIs(proxy._staging_source_ready, ready)
+
+    def test_cuda_staging_replay_waits_for_each_new_source(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires CUDA PyTorch")
+        if not torch.cuda.is_available():
+            self.skipTest("requires CUDA PyTorch")
+        try:
+            ready = torch.cuda.Event(external=True)
+        except TypeError:
+            self.skipTest("requires torch.cuda.Event(external=True)")
+
+        # Exercise the actual external wait and replay with one GPU. Stand in
+        # for the native capture boundary so the test needs no IPC peers.
+        graph = torch.cuda.CUDAGraph()
+        consumer, producer = torch.cuda.Stream(), torch.cuda.Stream()
+        with torch.cuda.stream(consumer):
+            src = torch.zeros(256, device="cuda")
+            dst = torch.empty_like(src)
+            ready.record(consumer)
+            dst.copy_(src)
+            consumer.synchronize()
+            proxy = Proxy.__new__(Proxy)
+            proxy.handle = None
+            proxy.lib = SimpleNamespace(
+                rme2_staging_capture_begin=lambda *args: graph.capture_begin(capture_error_mode="thread_local"),
+                rme2_staging_capture_end=lambda *args: graph.capture_end())
+            proxy.capture_staging(SimpleNamespace(launch=lambda stream: dst.copy_(src)), consumer,
+                                  source_ready=ready)
+            for value in (11, 23, 41):
+                with torch.cuda.stream(producer):
+                    torch.cuda._sleep(5_000_000)
+                    src.fill_(value)
+                    ready.record(producer)
+                graph.replay()
+                consumer.synchronize()
+                producer.synchronize()
+                self.assertTrue(torch.all(dst == value).item())
+
 
 if __name__ == '__main__':
     unittest.main()

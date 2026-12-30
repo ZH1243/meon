@@ -51,7 +51,8 @@ def forward_step(ep, parameters, buffers, step, check, return_times=None, *, for
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-                                     epilog="Additional arguments are passed to the meon worker.")
+                                     epilog="Use --overlap-forward-input-copy to copy X during metadata exchange "
+                                            "(default off). Additional arguments are passed to the meon worker.")
     parser.add_argument("--mode", choices=("forward-only",), default="forward-only")
     parser.add_argument("--num_iterations", type=int, default=5, help="number of complete three-layer steps")
     parser.add_argument("--fixed-order", action="store_true",

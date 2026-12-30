@@ -25,6 +25,19 @@ except ImportError:
 
 @patch.dict(os.environ, RDMA_DEVICE_MAP="nic0,nic1,nic2,nic3,nic4,nic5,nic6,nic7")
 class ConfigurationTests(unittest.TestCase):
+    def test_forward_input_copy_is_opt_in_and_stays_out_of_native_argv(self):
+        with patch.dict(os.environ, RANK="0", LOCAL_RANK="0", GROUP_RANK="0", LOCAL_WORLD_SIZE="8", WORLD_SIZE="16"):
+            for training in (True, False):
+                for cli, overrides, expected in (
+                        ([], {}, False),
+                        (["--overlap-forward-input-copy"], {}, True),
+                        ([], {"overlap_forward_input_copy": True}, True),
+                        (["--overlap-forward-input-copy"], {"overlap_forward_input_copy": False}, False),
+                        (["--overlap-forward-input-copy", "--no-overlap-forward-input-copy"], {}, False)):
+                    args, native, _ = resolve_config(cli, overrides, enable_backward=training, persistent=True)
+                    self.assertIs(args.overlap_forward_input_copy, expected)
+                    self.assertFalse(any("overlap_forward_input_copy" in arg.replace("-", "_") for arg in native))
+
     def test_persistent_profile_budget_and_statistics_options(self):
         env = dict(RANK="0", LOCAL_RANK="0", GROUP_RANK="0", LOCAL_WORLD_SIZE="8", WORLD_SIZE="16")
         with patch.dict(os.environ, env):
@@ -752,6 +765,24 @@ class SessionTests(unittest.TestCase):
             retry.synchronize.assert_called_once_with()
         for stream in streams:
             stream.synchronize.assert_not_called()
+
+    def test_overlap_defers_only_x_and_never_submits_a_rejected_input(self):
+        self.meta.overlap_forward_input_copy = True
+        stream = Mock()
+        args = self.x, self.ids, self.s, self.w1, self.w2
+        with patch.object(torch.cuda, "current_stream", return_value=stream), \
+                patch.object(self.ep, "_resume", return_value=(self.x, None)) as resume:
+            with patch.object(self.meta, "_all", side_effect=lambda v: [v, (*v[:2], "rejected")]), \
+                    self.assertRaisesRegex(ValueError, "rejected"):
+                self.ep.forward_pass(*args, save_for_backward=False)
+            resume.assert_not_called()
+            stream.record_event.return_value.synchronize.assert_called_once_with()
+            self.ep.forward_pass(*args, save_for_backward=False)
+            self.assertIs(resume.call_args.args[0].deferred_input, self.x)
+            torch.testing.assert_close(self.meta.staging.source, torch.zeros_like(self.x))
+            torch.testing.assert_close(self.meta.r, self.ids.int())
+            torch.testing.assert_close(self.meta.session.weights[0], self.s)
+            self.assertEqual(stream.record_event.return_value.synchronize.call_count, 2)
 
     def test_partial_staging_drains_before_retry(self):
         stream = Mock()

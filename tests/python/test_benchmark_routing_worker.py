@@ -164,7 +164,8 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                    prebind_combine_output=False, fail_prebind_epoch=None, combine_per_group=False, fail_receive_epoch=None,
                    worker_check=None, defer_completion=None, iteration_done=None, proxy=None, abort_event=None,
                    hold_payload_until_save=(), on_phase=None, receiver_support="all", world_size=16, score_launch=None,
-                   overlap_save=False, save_gather_ctas=None, reserve_save=True, trace_save=False):
+                   overlap_save=False, save_gather_ctas=None, reserve_save=True, trace_save=False,
+                   overlap_forward_input_copy=False):
         events, output = [], io.StringIO()
         saving = {epoch: threading.Event() for epoch in hold_payload_until_save}
 
@@ -417,8 +418,13 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 events.append(("enable-native-forwarding",))
 
             def prepare(self, epoch, *, compute_extents=True, trace_route_views=False, on_exchange_submitted=None,
-                        split_staging_wait=False, on_metadata_installed=None):
+                        split_staging_wait=False, on_metadata_installed=None, caller_input=None):
                 nonlocal epoch_installed, native_state
+                test.assertEqual(caller_input is not None, overlap_forward_input_copy)
+                if caller_input is not None:
+                    test.assertTrue(self.overlap_forward_input_copy)
+                    self.staging.source.copy_(caller_input)
+                    events.append(("copy-input", epoch))
                 if self.reuse_after_agreement:
                     test.assertEqual(self.agreed_forward, epoch)
                     self.agreed_forward = None
@@ -651,6 +657,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                                   intra_node_combine=native_returns, inter_node_combine=inter_combine,
                                   inter_node_combine_per_group=combine_per_group,
                                   overlap_save_for_backward=overlap_save, save_gather_ctas=save_gather_ctas,
+                                  overlap_forward_input_copy=overlap_forward_input_copy,
                                   trace_save_for_backward=trace_save,
                                   down_sm_count=124, intra_node_combine_ctas=8,
                                   rdma_return_token_results=inter_combine and world_size > 8,
@@ -1284,6 +1291,30 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 down_factory=lambda events: self.down_factory(events, wait_clear=wait_clear),
                 training_driver=drive, proxy=ep, native_training_control=native, combine_per_group=True, backward=backward,
                 prebind_combine_output=True, defer_completion=defer, **kwargs)
+
+    def test_forward_copy_reaches_exchange_for_ordinary_empty_and_repeated_routes(self):
+        def scenario(ep, forward, events):
+            saved = []
+            for epoch in range(3):
+                result = forward(epoch)
+                if ep.enable_backward:
+                    saved.append(result)
+                copy = events.index(("copy-input", epoch))
+                self.assertLess(events.index(("range-end", "meon/forward/wait_input_staging"),
+                                             events.index(("stage", epoch))), copy)
+                self.assertLess(copy, events.index(("exchange-submitted", epoch)))
+            for output, ctx in reversed(saved):
+                ep.backward_pass(output, ctx)
+            ep.close()
+            self.assertEqual([e[1] for e in events if e[0] == "gradient-dispatch"], [2, 1, 0] if saved else [])
+
+        for backward, fixed in itertools.product((False, True), repeat=2):
+            with self.subTest(backward=backward, fixed=fixed):
+                events, report = self.run_forward_session(
+                    scenario, persistent=True, backward=backward, fixed_order=fixed, epoch_receivers=fixed,
+                    trace_up_launch=True, overlap_forward_input_copy=True)
+                self.assertEqual([e[1] for e in events if e[0] == "copy-input"], [0, 1, 2])
+                self.assertIn("meon overlap_forward_input_copy=True", report)
 
     def test_fixed_order_waits_for_inputs_and_previous_completion_but_votes_only_at_close(self):
         from meon.control import CLOSE

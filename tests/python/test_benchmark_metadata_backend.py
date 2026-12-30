@@ -86,6 +86,15 @@ class ProviderTests(unittest.TestCase):
             p.agree_backward_mode(enabled, epoch_receivers=True)
             self.assertTrue(p.epoch_receivers)
 
+    def test_input_copy_mode_uses_existing_setup_vote(self):
+        p = self.provider()
+        p.torch, p._open_group = MagicMock(), MagicMock()
+        p.overlap_forward_input_copy = True
+        p._all = MagicMock(side_effect=lambda mode: [mode, True])
+        with self.assertRaisesRegex(ValueError, "overlap_forward_input_copy"):
+            p.agree_backward_mode(True)
+        p._all.assert_called_once_with(("overlap_forward_input_copy", True))
+
     def test_fixed_order_requires_matching_retirement_on_every_rank_before_capture(self):
         cases = itertools.product((False, True), (False, True), (False, True), (5, 6))
         for training, peer_reuse, symbol, peer_level in cases:
@@ -159,9 +168,15 @@ class ProviderTests(unittest.TestCase):
         for scores in (False, True):
             self.check_capture(True, True, scores, scores, scores, True, 256, 16, nodes=1)
 
+    def test_input_copy_capture(self):
+        for nodes in (1, 2):
+            self.check_capture(True, caller_inputs=True, nodes=nodes, overlap=True)
+        self.check_capture(True, caller_inputs=True, overlap=True, external_events=False)
+
     def check_capture(self, weighted, caller_inputs=False, score_slots=False, score_payload=False, score_exchange=False,
-                      reuse_after_agreement=False, num_experts=128, top_k=8, nodes=2):
+                      reuse_after_agreement=False, num_experts=128, top_k=8, nodes=2, overlap=False, external_events=True):
         p = self.provider()
+        p.overlap_forward_input_copy = overlap
         p.config.num_nodes = nodes
         p.num_experts, p.top_k = num_experts, top_k
         p.weighted = weighted
@@ -187,6 +202,12 @@ class ProviderTests(unittest.TestCase):
                    "cutlass": cutlass, "cutlass.cute": cutlass.cute, "cutlass.cute.runtime": cutlass.cute.runtime}
         cutlass.Uint64.side_effect = int
         with patch.dict(sys.modules, imports), patch.object(backend, "_load_module", return_value=cute_metadata):
+            if not external_events:
+                p.torch.cuda.Event.side_effect = TypeError("unexpected keyword argument 'external'")
+                with self.assertRaisesRegex(RuntimeError, "--overlap-forward-input-copy requires PyTorch"):
+                    p._capture()
+                p.session.capture_staging.assert_not_called()
+                return
             p._capture()
         cute_metadata.MetadataPlan.assert_called_once_with(
             p.r, 3, num_experts=p.num_experts, num_nodes=nodes, rdma_x3_x4_payload=2**40 if nodes == 2 else 0,
@@ -206,7 +227,13 @@ class ProviderTests(unittest.TestCase):
             p.plan, source, destination, node_rank=p.node)
         p.session.capture_metadata.assert_called_once_with(p.plan, p.stream, launch_barrier=not reuse_after_agreement)
         p.session.lib.rme2_enable_source_snapshot.assert_called_once_with(p.session.handle, p.r.data_ptr())
-        p.session.capture_staging.assert_called_once_with(p.staging, p.stream)
+        if overlap:
+            p.torch.cuda.Event.assert_called_once_with(external=True)
+            p.send_ready.record.assert_called_once_with(p.stream)
+            p.session.capture_staging.assert_called_once_with(p.staging, p.stream, source_ready=p.send_ready)
+        else:
+            p.torch.cuda.Event.assert_not_called()
+            p.session.capture_staging.assert_called_once_with(p.staging, p.stream)
         if caller_inputs:
             cute_metadata.RouteGenerator.assert_not_called()
             p.session.weights[0].fill_.assert_called_once_with(1 / top_k)
@@ -302,6 +329,74 @@ class ProviderTests(unittest.TestCase):
         for fixed_order, training in itertools.product((False, True), repeat=2):
             with self.subTest(fixed_order=fixed_order, training=training):
                 self.check_graph_admission(fixed_order, training)
+
+    def input_copy_provider(self, events):
+        p = self.provider()
+        p.caller_inputs = p.first_compute_reserved = p.uniform_iterations = p.reuse_after_agreement = True
+        p.overlap_forward_input_copy = True
+        p.plan, p.stream, p.session = object(), MagicMock(), MagicMock()
+        p.torch, p.staging, p.send_ready = MagicMock(), MagicMock(), MagicMock()
+        p.local = 3
+        producer = p.torch.cuda.current_stream.return_value
+        producer.synchronize.side_effect = lambda: events.append("drain")
+        p.staging.source.copy_.side_effect = lambda x: events.append(("copy", x))
+        p.send_ready.record.side_effect = lambda stream: events.append(("record", stream))
+        p.send_ready.synchronize.side_effect = lambda: events.append("send-ready")
+        p.session.submit.side_effect = lambda *a: events.append("submit")
+        p.session.wait_stats.side_effect = lambda: events.append("gather-done")
+        p.device_indices = backend.BenchmarkDeviceIndices()
+        p.wait_metadata = lambda *a: events.append("metadata-ready") or 0
+        p._collect_route_views = lambda i: (backend.BenchmarkRouting(), backend.BenchmarkHostRoute())
+        p.install_before_staging = lambda *a: events.append("install-early") or 0
+        p.complete_staging = lambda *a: events.append("release") or 0
+        p._install = lambda *a: events.append("install")
+        p.library = SimpleNamespace(rdma_proxy_get_routing_extents=MagicMock(return_value=0))
+        p.collect_statistics = False
+        p.retire_routing = MagicMock(return_value=0)
+        p.agreed_forward = 0
+        return p
+
+    def test_input_copy_records_each_generation_before_submit_and_joins_before_install(self):
+        events = []
+        p = self.input_copy_provider(events)
+        with self.assertRaisesRegex(RuntimeError, "caller input"):
+            p.prepare(0)
+        self.assertEqual(events, [])
+        for i in range(3):
+            p.agreed_forward = i
+            x, stream = object(), MagicMock()
+            p.torch.cuda.current_stream.return_value = stream
+            p.native_forwarding_submit = p.session.submit if i == 0 else None
+            p.prepare(i, caller_input=x, split_staging_wait=i != 1,
+                      on_exchange_submitted=lambda: events.append("submitted"))
+            expected = [("copy", x), ("record", stream), "submit", "submitted"]
+            expected += (["gather-done", "send-ready", "install"] if i == 1 else
+                         ["metadata-ready", "send-ready", "install-early", "gather-done", "release"])
+            self.assertEqual(events, expected)
+            stream.synchronize.assert_not_called()
+            p.retire_completed(i)
+            events.clear()
+
+    def test_input_copy_failure_drains_producer_and_aborts_native_handoff(self):
+        for failure in ("copy", "record", "submit", "wait", "sync"):
+            with self.subTest(failure=failure):
+                events = []
+                p = self.input_copy_provider(events)
+                p.native_forwarding_submit = p.session.submit
+                p._abort_and_retain = lambda: events.append("abort")
+                p.wait_metadata = MagicMock(return_value=0)
+                target = {"copy": p.staging.source.copy_, "record": p.send_ready.record,
+                          "submit": p.session.submit, "wait": p.wait_metadata,
+                          "sync": p.send_ready.synchronize}[failure]
+                target.side_effect = RuntimeError("injected failure")
+                with self.assertRaisesRegex(RuntimeError, "injected failure"):
+                    p.prepare(0, caller_input=object(), split_staging_wait=True)
+                self.assertTrue(p.failed)
+                self.assertEqual(events[-2:], ["drain", "abort"])
+                self.assertNotIn("install-early", events)
+                if failure in ("copy", "record"):
+                    p.session.submit.assert_not_called()
+                    p.send_ready.synchronize.assert_not_called()
 
     def check_graph_admission(self, fixed_order, training):
         p = self.provider()

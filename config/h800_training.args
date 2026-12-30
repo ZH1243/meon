@@ -51,3 +51,5 @@
 --defer-iteration-completion
 --overlap-save-for-backward
 --no-check-router-inputs
+--forward-down-sm-count=120
+--forward-intra-node-combine-ctas=12

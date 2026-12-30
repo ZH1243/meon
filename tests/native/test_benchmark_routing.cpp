@@ -487,7 +487,7 @@ void dispatch_test_gradient(Rank& rank, int gpu, int epoch, const ExpectedForwar
 void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transport, bool prebound,
                              std::atomic<int>& finished_consumers, const std::function<void()>& after_install,
                              const std::function<void()>& before_staging, bool event_forwarding, bool backward,
-                             bool first_reserved, bool delayed, bool save) {
+                             bool first_reserved, bool delayed, bool save, bool retire_before_done) {
     if (delayed) rank.proxy->begin_training_forward(epoch, save);
     std::array<std::vector<int32_t>, nodes> rows;
     std::vector<int32_t> r;
@@ -978,12 +978,21 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
                 std::this_thread::yield();
             }
         }
+        if (retire_before_done) {
+            rank.proxy->wait_return_maps(epoch, 1, 5000);
+            rank.proxy->retire_training_forward_routing(epoch);
+        }
         ++finished_consumers;
         if (backward) {
             expect_error([&] { rank.proxy->prepare_backward_step(epoch); });
             expect_error([&] { rank.proxy->complete_iteration_step(epoch); });
             rank.proxy->complete_forward_step(epoch);
             if (finished_consumers.load() != gpus) throw std::runtime_error("forward_done missed a consumer");
+            if (retire_before_done) {
+                // A fast peer can reuse the exchange before release_forward runs.
+                rank.poison_source_route();
+                rank.poison_expert_records();
+            }
             expect_error([&] { rank.proxy->prepare_routing(epoch + 1); });
             expect_error([&] { rank.proxy->run_backward_payload(epoch); });
             const auto& pub = rank.proxy->router_notification_publication_buffers();
@@ -1036,7 +1045,7 @@ void run_benchmark_iteration(Rank& rank, int gpu, int epoch, bool split_transpor
             }
         }
     }
-    rank.proxy->wait_return_maps(epoch, 1, 5000);
+    if (!retire_before_done) rank.proxy->wait_return_maps(epoch, 1, 5000);
     if (!std::equal(rank.combine_rows.begin(), rank.combine_rows.end(), rank.packed_maps.begin()) ||
         !std::equal(rank.inter_rows.begin(), rank.inter_rows.end(), rank.packed_maps.begin() + rank.combine_rows.size()))
         throw std::runtime_error("async return map disagrees with original-token/compact-row lookup");
@@ -1334,8 +1343,9 @@ void run_local_stack(bool backward, bool fixed_order = false, bool epoch_receive
         for (int epoch = 0; epoch < 6; ++epoch) {
             const auto dest = [epoch, destination](int src) { return destination(epoch, src); };
             proxy.check_benchmark_metadata_ready(epoch);
-            if (!fixed_order && proxy.training_vote(call, op++, epoch, false) != RDMA_PROXY_TRAINING_PROCEED)
+            if (!fixed_order && proxy.training_vote(call, op, epoch, false) != RDMA_PROXY_TRAINING_PROCEED)
                 throw std::runtime_error("single-node forward rejected");
+            ++op;
             if (backward) proxy.begin_training_forward(epoch, true);
             rank.source_offsets = {0, tokens};
             for (int t = 0; t < tokens; ++t) {
@@ -1396,6 +1406,7 @@ void run_local_stack(bool backward, bool fixed_order = false, bool epoch_receive
             if (count != tokens || rank.inter_rows[1] != 1 || rank.combine_rows[dest(gpu)*(tokens+2)+1] != 1)
                 throw std::runtime_error("incorrect local return map");
             proxy.prepare_iteration_step(epoch);
+            expect_error([&] { proxy.retire_training_forward_routing(epoch); });
             expect_error([&] { proxy.complete_iteration_step(epoch, true); });
             proxy.run_iteration_payload(epoch);
             check_rows(epoch, false);
@@ -1407,10 +1418,23 @@ void run_local_stack(bool backward, bool fixed_order = false, bool epoch_receive
                 const auto& pub = proxy.router_notification_publication_buffers();
                 auto* rows = static_cast<int32_t*>(pub.device_pooled_a_idx.ptr);
                 saved.pooled_indices.assign(rows, rows + expected);
+                if (fixed_order) {
+                    expect_error([&] { proxy.retire_training_forward_routing(epoch + 1); });
+                    proxy.retire_training_forward_routing(epoch);
+                    expect_error([&] { proxy.retire_training_forward_routing(epoch); });
+                    expect_error([&] { proxy.release_forward(epoch); });
+                    expect_error([&] { proxy.check_benchmark_metadata_ready(epoch + 1); });
+                    expect_error([&] { (void)proxy.outgoing_token_indices(0); });
+                    expect_error([&] { (void)proxy.router_expert_metadata_for_source(0, 0); });
+                }
                 if (proxy.training_vote(RDMA_PROXY_TRAINING_FINISH_SAVED, 0, epoch, false) != RDMA_PROXY_TRAINING_PROCEED)
                     throw std::runtime_error("local save failed");
+                if (fixed_order) rank.poison_source_route();
                 proxy.release_forward(epoch);
-            } else proxy.complete_iteration_step(epoch, fixed_order);
+            } else {
+                expect_error([&] { proxy.retire_training_forward_routing(epoch); });
+                proxy.complete_iteration_step(epoch, fixed_order);
+            }
             if (!fixed_order) proxy.retire_borrowed_benchmark_routing(epoch);
             expect_error([&] { proxy.retire_borrowed_benchmark_routing(epoch); });
             expect_error([&] { proxy.complete_iteration_step(epoch, true); });
@@ -1532,6 +1556,9 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             // Caller admission also runs after intervening saved backwards.
             for (auto& rank : ranks) rank.proxy->check_benchmark_metadata_ready(epoch);
         }
+        // Exercise early retirement on the second stack, including an unsaved
+        // middle layer. The first stack checks the ordinary retirement order.
+        const bool retire_before_done = delayed && epoch_receivers && epoch >= 3;
         std::atomic<int> finished_consumers{0};
         const bool hold_first_gather = first_reserved && epoch == 0;
         if (hold_first_gather) ranks.back().staging_event.ready.store(false);
@@ -1686,7 +1713,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
             }
             run_benchmark_iteration(ranks[gpu], gpu, epoch, split_transport, prepared && split_transport,
                                     finished_consumers, after_install, before_staging, event_forwarding, backward,
-                                    first_reserved, delayed, !(skip_middle && epoch % 3 == 1));
+                                    first_reserved, delayed, !(skip_middle && epoch % 3 == 1), retire_before_done);
         });
         if (delayed_install.valid()) delayed_install.get();
         if (done_reply.valid()) done_reply.get();
@@ -1720,6 +1747,7 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                         return v == payload_value(epoch, source, token) + (backward && !delayed ? 128 : 0); }))
                     throw std::runtime_error("benchmark handoff forwarded incorrect payload");
             }
+            if (retire_before_done) continue;
             for (int node = 0; node < nodes; ++node) {
                 const auto& rank = ranks[destination_gpu(epoch, source, node, first_reserved)];
                 const auto& table = rank.proxy->router_expert_metadata_for_source(node, source);
@@ -1738,9 +1766,11 @@ void run(bool prepared, bool validate, bool split_transport, bool atomic_ring = 
                     continue;
                 }
                 expect_error([&] { rank.proxy->retire_borrowed_benchmark_routing(epoch - 1); });
-                if (epoch + 1 < forwards)
-                    expect_error([&] { rank.proxy->check_benchmark_metadata_ready(epoch + 1); });
-                rank.proxy->retire_borrowed_benchmark_routing(epoch);
+                if (!retire_before_done) {
+                    if (epoch + 1 < forwards)
+                        expect_error([&] { rank.proxy->check_benchmark_metadata_ready(epoch + 1); });
+                    rank.proxy->retire_borrowed_benchmark_routing(epoch);
+                }
                 expect_error([&] { rank.proxy->cancel_early_up(epoch); });
                 expect_error([&] { rank.proxy->retire_borrowed_benchmark_routing(epoch); });
                 expect_error([&] { (void)rank.proxy->router_expert_metadata_for_source(0, 0); });
@@ -1941,6 +1971,8 @@ int main() {
     run_local_stack(false, /*fixed_order=*/true);
     run_local_stack(false, /*fixed_order=*/true, /*epoch_receivers=*/true);
     run_local_stack(true, /*fixed_order=*/false, /*epoch_receivers=*/true);
+    run_local_stack(true, /*fixed_order=*/true);
+    run_local_stack(true, /*fixed_order=*/true, /*epoch_receivers=*/true);
     for (bool validate : {false, true}) check_split_receive_copy(validate);
     for (bool prepared : {false, true}) run(prepared, true, false);
     run(false, true, true);

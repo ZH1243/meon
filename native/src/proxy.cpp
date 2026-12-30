@@ -857,13 +857,13 @@ void Proxy::retire_borrowed_benchmark_routing(uint64_t iteration) {
     if (!initialized_ || routing_failed_ || !benchmark_expert_lists_borrowed_ ||
         routing_iteration_ != iteration || completed_routing_iterations_.load() <= iteration)
         throw std::runtime_error("retirement requires the completed iteration's active borrowed benchmark routing");
-    retire_benchmark_route_readers();
+    std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+    retire_benchmark_route_readers_locked();
 }
 
-void Proxy::retire_benchmark_route_readers() {
+void Proxy::retire_benchmark_route_readers_locked() {
     // The last forwarding scan may already hold a shared lock. Once it exits,
     // subsequent scans skip this completed generation while the payload is idle.
-    std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
     cuda_buffers_.retire_return_maps();
     cuda_buffers_.retire_borrowed_expert_metadata();
     if (iteration_source_ && iteration_source_->has_borrowed_source_route())
@@ -1486,12 +1486,7 @@ void Proxy::begin_training_forward(uint64_t iteration, bool save) {
     cuda_buffers_.set_save_forward(save);
 }
 
-void Proxy::release_forward(uint64_t iteration) {
-    if (!config_.router_delayed_backward_enabled || routing_iteration_ != iteration ||
-        payload_state_ != PayloadState::ForwardDone)
-        throw std::runtime_error("release requires the completed training forward");
-    if (config_.router_backward_combine_enabled) wait_return_epoch(forward_return_epoch(iteration));
-    std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+void Proxy::save_training_route_locked(uint64_t iteration) {
     if (cuda_buffers_.save_forward()) {
         SavedRoute route;
         route.source = active_routing().snapshot_dispatch_route();
@@ -1499,6 +1494,40 @@ void Proxy::release_forward(uint64_t iteration) {
         route.gather = cuda_buffers_.save_backward_gather(iteration);
         saved_routes_.emplace(iteration, std::move(route));
     }
+}
+
+void Proxy::retire_training_forward_routing(uint64_t iteration) {
+    if (!initialized_ || !config_.router_delayed_backward_enabled || !iteration_prepared_ ||
+        payload_state_ != PayloadState::ReadyForDone || prepared_iteration_ != iteration ||
+        routing_failed_ || !benchmark_expert_lists_borrowed_ || routing_iteration_ != iteration ||
+        completed_routing_iterations_.load() != iteration)
+        throw std::runtime_error("training retirement requires the current borrowed forward before forward_done");
+    try {
+        cuda_buffers_.check_early_up_cancelled();
+        if (config_.router_backward_combine_enabled) wait_return_epoch(forward_return_epoch(iteration));
+        // Once forward_done is visible, a peer may overwrite the exchange even
+        // before our release_forward. Keep only owned data past that point.
+        dynamic_payload_active_.store(false);
+        std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+        save_training_route_locked(iteration);
+        retire_benchmark_route_readers_locked();
+        cuda_buffers_.check_down_metadata_error();
+        training_route_retired_ = true;
+    } catch (...) {
+        payload_state_ = PayloadState::Failed;
+        throw;
+    }
+}
+
+void Proxy::release_forward(uint64_t iteration) {
+    if (!config_.router_delayed_backward_enabled || routing_iteration_ != iteration ||
+        payload_state_ != PayloadState::ForwardDone)
+        throw std::runtime_error("release requires the completed training forward");
+    if (!training_route_retired_ && config_.router_backward_combine_enabled)
+        wait_return_epoch(forward_return_epoch(iteration));
+    std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+    if (!training_route_retired_) save_training_route_locked(iteration);
+    training_route_retired_ = false;
     iteration_prepared_ = false;
     payload_state_ = PayloadState::Pending;
     transport_route_.store(++completed_routing_iterations_);
@@ -1693,7 +1722,8 @@ void Proxy::complete_iteration_step(uint64_t iteration, bool retire_before_done)
             // Stop new forwarding scans and drain current readers before either
             // the peer or local completion marker can authorize an overwrite.
             dynamic_payload_active_.store(false);
-            retire_benchmark_route_readers();
+            std::unique_lock<std::shared_mutex> lock(forwarding_routes_mutex_);
+            retire_benchmark_route_readers_locked();
             cuda_buffers_.check_down_metadata_error();
         }
         synchronize_iteration(config_.router_backward_dispatch_enabled ? backward_epoch(iteration) : forward_epoch(iteration));
@@ -2276,6 +2306,7 @@ void Proxy::shutdown() {
     benchmark_compute_reserved_ = false;
     completed_routing_iterations_ = 0;
     saved_routes_.clear();
+    training_route_retired_ = false;
     transport_route_ = transport_epoch_ = 0;
     selected_backward_epoch_ = UINT64_MAX;
     metadata_reuse_iteration_.reset();

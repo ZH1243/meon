@@ -2652,6 +2652,7 @@ def proxy_iterations(
         down_options.score_returns = delayed_backward
     persistent = training is not None and training.persistent
     fixed_order = getattr(training, "fixed_order", False)
+    fixed_training = delayed_backward and fixed_order
     epoch_receivers = getattr(training, "epoch_receivers", False)
     legacy_statistics = training is not None and training._legacy_statistics
     collect_statistics = training is None or training.statistics_mode != "disabled"
@@ -2811,7 +2812,8 @@ def proxy_iterations(
                 transport = "native_shm" if world_size == 8 else "native_tcp_shm"
                 print("meon training_control=" + (transport if control.native is not None else "gloo"), flush=True)
                 if fixed_order:
-                    print("meon metadata_reuse=iteration_done fixed_order=true", flush=True)
+                    reuse = "forward_done" if delayed_backward else "iteration_done"
+                    print(f"meon metadata_reuse={reuse} fixed_order=true", flush=True)
                 elif getattr(benchmark_metadata, "reuse_after_agreement", False):
                     print("meon metadata_reuse=call_agreement", flush=True)
         if dynamic:
@@ -3339,10 +3341,25 @@ def proxy_iterations(
             if payload.done():
                 payload.result()  # Never save a cancelled combine.
 
+        def release_training_forward(iteration):
+            with control.scope("meon/forward/release_forward"):
+                backward_call("release_forward", iteration)
+            if save and backward.saved_forward_pool is None:
+                # Projection checks have finished. Keep per-call H alive
+                # only through the returned context, not the last launch.
+                grouped_gemm.release_preact()
+
         def finish_iteration(iteration, routing_stats, *, join_after_save=None, captured=None):
             # All send and receive markers and the last GPU reader precede
             # the completion vote, whether this runs inline or on the coordinator.
-            saved = None
+            timing = saved = None
+
+            def finish_readers_before_done():
+                # The next forward can skip admission only if every reader,
+                # including optional checks, finishes before forward_done.
+                nonlocal timing
+                timing = finish_readers(iteration, routing_stats, join_after_save, captured)
+
             if delayed_backward:
                 if captured is not None:
                     # The foreground owns the capture. Both success and a local
@@ -3352,7 +3369,8 @@ def proxy_iterations(
                     save_context = partial(backward.save_forward, kernel_stream, down,
                                            validate=down_options.check_projections) if save else None
                 saved = control.complete_forward(iteration, save_context, partial(backward_call, "complete_forward"),
-                                                 join_after_save=join_after_save)
+                                                 join_after_save=join_after_save,
+                                                 before_done=finish_readers_before_done if fixed_training else None)
             elif complete_iteration is not None and not fixed_order:
                 # Both final-combine schedules have joined their GPU reads.
                 if backward is not None:
@@ -3360,6 +3378,23 @@ def proxy_iterations(
                 else:
                     require_proxy_success(library, complete_iteration(handle, iteration),
                                           f"post-combine iteration_done for iteration {iteration}")
+            if fixed_training:
+                release_training_forward(iteration)
+            else:
+                timing = finish_readers(iteration, routing_stats, join_after_save, captured)
+            if report_timings:
+                pipeline_ms, stats, retired_ns = timing
+                if fixed_training:
+                    # Keep the completion vote in the same pipeline interval
+                    # when it moves after retirement.
+                    pipeline_ms += (time.perf_counter_ns() - retired_ns) / 1e6
+                pipeline_timings.append((iteration, pipeline_ms))
+                if benchmark_metadata is not None:
+                    benchmark_timings.append((iteration, elapsed, stats, up_submitted_ns))
+            return saved
+
+        def finish_readers(iteration, routing_stats, join_after_save, captured):
+            stats = retired_ns = None
             if trace is not None and report_timings:
                 down_traces.append((iteration, trace.read(iteration)))
             if return_exchange is not None and return_exchange.needs_return_counts:
@@ -3438,14 +3473,9 @@ def proxy_iterations(
                 down_timings.append((iteration, down.flops, reset_ms, mapping_ms, down_ms,
                                      elapsed_ms.value + tail_ms))
 
-            if delayed_backward:
-                with control.scope("meon/forward/release_forward"):
-                    backward_call("release_forward", iteration)
-                if save and backward.saved_forward_pool is None:
-                    # Projection checks have finished. Keep per-call H alive
-                    # only through the returned context, not the last launch.
-                    grouped_gemm.release_preact()
-            elif backward is not None:
+            if delayed_backward and not fixed_order:
+                release_training_forward(iteration)
+            elif backward is not None and not delayed_backward:
                 backward_ms, dw2_ms, dw1_ms, dx_gemm_ms, dx_combine_ms = backward.run(
                     iteration, kernel_stream, down, coordinator, backward_call,
                     validate=down_options.check_projections, reset_stream=reset_stream)
@@ -3474,19 +3504,17 @@ def proxy_iterations(
                 # unrelated CUDA work, including on its original stream.
                 if not defer_completion:
                     torch.cuda.synchronize(cuda_device_id)
-                # Fixed order moves iteration_done here, after the optional
-                # checks/replay and native retirement, before any peer can
-                # overwrite this generation's metadata.
-                with control.scope("meon/control/iteration_done") if fixed_order else nullcontext():
+                # Training still votes at forward_done after local retirement.
+                # Forward-only fixed order includes iteration_done in this call.
+                scope = "meon/forward/retire_routing" if delayed_backward else "meon/control/iteration_done"
+                with control.scope(scope) if fixed_order else nullcontext():
                     benchmark_metadata.retire_completed(iteration)
                 if report_timings:
-                    stats["tail_retire_ns"] = time.perf_counter_ns() - retire_started_ns
+                    retired_ns = time.perf_counter_ns()
+                    stats["tail_retire_ns"] = retired_ns - retire_started_ns
                     pipeline_ms += stats["tail_retire_ns"] / 1e6
             if report_timings:
-                pipeline_timings.append((iteration, pipeline_ms))
-                if benchmark_metadata is not None:
-                    benchmark_timings.append((iteration, elapsed, stats, up_submitted_ns))
-            return saved
+                return pipeline_ms, stats, retired_ns
 
         def finish_deferred(operation, generation, join, complete, combine, cancelled):
             # The generator holds the runners, maps and event records stable

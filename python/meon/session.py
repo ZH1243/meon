@@ -377,8 +377,8 @@ class Proxy:
                 self._control.resolve_backward(phase[1], True)
                 return result
             with staging or nullcontext():
-                if self.fixed_order and phase != "close":
-                    # Setup or the previous iteration_done covered every rank.
+                if self.fixed_order and phase[0] == "forward":
+                    # Setup or the preceding completion covered every rank.
                     # Exiting this context still drains the caller's writes.
                     # Without a vote, even a local validation error is terminal.
                     return prepare()
@@ -554,8 +554,8 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     Set enable_backward=False on every rank to reserve and warm only the forward path.
     Set backward_down_act_pingpong=True to enable Hopper warpgroup ping-pong for
     the down-projection activation gradient. This halves its N tile if needed.
-    With enable_backward=False, fixed_order=True skips per-forward votes. All
-    ranks must issue the same valid forwards and close at the same boundary.
+    fixed_order=True skips per-forward votes. All ranks must issue the same
+    valid calls with matching save flags and IDs and close at the same boundary.
     epoch_receivers=True skips payload start handshakes and backward votes.
     All ranks must use the same valid call order and saved context IDs.
     Forward metadata admission still follows the fixed_order setting.

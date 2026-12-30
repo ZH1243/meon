@@ -347,6 +347,8 @@ int main(int argc, char** argv) {
         rdma_proxy_retire_borrowed_benchmark_routing(nullptr, 0) == 0 ||
         rdma_proxy_complete_iteration_with_retirement(nullptr, 0) == 0 ||
         rdma_proxy_complete_iteration_with_retirement(handle, 0) == 0 ||
+        rdma_proxy_retire_training_forward_routing(nullptr, 0) == 0 ||
+        rdma_proxy_retire_training_forward_routing(handle, 0) == 0 ||
         rdma_proxy_retire_borrowed_benchmark_routing(handle, 0) == 0) {
         std::cerr << "invalid benchmark metadata query, install or retirement accepted\n";
         return 1;

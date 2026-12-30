@@ -99,6 +99,8 @@ def main():
                         help="sleep on the host before forwards 2 and 3 of each step (default 0 ms)")
     parser.add_argument("--no-backward-barrier", dest="backward_barrier", action="store_false",
                         help="skip the example's per-backward dist.barrier() on all ranks")
+    parser.add_argument("--fixed-order", action="store_true",
+                        help="skip internal forward votes for an identical training schedule on all ranks")
     parser.add_argument("--epoch-receivers", action="store_true",
                         help="skip payload start handshakes and backward votes for an identical schedule on all ranks")
     parser.add_argument("--check", action="store_true",
@@ -126,10 +128,11 @@ def main():
             worker_options,
             caller_allocated_outputs=True,
             persistent=True,
+            fixed_order=options.fixed_order,
             epoch_receivers=options.epoch_receivers,
             statistics_mode="disabled",
         ) as ep:
-            if options.epoch_receivers:
+            if options.fixed_order or options.epoch_receivers:
                 agree_fixed_schedule(options)
             parameters = make_parameters(ep, options.check)
             buffers = allocate_buffers(ep, options.check)

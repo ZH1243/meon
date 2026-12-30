@@ -370,7 +370,11 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 return True
 
             def retire_completed(self, epoch):
-                if self.fixed_order:
+                if self.fixed_order and backward:
+                    if on_phase:
+                        on_phase("retire-training", epoch)
+                    events.append(("retire-training", epoch))
+                elif self.fixed_order:
                     if iteration_done:
                         iteration_done(epoch)
                     events.append(("retire-and-complete", epoch))
@@ -577,7 +581,7 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
             if (defer_completion and not worker_check
                     and name in ("meon/control/save_status", "meon/control/forward_done", "meon/control/iteration_done",
                                  "meon/control/deferred_forward", "meon/control/deferred_backward",
-                                 "meon/forward/release_forward")):
+                                 "meon/forward/retire_routing", "meon/forward/release_forward")):
                 test.assertIsNot(threading.current_thread(), main_thread)
             elif name == "meon/backward/bind_activation":
                 test.assertIsNot(threading.current_thread(), main_thread)
@@ -1754,6 +1758,116 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                 _, report = self.run_forward_session(scenario, backward=True, native=native, trace_up_launch=True,
                                                      on_phase=on_phase)
                 self.assertIn("meon backward_start=call_agreement", report)
+
+    def test_fixed_training_retires_before_done_and_only_skips_forward_votes(self):
+        for native, defer, epochs in itertools.product((False, True), repeat=3):
+            def scenario(ep, forward, events):
+                with patch.object(ep._control, "call_votes", wraps=ep._control.call_votes) as votes:
+                    layers = [forward(i) for i in range(3)]
+                    votes.assert_not_called()
+                    for i in (2, 1, 0):
+                        ep.backward_pass(*layers[i])
+                    expected = [] if epochs else [(("backward", i), 5 - i, None) for i in (2, 1, 0)]
+                    self.assertEqual([c.args for c in votes.call_args_list], expected)
+                    ep.close()
+                    votes.assert_called_with("close", 6, None)
+
+            with self.subTest(native=native, defer=defer, epoch_receivers=epochs):
+                events, report = self.run_forward_session(
+                    scenario, backward=True, native=native, defer=defer, persistent=True, fixed_order=True,
+                    epoch_receivers=epochs, trace_up_launch=True, overlap_save=True, statistics_mode="bounded")
+                self.assertIn("meon metadata_reuse=forward_done fixed_order=true", report)
+                self.assertIn("pipeline iteration 2:", report)
+                self.assertFalse(any(e[0] == "retire-and-complete" for e in events))
+                self.assertEqual([e[1] for e in events if e[0] == "iteration-done"], [2, 1, 0])
+                for i in range(3):
+                    order = [("check-reuse", i), ("stage", i), ("exchange-submitted", i),
+                             ("save", i), ("retire-training", i),
+                             ("saved-forward-done" if native else "forward-done", i), ("release-forward", i),
+                             ("check-reuse", i + 1) if i < 2 else ("prepare-receivers", 2, 3)]
+                    self.assertEqual(sorted(order, key=events.index), order)
+                    self.assertLess(events.index(("inter-finish", i)), events.index(("retire-training", i)))
+
+    def test_fixed_training_retains_readers_across_unsaved_forward_and_backward(self):
+        def scenario(ep, forward, events):
+            output, ctx = forward(0)
+            self.assertIsNone(forward(1, save_for_backward=False)[1])
+            ep.backward_pass(output, ctx)
+            self.assertIsNone(forward(2, save_for_backward=False)[1])
+            self.assertIsNone(ep._engine)
+
+        events, _ = self.run_forward_session(scenario, backward=True, fixed_order=True, epoch_receivers=True,
+                                             world_size=8, worker_check="check_intra_node_combine")
+        self.assertFalse(any(e[0] == "call-vote" for e in events))
+        order = [("save", 0), ("intra-node-done", 0), ("retire-training", 0), ("saved-forward-done", 0),
+                 ("release-forward", 0), ("intra-node-done", 1), ("retire-training", 1), ("forward-done", 1),
+                 ("release-forward", 1), ("prepare-receivers", 0, 2), ("iteration-done", 0),
+                 ("check-reuse", 2), ("retire-training", 2), ("forward-done", 2), ("release-forward", 2),
+                 ("finish",)]
+        self.assertEqual(sorted(order, key=events.index), order)
+
+    def test_fixed_training_waits_for_projection_readers_before_forward_done(self):
+        def scenario(ep, forward, events):
+            forward(0)
+            ep.close()
+
+        events, _ = self.run_forward_session(scenario, backward=True, fixed_order=True,
+                                             persistent=True, worker_check="check_projections")
+        order = [("save", 0), ("check-projections", 0), ("projections-checked-0",),
+                 ("retire-training", 0), ("saved-forward-done", 0), ("release-forward", 0)]
+        self.assertEqual(sorted(order, key=events.index), order)
+
+    def test_fixed_training_retirement_failure_blocks_reuse(self):
+        def fail(name, epoch):
+            if name == "retire-training":
+                raise RuntimeError("route retirement failed")
+
+        def scenario(ep, forward, events):
+            forward(0)
+            with self.assertRaisesRegex(RuntimeError, "route retirement failed"):
+                forward(1)
+            self.assertIsNone(ep._engine)
+            self.assertNotIn(("release-forward", 0), events)
+            self.assertNotIn(("stage", 1), events)
+            self.assertNotIn(("exchange-submitted", 1), events)
+            self.assertIn(("close", False), events)
+
+        for native in (True, False):
+            with self.subTest(native=native):
+                self.run_forward_session(scenario, backward=True, fixed_order=True, epoch_receivers=True,
+                                         native=native, persistent=True, on_phase=fail)
+
+    @unittest.skipUnless(os.environ.get("WORLD_SIZE") == "2", "requires two torchrun ranks")
+    def test_fixed_training_save_failure_across_gloo(self):
+        import torch.distributed as dist
+
+        dist.init_process_group("gloo")
+        self.addCleanup(dist.destroy_process_group)
+        rank = dist.get_rank()
+
+        def votes(status):
+            statuses = [None] * dist.get_world_size()
+            dist.all_gather_object(statuses, status)
+            return statuses
+
+        def fail(name, epoch):
+            if rank == 1 and name == "save" and epoch == 1:
+                raise RuntimeError("injected save failure")
+
+        def scenario(ep, forward, events):
+            ep._metadata._all, ep._metadata.rank = votes, rank
+            with patch.object(ep._control, "call_votes", side_effect=AssertionError("unexpected admission")):
+                forward(0)
+                with self.assertRaisesRegex(RuntimeError, "rank 1: RuntimeError: injected save failure"):
+                    forward(1)
+                    forward(2)  # The other rank sees deferred failure at the join.
+            self.assertIn(("release-forward", 0), events)
+            self.assertNotIn(("release-forward", 1), events)
+            self.assertNotIn(("exchange-submitted", 2), events)
+            self.assertIsNone(ep._engine)
+
+        self.run_forward_session(scenario, backward=True, fixed_order=True, epoch_receivers=True,
+                                 native=False, persistent=True, on_phase=fail)
 
     def test_epoch_receivers_skip_only_backward_votes_and_join_current_staging(self):
         def scenario(ep, forward, events):

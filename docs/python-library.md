@@ -218,12 +218,18 @@ The single keyword overrides the H800 profile's benchmark backward setting. It s
 
 ### Fixed-order forwards
 
-Use `initialize_proxy(enable_backward=False, fixed_order=True, ...)` when every rank will issue the same sequence of valid forwards and close at the same boundary. Finite and persistent sessions both support this option. The selected experts, scores, tokens and local workloads can still change every call. The default is `fixed_order=False`.
+Use `initialize_proxy(fixed_order=True, ...)` or pass `--fixed-order` to `run_meon4.py` or `run_forward4.py` on **all ranks**. This skips the internal forward `call_agreement` vote in both training and forward-only sessions. All ranks must issue the same valid calls, use the same save flags and backward context IDs, and close together. Tokens, scores, selected experts and local workloads can change every call. The default is `fixed_order=False`.
 
-Rebuild `rdma_cpu_proxy_shared` and update Python on all hosts. Setup rejects mixed modes, backward-enabled sessions, `--no-benchmark-peer-reuse` and workers without the required native support. Rank 0 prints `meon metadata_reuse=iteration_done fixed_order=true` on the fixed-order path.
+Rebuild `rdma_cpu_proxy_shared` and update Python on all hosts. Setup rejects mixed modes, `--no-benchmark-peer-reuse` and workers without the required native support.
 
-- **Startup and reuse.** Setup authorizes the first forward. Each rank finishes the previous route's readers and retires the route before signaling `iteration_done`. The next forward joins any pending completion, checks local readiness, stages inputs and waits for its CUDA event. No forward vote, separate reuse exchange or graph launch barrier is needed. [Ordering](architecture.md#processes-storage-and-setup)
-- **Errors and close.** Each rank still checks its own arguments. A failed call ends the local session. Other ranks may have started exchanging metadata and can fail or time out. Stop the whole job on failure. Use the default mode when you need collective validation, retries or coordinated early exit with different requests. Explicit close remains collective and drains the last forward.
+| Session | When metadata becomes reusable | Rank 0 startup message |
+| --- | --- | --- |
+| Training | After the existing `forward_done` vote or barrier, including unsaved forwards | `meon metadata_reuse=forward_done fixed_order=true` |
+| Forward-only | After `iteration_done` | `meon metadata_reuse=iteration_done fixed_order=true` |
+
+- **Startup and reuse.** Setup authorizes the first forward. Each rank retires the previous route before signaling completion. For saved forwards this includes copying the route needed by backward. The next forward joins any pending completion, checks local readiness, stages inputs and waits for its CUDA event. No forward vote, separate reuse exchange or graph launch barrier is needed. [Ordering](architecture.md#processes-storage-and-setup)
+- **Training.** `--fixed-order` alone keeps backward admission and the forward payload start handshake. Add [`--epoch-receivers`](#epoch-receivers) to skip those too. The training example keeps its per-layer barriers. [Two-node checks and profiling](#compare-on-two-h800-nodes)
+- **Errors and close.** Each rank still checks its own arguments. A failed forward ends the local session. Other ranks may have started exchanging metadata and can fail or time out. Stop the whole job on failure. Use the default mode when you need collective validation, retries or coordinated early exit with different requests. Explicit close remains collective and drains the last operation.
 - **Example.** `run_forward4.py --fixed-order` also removes the example's per-layer `dist.barrier()`. Use the same `--check` setting on all ranks to select the default process group. The example compares step counts, check mode and timing mode once at startup. Timing runs retain one initial barrier. Dense checks still run their own collectives.
 
 After [installation](#install-on-both-hosts), set `NODE_RANK` to 0 or 1 and use the existing fabric and rendezvous exports. Run these commands on both Hopper hosts in the same order.
@@ -264,7 +270,8 @@ With deferral enabled, each intermediate call returns ready tensors. The local `
 | Saved training forward | Local clear and `save_for_backward` complete. Returns `(output, ctx)`. | Finish transport, vote on capture at `forward_done`, release the forward and retire borrowed metadata. |
 | Unsaved training forward | Local clear completes. Returns `(output, None)`. | Finish transport, enter `forward_done` and release the route. |
 | Forward with `enable_backward=False` | Local clear completes. Returns `(output, None)`. | Finish transport, enter `iteration_done` and retire the route. |
-| Forward with `fixed_order=True` | Local clear completes. Returns `(output, None)`. | Finish transport, retire the route and enter `iteration_done`. |
+| Forward-only with `fixed_order=True` | Local clear completes. Returns `(output, None)`. | Finish transport, retire the route and enter `iteration_done`. |
+| Training with `fixed_order=True` | Same as the corresponding saved or unsaved training forward. | Finish transport, preserve any saved route, retire shared metadata, join `forward_done` and release the forward. |
 | Backward | Local clear completes. Returns `dX`, `dW1`, `dW2` and `dScores`. | Finish reverse transport, enter `iteration_done` and retire the selected route. |
 
 The next forward, backward or `close()` joins the previous pass **before** staging inputs, validating a context or voting on the call. A backward consumes its context immediately. Its storage remains reserved until the join. For finite sessions, automatic shutdown drains the final operation once all budgeted forwards and outstanding backwards have finished. The last saved forward can therefore still return early. Use the context manager or `close()` if you stop early.
@@ -445,7 +452,7 @@ Use this mode only when every rank will execute the same valid calls, choose the
 | Synchronization | With epoch receivers |
 | --- | --- |
 | Forward payload `iteration_start` | Skipped, including the separate early RDMA and subsequent local start waits |
-| Forward metadata vote | Retained unless using the forward-only `--fixed-order` option |
+| Forward metadata vote | Retained unless using `--fixed-order` |
 | Backward `call_agreement` / `backward_start` | Skipped after local staging and receiver preparation |
 | Backward dispatch completion | Waits for local sends and all source phases at the receiver. Skips the additional wait for peer CPU coordinators |
 | `forward_done`, `iteration_done`, NVLink batch synchronization and close | Retained |
@@ -462,6 +469,7 @@ cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_sh
 launch=(torchrun --nnodes=2 --nproc_per_node=8 --node_rank="$NODE_RANK"
         --master_addr="$MASTER_ADDR" --master_port="${MASTER_PORT:-29500}")
 "${launch[@]}" examples/run_meon4.py --epoch-receivers --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+"${launch[@]}" examples/run_meon4.py --fixed-order --epoch-receivers --backward-down-act-pingpong --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
 "${launch[@]}" examples/run_forward4.py --fixed-order --epoch-receivers --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
 for mode in baseline epochs; do
     args=()
@@ -474,6 +482,19 @@ done
 ```
 
 Expect `meon forward_start=epoch_receivers` and, for training, `meon backward_start=epoch_receivers`. In the training trace verify each backward contains staging, receiver preparation, binding, the local staging wait, submission and launch, with no `meon/control/call_agreement` inside the backward. Compare steady `meon/forward_pass` and `meon/backward_pass` durations separately from the external barriers. Measure gather end to first GEMM and first outgoing NVLink copy, and check `join_pending` for work carried over from the previous pass. A kernel can start polling before any rows arrive.
+
+To measure the training forward vote separately, keep epoch receivers and the backward kernel fixed. Use the same `launch` array on both hosts.
+
+```bash
+for mode in voted fixed; do
+    args=(--forward-sleep-ms=2.0 --trace-up-launch --epoch-receivers --backward-down-act-pingpong)
+    if [[ "$mode" == fixed ]]; then args+=(--fixed-order); fi
+    nsys profile --trace=cuda,nvtx --sample=none -o "meon4-training-${mode}-node${NODE_RANK}" \
+        "${launch[@]}" examples/run_meon4.py "${args[@]}"
+done
+```
+
+Expect three forward `meon/control/call_agreement` ranges per step in the voted run and zero in the fixed run. Both runs retain `meon/control/forward_done` for each layer. In the fixed run, `meon/forward/retire_routing` precedes it, possibly on the deferred coordinator. The close vote can appear after the loop. Compare whole-step time and `join_pending` as well as forward latency.
 
 To isolate the change to backward completion, compare the previous and rebuilt libraries with `--epoch-receivers` enabled in both runs. For each rank measure the time from the end of the activation-gradient GEMM to the start of `meon/backward/score_grad`. Compare the slowest rank and full backward duration too. A late coordinator still has to finish its own work and can delay the first return group.
 
@@ -1251,6 +1272,26 @@ OMP_NUM_THREADS=1 QUACK_ROOT="$PWD/../quack_for_communication_overlap" MEON_TEST
 ```
 
 Hopper execution remains outstanding. Run `PYTHONPATH=tests/python python -m unittest -v test_backward_activation.HopperBackwardTests` with `QUACK_ROOT` exported, then the [two-node H800 checks](#ping-pong-for-the-down-projection-activation-gradient). The GPU regression caps the ping-pong launch at four SMs to exercise repeated warpgroup handoffs and checks the partials for each N tile.
+
+### Fixed-order training checks on the Mac
+
+On an Apple M1 Max running macOS 15.6.1 arm64 with Python 3.9.12 and CPU PyTorch 1.13.1, the Debug build disabled CUDA and verbs. The native suite passed 50 tests with eight CUDA skips. Python discovery passed 372 with 25 skips. The exchange host suite passed 11 and the shared metadata suite passed five. Separate Gloo runs verified mixed-mode rejection across eight ranks and a save failure on one of two ranks.
+
+The native mocks overwrite the borrowed records after `forward_done` and before `release_forward`, then check the saved route during backward. The Python tests cover saved and unsaved calls, deferred completion, and independent selection of forward and backward votes. GPU numerics and performance still need the [two-node H800 check and paired traces](#compare-on-two-h800-nodes).
+
+```bash
+cmake -S . -B build/mock -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/mock -j4
+ctest --test-dir build/mock --output-on-failure
+cmake -S benchmarks/router_metadata_exchange2 -B build/rme2-host -DRME2_HOST_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/rme2-host -j4
+ctest --test-dir build/rme2-host --output-on-failure
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+OMP_NUM_THREADS=1 /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s metadata -p test_metadata_cute.py -q
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 torchrun --nnodes=1 --nproc_per_node=8 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_benchmark_metadata_backend.ProviderTests.test_mode_disagreement_across_same_index_pairs_on_gloo
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_benchmark_routing_worker.BenchmarkRoutingWorkerTests.test_fixed_training_save_failure_across_gloo
+git diff --check
+```
 
 ### Fixed-order checks on the Mac
 

@@ -478,11 +478,12 @@ RDMA_PROXY_C_API int rdma_proxy_exchange_benchmark_metadata_reuse(RdmaProxyHandl
  * staging or graph work. Retire the route after its last forward, backward
  * and external readers complete, before any rank can reuse its storage. */
 RDMA_PROXY_C_API int rdma_proxy_exchange_benchmark_metadata_ready(RdmaProxyHandle* handle, uint64_t iteration);
-/* Local, read-only readiness check for callers using collective call agreement.
- * After retiring this rank's previous readers, include any failure in the
- * all-rank vote for this forward. Only unanimous success for the same iteration
- * permits submission without the peer marker and local graph launch barrier.
- * A rejected vote consumes no iteration. Agree on this protocol before capture. */
+/* Local, read-only readiness check after retiring this rank's previous readers.
+ * With collective admission include any failure in the all-rank forward vote.
+ * Only unanimous success permits submission without the peer marker or local
+ * launch barrier. A rejected vote consumes no iteration. Fixed-order callers
+ * instead rely on setup or retirement before the previous completion and must
+ * abort on local failure. Agree on the protocol before graph capture. */
 RDMA_PROXY_C_API int rdma_proxy_check_benchmark_metadata_ready(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_get_routing_extents(
     RdmaProxyHandle* handle, uint64_t* indices_per_source, uint64_t* table_rows);
@@ -570,7 +571,7 @@ RDMA_PROXY_C_API int rdma_proxy_complete_forward(RdmaProxyHandle* handle, uint64
  * Use FORWARD and CLOSE for call admission, then complete_iteration after forward GPU consumers.
  * Saved-forward and backward requests in this mode are reported through DIAGNOSE.
  * Enter one vote per attempted API call, including rejected calls and close,
- * except for scheduled backwards with epoch receivers enabled below.
+ * except for fixed-order forwards and scheduled backwards with epoch receivers.
  * operation counts accepted API calls. generation names the forward or saved
  * context. FINISH_SAVED joins forward_done after the last CUDA reader, even
  * when saving failed; it uses the native transport epoch instead of operation.
@@ -604,6 +605,13 @@ RDMA_PROXY_C_API int rdma_proxy_training_vote(RdmaProxyHandle* handle, uint32_t 
  * the same forward number, then use that number for every backward phase through
  * complete_iteration. Each dispatch and return uses a fresh transport epoch. */
 RDMA_PROXY_C_API int rdma_proxy_begin_training_forward(RdmaProxyHandle* handle, uint64_t iteration, int32_t save);
+/* Optional fixed-order delayed training. All ranks must agree at setup on
+ * the same valid calls, save flags and IDs. After run_iteration_payload and
+ * all external readers (including capture), call once before FINISH_SAVED
+ * or complete_forward. Locally preserves the backward route if requested
+ * and retires borrowed exchange storage. Still join forward_done and call
+ * release_forward before the next operation. A failure requires teardown. */
+RDMA_PROXY_C_API int rdma_proxy_retire_training_forward_routing(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_release_forward(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_activate_saved_forward(RdmaProxyHandle* handle, uint64_t iteration);
 RDMA_PROXY_C_API int rdma_proxy_prepare_backward(RdmaProxyHandle* handle, uint64_t iteration, uint64_t* table_rows);

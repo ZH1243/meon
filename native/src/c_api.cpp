@@ -761,7 +761,8 @@ extern "C" int rdma_proxy_get_num_iterations(
     return 0;
 }
 
-enum class IterationAction { Run, RunPayload, ForwardDone, BeginSaved, BeginUnsaved, ReleaseForward, ActivateSaved,
+enum class IterationAction { Run, RunPayload, ForwardDone, BeginSaved, BeginUnsaved, RetireTrainingRoute,
+                             ReleaseForward, ActivateSaved,
                              PrepareReceivers, AcceptReceivers, RejectReceivers, PrepareBackward, RunBackward,
                              StartBackwardReturns, FinishBackwardReturns, Complete, CompleteWithRetirement };
 
@@ -805,6 +806,10 @@ static int execute_iteration(RdmaProxyHandle* handle, uint64_t iteration, Iterat
         }
         if (action == IterationAction::BeginSaved || action == IterationAction::BeginUnsaved) {
             handle->proxy.begin_training_forward(iteration, action == IterationAction::BeginSaved);
+            return 0;
+        }
+        if (action == IterationAction::RetireTrainingRoute) {
+            handle->proxy.retire_training_forward_routing(iteration);
             return 0;
         }
         if (action == IterationAction::ReleaseForward) {
@@ -904,6 +909,10 @@ extern "C" int rdma_proxy_begin_training_forward(RdmaProxyHandle* handle, uint64
     }
     return execute_iteration(handle, iteration, save ? IterationAction::BeginSaved : IterationAction::BeginUnsaved);
 }
+extern "C" int rdma_proxy_retire_training_forward_routing(RdmaProxyHandle* handle, uint64_t iteration) {
+    return execute_iteration(handle, iteration, IterationAction::RetireTrainingRoute);
+}
+
 extern "C" int rdma_proxy_release_forward(RdmaProxyHandle* handle, uint64_t iteration) {
     return execute_iteration(handle, iteration, IterationAction::ReleaseForward);
 }

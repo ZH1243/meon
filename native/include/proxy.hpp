@@ -75,6 +75,7 @@ public:
     void enable_epoch_receivers();
     int32_t training_vote(uint32_t call, uint64_t operation, uint64_t generation, bool failed);
     void begin_training_forward(uint64_t iteration, bool save);
+    void retire_training_forward_routing(uint64_t iteration);
     void release_forward(uint64_t iteration);
     void activate_saved_forward(uint64_t iteration);
     bool selected_backward(uint64_t iteration) const;
@@ -444,6 +445,8 @@ private:
         CudaBuffers::SavedGather gather;
     };
     std::map<uint64_t, SavedRoute> saved_routes_;
+    bool training_route_retired_{false};
+    void save_training_route_locked(uint64_t iteration);
     std::atomic<uint64_t> transport_epoch_{0}, transport_route_{0};
     std::atomic<uint64_t> selected_backward_epoch_{UINT64_MAX};
     void dispatch_completion(int node, int gpu, uint64_t epoch, std::size_t start, std::size_t count,
@@ -484,7 +487,7 @@ private:
     bool uses_borrowed_local_forwarding_masks() const;
     TokenMaskView local_forwarding_masks() const;
     bool routing_install_required(uint64_t iteration) const;
-    void retire_benchmark_route_readers();
+    void retire_benchmark_route_readers_locked();
     enum class BenchmarkBorrow { None, ExpertLists, RouteViews };
     void install_benchmark_routing_impl(uint64_t iteration, const RdmaProxyBenchmarkRouting& routing,
                                        BenchmarkBorrow borrow, const RdmaProxyBenchmarkHostRoute* host_route,

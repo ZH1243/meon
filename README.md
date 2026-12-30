@@ -12,9 +12,9 @@ Training frameworks can pass `caller_allocated_outputs=True` to `initialize_prox
 
 If the step count is unknown, open a [persistent session](docs/python-library.md#persistent-sessions) with `initialize_proxy(persistent=True)`. Close it collectively after the optimizer finishes submitting work. Internal statistics default to disabled. A rolling window and full history are optional. [Forward v4](examples/run_forward4.py) · [Training v4](examples/run_meon4.py) · [Compare v3 and v4 on H800](docs/python-library.md#compare-persistent-and-finite-sessions-on-h800)
 
-For a forward-only benchmark with identical calls on every rank, add `--fixed-order` to `examples/run_forward4.py`. Meon retires routing metadata before the previous completion barrier and skips the next forward vote. [Requirements and two-node checks](docs/python-library.md#fixed-order-forwards)
+For an identical schedule on every rank, add `--fixed-order` to `examples/run_meon4.py` or `examples/run_forward4.py`. Meon retires shared routing metadata before each forward completes and skips the next forward vote. Training keeps a private copy of each saved route for backward. [Requirements and two-node checks](docs/python-library.md#fixed-order-forwards)
 
-For a fixed schedule on H800, `examples/run_meon4.py --epoch-receivers` prepares the next receive counters ahead of time. It skips the backward call vote and the forward payload start handshake. The example keeps its per-layer barriers. `examples/run_forward4.py` also accepts this option. [Requirements and profiling](docs/python-library.md#epoch-receivers)
+Both examples also accept `--epoch-receivers` on H800. This prepares receive counters ahead of time and skips the backward call vote and forward payload start handshake. Combine both flags to skip internal start votes in both directions. The training example keeps its per-layer barriers. [Requirements and profiling](docs/python-library.md#epoch-receivers)
 
 ## First run on a Mac or Linux CPU
 

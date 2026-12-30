@@ -164,6 +164,7 @@ class BenchmarkMetadataBackend:
     caller_inputs = False
     reuse_after_agreement = False
     fixed_order = False
+    fixed_order_training = False
     epoch_receivers = False
     score_slots = False
     has_score_slot_views = False
@@ -318,8 +319,9 @@ class BenchmarkMetadataBackend:
             # Incompatible shutdown policies must fail before native setup.
             mode = ("persistent", mode)
         if mode is not None and fixed_order:
-            # Keep the ordinary setup vote compatible with older workers.
-            mode = ("fixed_order", mode)
+            # Older workers reject fixed-order training. Make mixed versions
+            # disagree here, before any rank can enter native initialization.
+            mode = ("fixed_order_training" if enabled else "fixed_order", mode)
         if not isinstance(epoch_receivers, bool):
             mode = None
         elif mode is not None and epoch_receivers:
@@ -330,10 +332,9 @@ class BenchmarkMetadataBackend:
         if len(set(modes)) != 1:
             raise ValueError(f"all ranks must agree on enable_backward, num_experts and top_k, "
                              f"persistent, fixed_order and epoch_receivers, got {modes}")
-        if fixed_order and enabled:
-            raise ValueError("fixed_order requires enable_backward=False on every rank")
         self.score_slots = enabled
         self.fixed_order = fixed_order
+        self.fixed_order_training = fixed_order and enabled
         self.epoch_receivers = epoch_receivers
 
     def connect(self, peer_reuse):
@@ -462,19 +463,21 @@ class BenchmarkMetadataBackend:
         if (level == 4 and self.caller_inputs and peer_reuse
                 and getattr(self.library, "rdma_proxy_check_benchmark_metadata_ready", None) is not None):
             level = 5
-        # Fixed order needs the same barrier-free graph, plus a completion
-        # primitive that retires every reader before publishing iteration_done.
-        if (level == 5 and self.fixed_order
-                and getattr(self.library, "rdma_proxy_complete_iteration_with_retirement", None) is not None):
-            level = 6
+        # Training snapshots the saved route before forward_done. Forward-only
+        # sessions retire and enter iteration_done in one native call.
+        if level == 5 and self.fixed_order:
+            symbol = ("rdma_proxy_retire_training_forward_routing" if self.fixed_order_training
+                      else "rdma_proxy_complete_iteration_with_retirement")
+            self._retire_fixed_order = getattr(self.library, symbol, None)
+            if self._retire_fixed_order is not None:
+                level = 6
         shared_level = min(self._all(level))
         if self.fixed_order:
             if shared_level < 6:
                 raise RuntimeError("fixed_order requires --benchmark-peer-reuse and a rebuilt native "
-                                   "library with retirement before iteration_done on every rank")
-            self._complete_with_retirement = self.library.rdma_proxy_complete_iteration_with_retirement
-            self._complete_with_retirement.argtypes = [C.c_void_p, C.c_uint64]
-            self._complete_with_retirement.restype = C.c_int
+                                   "library with retirement before completion on every rank")
+            self._retire_fixed_order.argtypes = [C.c_void_p, C.c_uint64]
+            self._retire_fixed_order.restype = C.c_int
         if not shared_level:
             return False
         self.first_compute_supported = shared_level >= 3
@@ -597,8 +600,7 @@ class BenchmarkMetadataBackend:
             raise RuntimeError("benchmark retirement requires this iteration's live route")
         try:
             if self.fixed_order:
-                self._check(self._complete_with_retirement(self.handle, iteration),
-                            "retiring benchmark routing and completing iteration_done")
+                self._check(self._retire_fixed_order(self.handle, iteration), "retiring fixed-order benchmark routing")
             else:
                 self._check(self.retire_routing(self.handle, iteration), "retiring the completed benchmark routing")
             self._pending_retirement = None
@@ -756,10 +758,12 @@ class BenchmarkMetadataBackend:
                 reuse_start = time.perf_counter_ns() if self.collect_statistics else 0
             if self.reuse_after_agreement:
                 # In fixed order the startup collective covers route zero.
-                # Successive routes rely on the previous completion barrier.
+                # Every later exchange follows the prior forward's retirement,
+                # even when one or more backwards intervened.
                 reuse_barrier = "call_agreement"
                 if self.fixed_order:
-                    reuse_barrier = "iteration_done" if iteration else "setup"
+                    completion = "forward_done" if self.fixed_order_training else "iteration_done"
+                    reuse_barrier = completion if iteration else "setup"
                 exchange_start = reuse_start
             else:
                 if (self.uniform_iterations or iteration > 0) and self.exchange_metadata_reuse is not None:

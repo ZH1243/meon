@@ -481,7 +481,8 @@ class CallerExampleTests(unittest.TestCase):
 
         for example, fixed, epochs in ((run_forward4, False, False), (run_forward4, True, False),
                                        (run_forward4, True, True), (run_forward4, False, True),
-                                       (run_meon4, False, False), (run_meon4, False, True)):
+                                       (run_meon4, False, False), (run_meon4, False, True),
+                                       (run_meon4, True, False), (run_meon4, True, True)):
             with self.subTest(example=example.__name__, fixed=fixed, epochs=epochs), ExitStack() as stack:
                 now = 0
                 closed = False
@@ -542,13 +543,13 @@ class CallerExampleTests(unittest.TestCase):
                 example.main()
                 init.assert_called_once_with("gloo")
                 destroy.assert_called_once_with()
-                # Fixed order retains the initial timing barrier only.
+                # Training keeps its per-layer barriers even with fixed order.
                 self.assertEqual(vote.call_count, int(fixed or epochs))
                 self.assertIs(initialize.call_args.kwargs["epoch_receivers"], epochs)
+                self.assertIs(initialize.call_args.kwargs["fixed_order"], fixed)
                 passes = 3 if example is run_forward4 else 6
-                self.assertEqual(waits.call_count, 1 if fixed else 1 + passes)
+                self.assertEqual(waits.call_count, 1 if fixed and example is run_forward4 else 1 + passes)
                 if example is run_forward4:
-                    self.assertIs(initialize.call_args.kwargs["fixed_order"], fixed)
                     elapsed = 13 if fixed else 19
                     timing = f"meon_forward_timing rank=1 end_to_end_ms={elapsed:.4f} return_ms=1.0000,1.0000,1.0000"
                 else:
@@ -682,7 +683,7 @@ class CallerExampleTests(unittest.TestCase):
                                  else dict(num_forward_calls=6))
                     if example in (run_forward3, run_forward4):
                         init_args["enable_backward"] = False
-                    if example is run_forward4:
+                    if example in (run_forward4, run_meon4):
                         init_args["fixed_order"] = False
                     initialize.assert_called_once_with(worker_args, caller_allocated_outputs=True, **init_args)
                     ep.__exit__.assert_called_once_with(None, None, None)

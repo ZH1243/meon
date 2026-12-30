@@ -51,23 +51,27 @@ class ProviderTests(unittest.TestCase):
                 p.agree_backward_mode(True, persistent=persistent)
             p._all.assert_called_once()
 
-    def test_fixed_order_is_unanimous_forward_only_and_opt_in(self):
-        for persistent, fixed in itertools.product((False, True), repeat=2):
+    def test_fixed_order_is_unanimous_and_opt_in(self):
+        for persistent, fixed, training in itertools.product((False, True), repeat=3):
             p = self.provider()
             p.torch, p._open_group = MagicMock(), MagicMock()
-            common = ("persistent", False) if persistent else False
-            other = common if fixed else ("fixed_order", common)
+            common = ("persistent", training) if persistent else training
+            tag = "fixed_order_training" if training else "fixed_order"
+            other = common if fixed else (tag, common)
             p._all = lambda mode: [mode] * 15 + [other]
             with self.assertRaisesRegex(ValueError, "agree.*fixed_order"):
-                p.agree_backward_mode(False, persistent=persistent, fixed_order=fixed)
+                p.agree_backward_mode(training, persistent=persistent, fixed_order=fixed)
+            if training and fixed:
+                p._all = lambda mode: [mode] * 15 + [("fixed_order", common)]
+                with self.assertRaisesRegex(ValueError, "agree.*fixed_order"):
+                    p.agree_backward_mode(training, persistent=persistent, fixed_order=fixed)
             p._all = lambda mode: [mode] * 8
-            with self.assertRaisesRegex(ValueError, "enable_backward=False"):
-                p.agree_backward_mode(True, fixed_order=True)
             with self.assertRaisesRegex(ValueError, "bool"):
                 p.agree_backward_mode(False, fixed_order=1)
-            p.agree_backward_mode(False, persistent=persistent, fixed_order=fixed)
+            p.agree_backward_mode(training, persistent=persistent, fixed_order=fixed)
             self.assertIs(p.fixed_order, fixed)
-            self.assertFalse(p.score_slots)
+            self.assertIs(p.fixed_order_training, fixed and training)
+            self.assertIs(p.score_slots, training)
 
     def test_epoch_receivers_require_matching_modes_before_setup(self):
         for enabled in (False, True):
@@ -82,15 +86,19 @@ class ProviderTests(unittest.TestCase):
             p.agree_backward_mode(enabled, epoch_receivers=True)
             self.assertTrue(p.epoch_receivers)
 
-    def test_fixed_order_requires_combined_completion_on_every_rank_before_capture(self):
-        for peer_reuse, symbol, peer_level in itertools.product((False, True), (False, True), (5, 6)):
-            with self.subTest(peer_reuse=peer_reuse, symbol=symbol, peer_level=peer_level):
+    def test_fixed_order_requires_matching_retirement_on_every_rank_before_capture(self):
+        cases = itertools.product((False, True), (False, True), (False, True), (5, 6))
+        for training, peer_reuse, symbol, peer_level in cases:
+            with self.subTest(training=training, peer_reuse=peer_reuse, symbol=symbol, peer_level=peer_level):
                 p = self.provider()
                 p.fixed_order = p.caller_inputs = True
+                p.fixed_order_training = training
                 p.library, p.session = MagicMock(), MagicMock()
                 p.install_device_indices = p.install_before_staging = MagicMock()
+                name = ("rdma_proxy_retire_training_forward_routing" if training
+                        else "rdma_proxy_complete_iteration_with_retirement")
                 if not symbol:
-                    del p.library.rdma_proxy_complete_iteration_with_retirement
+                    delattr(p.library, name)
                 p._all = lambda value: [value] * 7 + [peer_level if value else value]
                 if not (peer_reuse and symbol and peer_level == 6):
                     with self.assertRaisesRegex(RuntimeError, "fixed_order requires"):
@@ -99,7 +107,7 @@ class ProviderTests(unittest.TestCase):
                     continue
                 self.assertTrue(p._enable_device_indices(peer_reuse))
                 self.assertTrue(p.reuse_after_agreement)
-                fn = p.library.rdma_proxy_complete_iteration_with_retirement
+                fn = getattr(p.library, name)
                 self.assertEqual(fn.argtypes, [C.c_void_p, C.c_uint64])
                 self.assertIs(fn.restype, C.c_int)
                 p._pending_retirement = 0
@@ -291,13 +299,14 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(p._all.call_count, 3)  # Level, slot setup and capture.
 
     def test_agreement_admits_exactly_one_matching_graph_and_requires_retirement(self):
-        for fixed_order in (False, True):
-            with self.subTest(fixed_order=fixed_order):
-                self.check_graph_admission(fixed_order)
+        for fixed_order, training in itertools.product((False, True), repeat=2):
+            with self.subTest(fixed_order=fixed_order, training=training):
+                self.check_graph_admission(fixed_order, training)
 
-    def check_graph_admission(self, fixed_order):
+    def check_graph_admission(self, fixed_order, training):
         p = self.provider()
         p.fixed_order = fixed_order
+        p.fixed_order_training = fixed_order and training
         p.caller_inputs = p.first_compute_reserved = p.uniform_iterations = p.reuse_after_agreement = True
         p.plan, p.stream, p.session = object(), MagicMock(), MagicMock()
         p.library = SimpleNamespace(rdma_proxy_get_routing_extents=MagicMock(return_value=0))
@@ -307,8 +316,8 @@ class ProviderTests(unittest.TestCase):
         p._install = MagicMock()
         p._check_metadata_ready = MagicMock(return_value=0)
         p.retire_routing = MagicMock(return_value=0)
-        p._complete_with_retirement = MagicMock(return_value=0)
-        retire = p._complete_with_retirement if fixed_order else p.retire_routing
+        p._retire_fixed_order = MagicMock(return_value=0)
+        retire = p._retire_fixed_order if fixed_order else p.retire_routing
         p._barrier = p.exchange_metadata_reuse = MagicMock(side_effect=AssertionError("extra reuse barrier"))
         for i in range(3):
             p.check_forward_ready(i)
@@ -322,7 +331,8 @@ class ProviderTests(unittest.TestCase):
             p.prepare(i, split_staging_wait=i != 1)
             self.assertIsNone(p.agreed_forward)
             p.session.submit.assert_called_with(i + 1, p.plan, p.stream)
-            expected = ("setup" if i == 0 else "iteration_done") if fixed_order else "call_agreement"
+            done = "forward_done" if training else "iteration_done"
+            expected = ("setup" if i == 0 else done) if fixed_order else "call_agreement"
             self.assertEqual(p.last_stats["reuse_barrier"], expected)
             self.assertEqual(p.last_stats["reuse_barrier_ns"], 0)
             self.assertEqual(p.last_stats["metadata_before_staging"], i != 1)
@@ -344,7 +354,7 @@ class ProviderTests(unittest.TestCase):
         self.assertFalse(p.last_stats)
         self.assertEqual(p.session.wait_stats.call_count, 4)
         self.assertEqual([call.args for call in retire.call_args_list], [(p.handle, i) for i in range(5)])
-        (p.retire_routing if fixed_order else p._complete_with_retirement).assert_not_called()
+        (p.retire_routing if fixed_order else p._retire_fixed_order).assert_not_called()
 
     def test_compute_reservation_accepts_publication_votes_and_propagates_oom(self):
         p = self.provider()
@@ -1151,7 +1161,8 @@ class ProviderTests(unittest.TestCase):
         self.addCleanup(dist.destroy_process_group)
         # Every same-index inter-node pair agrees. The full set of ranks differs.
         even = dist.get_rank() % 2 == 0
-        for enabled, fixed, epochs in ((even, False, False), (False, even, False), (True, False, even)):
+        for enabled, fixed, epochs in ((even, False, False), (False, even, False),
+                                       (True, False, even), (True, even, True)):
             p = self.provider()
             p.torch = torch
             try:

@@ -93,7 +93,7 @@ class TrainingControl:
                 raise RuntimeError("native call agreement rejected a call without a reported error")
             return any(submitted == "close" for submitted, _, _ in votes), votes
 
-    def complete_forward(self, iteration, save, complete, *, join_after_save=None):
+    def complete_forward(self, iteration, save, complete, *, join_after_save=None, before_done=None):
         saved = error = None
         if save is not None:
             try:
@@ -106,6 +106,18 @@ class TrainingControl:
                 if join_after_save is not None:
                     join_after_save()
 
+        # Fixed-order peers may reuse the exchange as soon as they leave
+        # forward_done. Include local retirement in the existing save vote.
+        if before_done is not None:
+            try:
+                before_done()
+            except Exception as exc:
+                if save is None:
+                    raise
+                if error is None:
+                    error = f"rank {self.metadata.rank}: {type(exc).__name__}: {exc}"
+
+        if save is not None:
             if self.native is not None:
                 with self.scope("meon/control/forward_done"):
                     decision = self._vote(FINISH_SAVED, 0, iteration, error is not None)

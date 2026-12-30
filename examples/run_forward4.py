@@ -50,15 +50,15 @@ def forward_step(ep, parameters, buffers, step, check, return_times=None, *, for
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-                                     epilog="Use --overlap-forward-input-copy to copy X during metadata exchange "
-                                            "(default off). Additional arguments are passed to the meon worker.")
+    parser = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False,
+        epilog="The H800 profile enables --fixed-order and --epoch-receivers. All ranks must follow "
+               "the same schedule. Use --no-fixed-order to restore per-forward barriers and votes, "
+               "and --no-epoch-receivers to restore the payload start handshake. Use "
+               "--overlap-forward-input-copy to copy X during metadata exchange (default off). "
+               "Additional arguments go to Meon.")
     parser.add_argument("--mode", choices=("forward-only",), default="forward-only")
     parser.add_argument("--num_iterations", type=int, default=5, help="number of complete three-layer steps")
-    parser.add_argument("--fixed-order", action="store_true",
-                        help="skip per-forward barriers and votes for an identical schedule on every rank")
-    parser.add_argument("--epoch-receivers", action="store_true",
-                        help="prepare receives ahead of time and skip the payload start handshake")
     parser.add_argument("--forward-sleep-ms", type=float, default=0.0, metavar="MS",
                         help="sleep on the host between consecutive forwards, including across steps (default 0 ms)")
     parser.add_argument("--check", action="store_true", help="check every layer against a composed dense reference")
@@ -87,11 +87,9 @@ def main():
             enable_backward=False,
             caller_allocated_outputs=True,
             persistent=True,
-            fixed_order=options.fixed_order,
-            epoch_receivers=options.epoch_receivers,
             statistics_mode="disabled",
         ) as ep:
-            if options.fixed_order or options.epoch_receivers:
+            if ep.fixed_order or ep.epoch_receivers:
                 agree_fixed_schedule(options)
             torch.manual_seed(1234 + rank)
             parameters = make_parameters(ep, options.check)
@@ -104,7 +102,7 @@ def main():
             for step in range(options.num_iterations):
                 with torch.cuda.nvtx.range("meon/forward/step"):
                     forward_step(ep, parameters, buffers, step, options.check, return_times,
-                                 forward_sleep_ms=options.forward_sleep_ms, fixed_order=options.fixed_order)
+                                 forward_sleep_ms=options.forward_sleep_ms, fixed_order=ep.fixed_order)
                 if rank == 0:
                     print(f"Completed three-layer forward step {step + 1}/{options.num_iterations}", flush=True)
         if options.report_timings:

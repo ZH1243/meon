@@ -95,6 +95,9 @@ def resolve_config(config, overrides, *, enable_backward=True, base_args_file=No
         if os.environ.get(env) and not (single and env == "PEER_HOST"):
             argv.append(f"--{name}={os.environ[env]}")
     parser = worker.worker_parser(_LibraryParser)
+    # These govern admission in Proxy, before the worker runs a pass.
+    parser.add_argument("--fixed-order", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--epoch-receivers", action=argparse.BooleanOptionalAction, default=False)
     # Python owns the timing events on the concurrent path. Pass one policy
     # through to the native argument builder, including the finite default.
     parser.set_defaults(statistics_mode=statistics_mode, statistics_capacity=statistics_capacity)

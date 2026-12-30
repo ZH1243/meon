@@ -475,6 +475,38 @@ class DelayedBackwardTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "requires PyTorch")
 class CallerExampleTests(unittest.TestCase):
+    def test_h800_profile_matches_explicit_flags_at_launch(self):
+        import run_forward4
+        import run_meon4
+        from meon import session
+
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8",
+                   RDMA_DEVICE_MAP="nic0,nic1,nic2,nic3,nic4,nic5,nic6,nic7")
+        for example in (run_forward4, run_meon4):
+            backward = example is run_meon4
+            argv = [example.__file__, "--forward-sleep-ms=2.0"]
+            flags = ["--epoch-receivers", "--fixed-order"]
+            if backward:
+                argv.append("--trace-up-launch")
+                flags.append("--backward-down-act-pingpong")
+            with self.subTest(example=example.__name__), patch.dict(os.environ, env), \
+                    patch.object(torch.cuda, "set_device"), patch.object(example, "dist"), \
+                    patch.object(session.worker, "import_torch_for_proxy", return_value=torch), \
+                    patch.object(session.worker, "load_proxy_library"), \
+                    patch.object(session.worker, "proxy_iterations", side_effect=RuntimeError("stop before CUDA")) as launch:
+                for extra in ([], flags):
+                    with patch.object(sys, "argv", argv + extra), self.assertRaisesRegex(RuntimeError, "stop before CUDA"):
+                        example.main()
+                    settings = launch.call_args.kwargs
+                    ep = settings["training"]
+                    self.assertTrue(ep.epoch_receivers and ep.fixed_order)
+                    self.assertIs(ep.enable_backward, backward)
+                    self.assertIs(settings["down_options"].backward_down_act_pingpong, backward)
+                    self.assertIs(settings["trace_up_launch"], backward)
+                short, explicit = launch.call_args_list
+                self.assertEqual(short.args[1], explicit.args[1])
+                self.assertEqual(short.kwargs["down_options"], explicit.kwargs["down_options"])
+
     def test_persistent_example_timings_include_close_and_last_update(self):
         import run_forward4
         import run_meon4
@@ -509,16 +541,17 @@ class CallerExampleTests(unittest.TestCase):
                         now += 100
 
                 ep = MagicMock(local_experts=8, num_experts=128, world_size=16, num_tokens=9,
-                               token_dimension=5, intermediate_size=3, top_k=8, dtype=torch.float32, device="cpu")
+                               token_dimension=5, intermediate_size=3, top_k=8, dtype=torch.float32, device="cpu",
+                               fixed_order=fixed, epoch_receivers=epochs)
                 ep.__enter__.return_value = ep
                 ep.__exit__.side_effect = close
                 ep.forward_pass = advance
                 ep.backward_pass = lambda *args, **kwargs: advance(*args, **kwargs)[0]
                 argv = [example.__file__, "--num_iterations=1", "--report-timings", "--report-peak-memory"]
-                if fixed:
-                    argv.append("--fixed-order")
-                if epochs:
-                    argv.append("--epoch-receivers")
+                if not fixed:
+                    argv.append("--no-fixed-order")
+                if not epochs:
+                    argv.append("--no-epoch-receivers")
                 stack.enter_context(patch.dict(os.environ, RANK="1", LOCAL_RANK="1"))
                 stack.enter_context(patch.object(sys, "argv", argv))
                 initialize = stack.enter_context(patch.object(example, "initialize_proxy", return_value=ep))
@@ -545,8 +578,7 @@ class CallerExampleTests(unittest.TestCase):
                 destroy.assert_called_once_with()
                 # Training keeps its per-layer barriers even with fixed order.
                 self.assertEqual(vote.call_count, int(fixed or epochs))
-                self.assertIs(initialize.call_args.kwargs["epoch_receivers"], epochs)
-                self.assertIs(initialize.call_args.kwargs["fixed_order"], fixed)
+                self.assertEqual(initialize.call_args.args, (argv[4:],))
                 passes = 3 if example is run_forward4 else 6
                 self.assertEqual(waits.call_count, 1 if fixed and example is run_forward4 else 1 + passes)
                 if example is run_forward4:
@@ -560,13 +592,13 @@ class CallerExampleTests(unittest.TestCase):
     def test_fixed_order_schedule_mismatch_closes_before_any_forward(self):
         import run_forward4
 
-        ep = MagicMock()
+        ep = MagicMock(fixed_order=True, epoch_receivers=True)
         ep.__enter__.return_value = ep
 
         def disagree(schedules, schedule):
             schedules[:] = [schedule, (schedule[0] + 1, *schedule[1:])]
 
-        argv = [run_forward4.__file__, "--fixed-order", "--num_iterations=2"]
+        argv = [run_forward4.__file__, "--num_iterations=2"]
         with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(sys, "argv", argv), \
                 patch.object(torch.cuda, "set_device"), patch.object(run_forward4, "dist") as dist, \
                 patch("stack_routes.dist", dist), \
@@ -679,8 +711,9 @@ class CallerExampleTests(unittest.TestCase):
         import run_meon3
         import run_meon4
 
+        # Exercise sleep ordering relative to the optional per-forward barrier.
         worker_args = ["--inter-node-combine-per-group", "--down-output-reset=end-of-iteration",
-                       "--defer-iteration-completion", "--trace-up-launch"]
+                       "--defer-iteration-completion", "--trace-up-launch", "--no-fixed-order", "--no-epoch-receivers"]
         pause = 0.00025  # time.sleep takes seconds
         forwards = ["F", pause, "F", pause, "F"]
         aligned = ["barrier", "F", pause, "barrier", "F", pause, "barrier", "F"]
@@ -695,7 +728,7 @@ class CallerExampleTests(unittest.TestCase):
                 with self.subTest(example=example.__name__, args=args):
                     events = []
                     ep = MagicMock(local_experts=8, num_experts=128, world_size=16, num_tokens=9, token_dimension=5, intermediate_size=3,
-                                   top_k=8, dtype=torch.float32, device="cpu")
+                                   top_k=8, dtype=torch.float32, device="cpu", fixed_order=False, epoch_receivers=False)
                     ep.__enter__.return_value = ep
 
                     def forward(*inputs, out):
@@ -715,13 +748,11 @@ class CallerExampleTests(unittest.TestCase):
                             patch.object(sys, "argv", argv), patch.object(example.time, "sleep", events.append), \
                             patch.object(example, "initialize_proxy", return_value=ep) as initialize:
                         example.main()
-                    init_args = (dict(persistent=True, statistics_mode="disabled", epoch_receivers=False)
+                    init_args = (dict(persistent=True, statistics_mode="disabled")
                                  if example in (run_forward4, run_meon4)
                                  else dict(num_forward_calls=6))
                     if example in (run_forward3, run_forward4):
                         init_args["enable_backward"] = False
-                    if example in (run_forward4, run_meon4):
-                        init_args["fixed_order"] = False
                     initialize.assert_called_once_with(worker_args, caller_allocated_outputs=True, **init_args)
                     ep.__exit__.assert_called_once_with(None, None, None)
                     expected = (aligned + ["B"] * 3) * 2 if "--no-backward-barrier" in args else schedule
@@ -781,7 +812,7 @@ class CallerExampleTests(unittest.TestCase):
         import run_forward
 
         ep = MagicMock(local_experts=128, num_experts=128, world_size=16, top_k=8, num_tokens=9, token_dimension=5, intermediate_size=3,
-                       dtype=torch.float32, device="cpu")
+                       dtype=torch.float32, device="cpu", fixed_order=False, epoch_receivers=False)
         ep.__enter__.return_value = ep
         calls, references = [], []
 
@@ -802,7 +833,7 @@ class CallerExampleTests(unittest.TestCase):
 
         ep.forward_pass = forward
         argv = [example.__file__, "--num_iterations=2", "--check", "--inter-node-combine-per-group",
-                "--down-output-reset=end-of-iteration", "--defer-iteration-completion"]
+                "--down-output-reset=end-of-iteration", "--defer-iteration-completion", "--no-fixed-order", "--no-epoch-receivers"]
         with patch.dict(os.environ, RANK="1", LOCAL_RANK="1"), patch.object(torch.cuda, "set_device"), \
                 patch.object(torch.cuda.nvtx, "range", lambda *_: nullcontext()), patch.object(sys, "argv", argv), \
                 patch.object(example, "initialize_proxy", return_value=ep) as initialize, \
@@ -991,7 +1022,9 @@ class SavedBufferTests(unittest.TestCase):
                 options["reserve_saved_forward_slots"] = slots
             if factor is not None:
                 options["saved_for_backward_slot_capacity_factor"] = factor
-            self.ep = initialize_proxy(check_projections=validate, **options)
+            # This CPU engine exercises admission and retry without native
+            # route retirement or prepared backward receivers.
+            self.ep = initialize_proxy(check_projections=validate, fixed_order=False, epoch_receivers=False, **options)
         self.addCleanup(self.ep.close)
         return self.capture.saved_forward_pool
 

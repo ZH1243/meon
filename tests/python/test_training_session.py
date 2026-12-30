@@ -224,6 +224,7 @@ class ConfigurationTests(unittest.TestCase):
                                     "--router_delayed_backward_enabled=true"]):
                     args, native, _ = resolve_config(config, {"num_iterations": 3}, enable_backward=False)
                     flags = dict(arg[2:].split("=", 1) for arg in native if arg.startswith("--") and "=" in arg)
+                    self.assertTrue(args.fixed_order and args.epoch_receivers)
                     self.assertFalse(args.benchmark_backward or args.backward_dx_use_forward_w1
                                      or args.backward_down_act_pingpong)
                     self.assertEqual(args.reserve_saved_forward_slots, 3)
@@ -284,6 +285,50 @@ class ConfigurationTests(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, "finite and positive"):
                     resolve_config([], {key: value})
 
+    def test_h800_schedule_reaches_proxy_and_respects_overrides(self):
+        flags = ["--epoch-receivers", "--fixed-order", "--backward-down-act-pingpong"]
+        env = dict(RANK="15", GROUP_RANK="1", LOCAL_RANK="7", WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
+        with patch.dict(os.environ, env), patch("rdma_proxy_worker.import_torch_for_proxy"), \
+                patch("rdma_proxy_worker.load_proxy_library"), patch("rdma_proxy_worker.proxy_iterations") as launch:
+            for config, overrides, expected in (
+                ([], {}, (True, True, True)),
+                (flags, {}, (True, True, True)),
+                (["--no-epoch-receivers"], {}, (False, True, True)),
+                (["--no-fixed-order"], {}, (True, False, True)),
+                ({"fixed_order": False, "epoch_receivers": False}, {"fixed_order": True}, (False, True, True)),
+                (flags, {"epoch_receivers": False, "fixed_order": False}, (False, False, True)),
+                ([], {"enable_backward": False}, (True, True, False)),
+                (flags, {"enable_backward": False}, (True, True, False)),
+                (["--no-fixed-order"], {"enable_backward": False}, (True, False, False)),
+                (["--no-epoch-receivers"], {"enable_backward": False}, (False, True, False)),
+                ([], {"enable_backward": False, "fixed_order": False, "epoch_receivers": False}, (False, False, False)),
+            ):
+                with self.subTest(config=config, overrides=overrides):
+                    ep = meon.initialize_proxy(config, persistent=True, **overrides)
+                    self.assertIs(launch.call_args.kwargs["training"], ep)
+                    args = launch.call_args.kwargs["down_options"]
+                    self.assertEqual((ep.epoch_receivers, ep.fixed_order, args.backward_down_act_pingpong), expected)
+                    native = launch.call_args.args[1]
+                    self.assertFalse(any(flag[2:] in arg.replace("_", "-") for flag in flags for arg in native))
+            for key in ("fixed_order", "epoch_receivers"):
+                with self.assertRaisesRegex(TypeError, f"{key} requires a boolean"):
+                    meon.initialize_proxy(**{key: "false"})
+
+    def test_schedule_defaults_follow_selected_profiles(self):
+        env = dict(RANK="0", GROUP_RANK="0", LOCAL_RANK="0", WORLD_SIZE="8", LOCAL_WORLD_SIZE="8")
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, env):
+            training = Path(tmp) / "training.args"
+            flags = ("--fixed-order", "--epoch-receivers", "--backward-down-act-pingpong")
+            lines = (ROOT / "config/h800_training.args").read_text().splitlines()
+            training.write_text("".join(line + "\n" for line in lines if line not in flags))
+            args, _, _ = resolve_config([], {}, training_args_file=training)
+            self.assertFalse(args.fixed_order or args.epoch_receivers or args.backward_down_act_pingpong)
+            with training.open("a") as profile:
+                profile.write("--fixed-order\n--epoch-receivers\n--no-fixed-order\n")
+            for backward in (False, True):
+                args, _, _ = resolve_config([], {}, enable_backward=backward, training_args_file=training)
+                self.assertEqual((args.fixed_order, args.epoch_receivers), (False, True))
+
     def test_backward_down_act_pingpong_changes_only_backward_geometry(self):
         flag = "--backward-down-act-pingpong"
         self.assertFalse(worker_parser().get_default("backward_down_act_pingpong"))
@@ -292,7 +337,7 @@ class ConfigurationTests(unittest.TestCase):
                        WORLD_SIZE="16", LOCAL_WORLD_SIZE="8")
             with patch.dict(os.environ, env):
                 for cli, overrides, enabled in (
-                    ([], {}, False), ([flag], {}, True), ([flag, "--no-backward-down-act-pingpong"], {}, False),
+                    ([], {}, True), ([flag], {}, True), (["--no-backward-down-act-pingpong"], {}, False),
                     ([], {"backward_down_act_pingpong": True}, True),
                     ([flag], {"backward_down_act_pingpong": False}, False),
                 ):

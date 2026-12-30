@@ -42,7 +42,10 @@
 --weighted-contributions
 --log_level=warn
 --nvlink_forward_prepared_nvtx_enabled=false
+--epoch-receivers
+--fixed-order
 --benchmark-backward
+--backward-down-act-pingpong
 --backward-dx-use-forward-w1
 --inter-node-combine-per-group
 --defer-iteration-completion

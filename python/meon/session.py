@@ -555,7 +555,7 @@ class Proxy:
 
 @_accept_saved_forward_aliases
 def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=True, warmup_weights=None,
-                     caller_allocated_outputs=False, persistent=False, fixed_order=False, epoch_receivers=False,
+                     caller_allocated_outputs=False, persistent=False,
                      statistics_mode=None, statistics_capacity=1024,
                      base_args_file=None, training_args_file=None, **options):
     """Collectively initialize the H800 profile for training or forward-only execution.
@@ -570,8 +570,10 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     Use the same num_experts (64, 128 or 256) and top_k (4, 8 or 16) on all
     8 or 16 ranks. Each GPU owns num_experts // WORLD_SIZE consecutive experts.
     Set enable_backward=False on every rank to reserve and warm only the forward path.
-    Set backward_down_act_pingpong=True to enable Hopper warpgroup ping-pong for
-    the down-projection activation gradient. This halves its N tile if needed.
+    The H800 training profile enables backward_down_act_pingpong for the
+    down-projection activation gradient, halving its N tile if needed.
+    It also enables fixed_order and epoch_receivers for both training and
+    forward-only sessions. Set both to False for per-call agreement.
     fixed_order=True skips per-forward votes. All ranks must issue the same
     valid calls with matching save flags and IDs and close at the same boundary.
     epoch_receivers=True skips payload start handshakes and backward votes.
@@ -610,7 +612,7 @@ def initialize_proxy(config=None, *, num_forward_calls=None, enable_backward=Tru
     torch = worker.import_torch_for_proxy(device)
     library = worker.load_proxy_library(args.library.resolve(), torch_cuda_version=torch.version.cuda)
     proxy = Proxy(torch, device, warmup_weights, enable_backward=enable_backward,
-                  persistent=persistent, fixed_order=fixed_order, epoch_receivers=epoch_receivers,
+                  persistent=persistent, fixed_order=args.fixed_order, epoch_receivers=args.epoch_receivers,
                   statistics_mode=args.statistics_mode,
                   statistics_capacity=statistics_capacity,
                   caller_allocated_outputs=caller_allocated_outputs,

@@ -96,18 +96,15 @@ def training_step(ep, parameters, buffers, step, check, *, forward_sleep_ms=0.0,
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, allow_abbrev=False,
-        epilog="Use --backward-down-act-pingpong to enable ping-pong for the down-projection "
-               "activation gradient (default off). Use --overlap-forward-input-copy to copy X during "
-               "metadata exchange (default off). Additional arguments are passed to the meon worker.")
+        epilog="The H800 training profile enables --fixed-order, --epoch-receivers and "
+               "--backward-down-act-pingpong. Use --no-fixed-order, --no-epoch-receivers or "
+               "--no-backward-down-act-pingpong to override it. Use --overlap-forward-input-copy "
+               "to copy X during metadata exchange (default off). Additional arguments go to Meon.")
     parser.add_argument("--num_iterations", type=int, default=5, help="number of complete six-call training steps")
     parser.add_argument("--forward-sleep-ms", type=float, default=0.0, metavar="MS",
                         help="sleep on the host before forwards 2 and 3 of each step (default 0 ms)")
     parser.add_argument("--no-backward-barrier", dest="backward_barrier", action="store_false",
                         help="skip the example's backward barriers and their SGD stream waits on all ranks")
-    parser.add_argument("--fixed-order", action="store_true",
-                        help="skip internal forward votes for an identical training schedule on all ranks")
-    parser.add_argument("--epoch-receivers", action="store_true",
-                        help="skip payload start handshakes and backward votes for an identical schedule on all ranks")
     parser.add_argument("--check", action="store_true",
                         help="keep separate results for dense validation and delay all updates until it passes")
     parser.add_argument("--report-peak-memory", action="store_true",
@@ -133,11 +130,9 @@ def main():
             worker_options,
             caller_allocated_outputs=True,
             persistent=True,
-            fixed_order=options.fixed_order,
-            epoch_receivers=options.epoch_receivers,
             statistics_mode="disabled",
         ) as ep:
-            if options.fixed_order or options.epoch_receivers:
+            if ep.fixed_order or ep.epoch_receivers:
                 agree_fixed_schedule(options)
             parameters = make_parameters(ep, options.check)
             buffers = allocate_buffers(ep, options.check)

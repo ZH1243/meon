@@ -149,6 +149,21 @@ Each rank reads its own files before CUDA initialization. String and path-like a
 
 The training file takes precedence over the base file. Worker arguments or a mapping in `config` apply next, followed by explicit worker keyword overrides. A path passed to `config` still selects the node JSON. Both modes read both profiles, and `enable_backward=False` still disables the backward pipeline after parsing the requested settings.
 
+The bundled H800 profile enables fixed order and epoch receivers for both forward-only and training sessions, whether finite or persistent. Training also uses backward ping-pong. With the [two-node launcher](#compare-on-two-h800-nodes), run the same command on both hosts.
+
+```bash
+"${launch[@]}" examples/run_forward4.py --forward-sleep-ms=2.0
+"${launch[@]}" examples/run_meon4.py --forward-sleep-ms=2.0 --trace-up-launch
+```
+
+| H800 profile setting | Command-line override | Python keyword override |
+| --- | --- | --- |
+| [`--epoch-receivers`](#epoch-receivers) | `--no-epoch-receivers` | `epoch_receivers=False` |
+| [`--fixed-order`](#fixed-order-forwards) | `--no-fixed-order` | `fixed_order=False` |
+| [`--backward-down-act-pingpong`](#ping-pong-for-the-down-projection-activation-gradient) | `--no-backward-down-act-pingpong` | `backward_down_act_pingpong=False` |
+
+Use identical settings and call schedules on all ranks. For collective validation and retries, disable both schedule options. The v4 examples check the schedule once at startup if either `ep.fixed_order` or `ep.epoch_receivers` is enabled. With `enable_backward=False`, Meon keeps both schedule settings and disables backward ping-pong.
+
 ### Expert count and top-k
 
 On one or two Hopper nodes with eight GPUs each, choose **64, 128 or 256 global experts** and **top-4, top-8 or top-16** independently. All nine combinations use `--benchmark-metadata-exchange`. The H800 profile selects 256 and 8. Rebuild both shared libraries and update Python on every host before changing the shape. The [installation command](#install-on-both-hosts) builds both libraries.
@@ -210,11 +225,11 @@ with initialize_proxy(enable_backward=False, num_forward_calls=3) as ep:
 | Initialization | Omit `save_for_backward` | Pass `False` | Pass `True` |
 | --- | --- | --- | --- |
 | `enable_backward=True` (default) | `(output, ctx)` | `(output, None)` | `(output, ctx)` |
-| `enable_backward=False` | `(output, None)` | `(output, None)` | Collective error |
+| `enable_backward=False` | `(output, None)` | `(output, None)` | Error |
 
-The module-level `forward_pass(ep, ...)` follows the same defaults. A forward-only proxy rejects `ep.backward_pass(...)` and the autograd entry point `ep.moe(...)`. Use `forward_pass` even if a caller's weights require gradients. The returned output belongs to the caller and has no autograd history. In either mode only successful forward calls consume the budget. With the default call agreement, a rejected call leaves the budget available for a retry.
+The module-level `forward_pass(ep, ...)` follows the same defaults. A forward-only proxy rejects `ep.backward_pass(...)` and the autograd entry point `ep.moe(...)`. Use `forward_pass` even if a caller's weights require gradients. The returned output belongs to the caller and has no autograd history. In either mode only successful forward calls consume the budget. With per-call agreement, a rejected call leaves the budget available for a retry.
 
-Set the initialization keyword on every rank. The ranks agree on the mode over Gloo before native transport initialization. With `MEON_TRAINING_CONTROL=auto` (the default), forward-only sessions use shared memory for forward and early-close votes when all ranks report support. Two-node sessions also exchange votes over TCP. Rank 0 prints `meon training_control=native_shm` or `meon training_control=native_tcp_shm` at startup. A rank requesting `MEON_TRAINING_CONTROL=gloo`, an older library or worker without forward-only votes, or an unavailable native channel selects Gloo for everyone. Validation errors and call mismatches use Gloo to report details before a retry.
+Set the initialization keyword on every rank. The ranks agree on the mode over Gloo before native transport initialization. The H800 profile skips the per-forward vote. To restore per-call agreement, set `fixed_order=False, epoch_receivers=False` on every rank. With `MEON_TRAINING_CONTROL=auto` (the default), these votes use shared memory when all ranks report support. Two-node sessions also exchange votes over TCP. Rank 0 prints `meon training_control=native_shm` or `meon training_control=native_tcp_shm` at startup. A rank requesting `MEON_TRAINING_CONTROL=gloo`, an older library or worker without forward-only votes, or an unavailable native channel selects Gloo for everyone. Validation errors and call mismatches use Gloo to report details before a retry.
 
 The forward-only proxy runs the caller's weighted routing, up-GEMM, activated SwiGLU output, down-GEMM, payload returns and token-order combine. The token-order combine finishes before each rank signals native iteration completion. The worker joins the remaining GPU work before retiring the borrowed route.
 
@@ -222,7 +237,7 @@ The single keyword overrides the H800 profile's benchmark backward setting. It s
 
 ### Fixed-order forwards
 
-Use `initialize_proxy(fixed_order=True, ...)` or pass `--fixed-order` to `run_meon4.py` or `run_forward4.py` on **all ranks**. This skips the internal forward `call_agreement` vote in both training and forward-only sessions. All ranks must issue the same valid calls, use the same save flags and backward context IDs, and close together. Tokens, scores, selected experts and local workloads can change every call. The default is `fixed_order=False`.
+The H800 profile enables `--fixed-order` in both modes to skip the internal forward `call_agreement` vote. All ranks must issue the same valid calls, use the same save flags and backward context IDs, and close together. Tokens, scores, selected experts and local workloads can change every call. Use `--no-fixed-order` to restore forward voting.
 
 Rebuild `rdma_cpu_proxy_shared` and update Python on all hosts. Setup rejects mixed modes, `--no-benchmark-peer-reuse` and workers without the required native support.
 
@@ -232,9 +247,9 @@ Rebuild `rdma_cpu_proxy_shared` and update Python on all hosts. Setup rejects mi
 | Forward-only | After `iteration_done` | `meon metadata_reuse=iteration_done fixed_order=true` |
 
 - **Startup and reuse.** Setup authorizes the first forward. Each rank retires the previous route before signaling completion. For saved forwards this includes copying the route needed by backward. The next forward joins any pending completion, checks local readiness, stages inputs and waits for its CUDA event. No forward vote, separate reuse exchange or graph launch barrier is needed. [Ordering](architecture.md#processes-storage-and-setup)
-- **Training.** `--fixed-order` alone keeps backward admission and the forward payload start handshake. Add [`--epoch-receivers`](#epoch-receivers) to skip those too. The training example keeps its per-layer barriers. [Two-node checks and profiling](#compare-on-two-h800-nodes)
-- **Errors and close.** Each rank still checks its own arguments. A failed forward ends the local session. Other ranks may have started exchanging metadata and can fail or time out. Stop the whole job on failure. Use the default mode when you need collective validation, retries or coordinated early exit with different requests. Explicit close remains collective and drains the last operation.
-- **Example.** `run_forward4.py --fixed-order` also removes the example's per-layer `dist.barrier()`. Use the same `--check` setting on all ranks to select the default process group. The example compares step counts, check mode and timing mode once at startup. Timing runs retain one initial barrier. Dense checks still run their own collectives.
+- **Training.** The profile also enables [epoch receivers](#epoch-receivers). Pass `--no-epoch-receivers` to keep backward admission and the forward payload start handshake. The training example keeps its per-layer barriers. [Two-node checks and profiling](#compare-on-two-h800-nodes)
+- **Errors and close.** Each rank still checks its own arguments. A failed forward ends the local session. Other ranks may have started exchanging metadata and can fail or time out. Stop the whole job on failure. Use `--no-fixed-order --no-epoch-receivers` for collective validation, retries or coordinated early exit with different requests. Explicit close remains collective and drains the last operation.
+- **Example.** `run_forward4.py` skips the per-layer `dist.barrier()` by default. Pass `--no-fixed-order` to restore it. Use the same `--check` setting on all ranks to select the default process group. The example compares step counts, check mode and timing mode once at startup. Timing runs retain one initial barrier. Dense checks still run their own collectives.
 
 After [installation](#install-on-both-hosts), set `NODE_RANK` to 0 or 1 and use the existing fabric and rendezvous exports. Run these commands on both Hopper hosts in the same order.
 
@@ -242,9 +257,9 @@ After [installation](#install-on-both-hosts), set `NODE_RANK` to 0 or 1 and use 
 launch=(torchrun --nnodes=2 --nproc_per_node=8 --node_rank="${NODE_RANK:?}"
         --master_addr="${MASTER_ADDR:?}" --master_port="${MASTER_PORT:-29500}"
         examples/run_forward4.py --forward-sleep-ms=1.0)
-"${launch[@]}" --fixed-order --check --num_iterations=2 --num_tokens=1024 --token_dimension=1024
+"${launch[@]}" --check --num_iterations=2 --num_tokens=1024 --token_dimension=1024
 "${launch[@]}" --report-timings --trace-up-launch
-"${launch[@]}" --fixed-order --report-timings --trace-up-launch
+"${launch[@]}" --no-fixed-order --report-timings --trace-up-launch
 ```
 
 Compare the slowest rank's `end_to_end_ms` across the two timing runs. This includes the final drain and any example barriers. The per-call `return_ms` excludes the example barriers. In a fixed-order trace, expect no `meon/forward/barrier` or `meon/control/call_agreement` inside the forward loop. The close vote can still appear after it. Look for `meon/control/iteration_done` on the coordinator with deferral enabled. A `meon/control/join_pending` interval can still contain time waiting for slower peers.
@@ -348,7 +363,7 @@ Use ordinary writable strided tensors on `ep.device` with `requires_grad=False`,
 
 Use the transposed allocation shown above for dW1 even when the forward received a contiguous W1. A destination must have a disjoint byte range from the call's inputs, the parameters of all outstanding contexts and every other destination. Aligned, disjoint slices of one allocation are allowed. Validation conservatively includes holes between the first and last elements of a strided input. Keep a forward's weights unchanged until its backward returns.
 
-Omitting a destination, passing a partial gradient tuple, supplying `out` in default mode or failing a layout or overlap check rejects the call collectively. The forward budget, operation number and live context remain available for a corrected retry. These checks also run with `check_router_inputs=False`.
+Meon checks for missing destinations, partial gradient tuples, unexpected `out` arguments, invalid layouts and overlapping buffers. With per-call agreement, a rejected call leaves the forward budget, operation number and live context available for a retry. With the [H800 training defaults](#selecting-launch-profiles), a failed call ends the session. These checks also run with `check_router_inputs=False`.
 
 #### Stream and lifetime contract
 
@@ -373,7 +388,7 @@ The worker parser enables router value checks. The bundled H800 profile disables
 
 Disabling these checks skips the validation sort, comparisons, reductions and two `.item()` calls. Meon still checks tensor shape, layout, dtype and device and stages tokens, expert IDs and scores in original slot order. Native `--benchmark-metadata-validation` and the examples' `--check` remain independent. [H800 comparison](#compare-router-input-checks-on-h800)
 
-With the default admission protocol, GPU input staging automatically overlaps native or Gloo call agreement when work is available. Each forward records a CUDA event after its copies on the caller stream. Meon waits for the event after the vote and before submitting metadata or starting transport. Rejected calls and peer close drain pending copies first. A CUDA error during the post-vote wait aborts the session. This behavior is independent of `--defer-iteration-completion`.
+With per-call agreement, GPU input staging automatically overlaps native or Gloo call agreement when work is available. Each forward records a CUDA event after its copies on the caller stream. Meon waits for the event after the vote and before submitting metadata or starting transport. Rejected calls and peer close drain pending copies first. A CUDA error during the post-vote wait aborts the session. This behavior is independent of `--defer-iteration-completion`.
 
 `ep.forward_pass(x, expert_ids, scores, w1, w2, save_for_backward=True)` returns `(output, ctx)` after combine and activation capture. The module-level `forward_pass(ep, ...)` accepts the same flag. Each saved forward owns its live packed input rows, preactivations and route, and retains the weight buffers used by its projections. Keep each layer's parameters unchanged until its backward finishes. `ep.backward_pass(grad_output, ctx)` consumes that context once and returns `(dx, dw1, dw2, dscores)`. The session can hold multiple contexts at once. On every rank, select the context from the same forward call. Explicit and autograd calls use the same transport and compute paths.
 
@@ -415,11 +430,11 @@ The explicit API accepts a worker argument list, a mapping, a node JSON path and
 
 ### Metadata reuse at call agreement
 
-Rebuild `rdma_cpu_proxy_shared` and update the Python package on each host. With the default H800 profile, rank 0 prints `meon metadata_reuse=call_agreement` when all ranks support this optimization. It applies from forward 0 in training and forward-only sessions, with or without deferred completion.
+Rebuild `rdma_cpu_proxy_shared` and update the Python package on each host. With `--no-fixed-order`, rank 0 prints `meon metadata_reuse=call_agreement` when all ranks support this optimization. It applies from forward 0 in training and forward-only sessions, with or without deferred completion.
 
 Before voting, each rank joins pending completion and checks that its previous route has retired. Successful native or Gloo call agreement lets each rank submit that forward without a second TCP handshake or an eight-rank graph launch barrier. The local metadata stream synchronization and the wait for completed IPC writes before RDMA remain. A rejected forward launches no graph and can be retried. [Ordering and buffer lifetimes](architecture.md#processes-storage-and-setup)
 
-If a worker or library lacks support, the session keeps the separate reuse check and local launch barrier. To force a separate Gloo reuse barrier and the local launch barrier, pass `--no-benchmark-peer-reuse` or `initialize_proxy(benchmark_peer_reuse=False)`. Selecting `MEON_TRAINING_CONTROL=gloo` only changes how ranks agree on the call.
+If a worker or library lacks support, the session keeps the separate reuse check and local launch barrier. To force a separate Gloo reuse barrier and the local launch barrier, pass `--no-fixed-order --no-benchmark-peer-reuse` or `initialize_proxy(fixed_order=False, benchmark_peer_reuse=False)`. Selecting `MEON_TRAINING_CONTROL=gloo` only changes how ranks agree on the call.
 
 ### Submitting metadata before weight binding
 
@@ -427,7 +442,7 @@ With the default input copy, prepared sessions that reuse metadata at admission 
 
 The exchange can run while the worker binds W1 and W2 and sets the training save flag. Route installation still waits for this setup. Sessions with a separate reuse barrier, an unprepared route or `--overlap-forward-input-copy` keep submission in the worker after setup. [Ordering and failure handling](architecture.md#processes-storage-and-setup)
 
-For a two-node H800 comparison, use the [launcher below](#compare-on-two-h800-nodes) on each host. Keep the same settings on both revisions. Omit `--fixed-order` on both to measure the ordinary forward vote.
+For a two-node H800 comparison, use the [launcher below](#compare-on-two-h800-nodes) on each host. Keep the same settings on both revisions. To measure the ordinary forward vote, replace `--fixed-order` with `--no-fixed-order` on the current build and omit `--fixed-order` on older builds.
 
 ```bash
 args=(examples/run_meon4.py --forward-sleep-ms=2.0 --fixed-order --epoch-receivers --backward-down-act-pingpong)
@@ -449,10 +464,10 @@ Update the Python package on both hosts, including [the exchange wrapper](../ben
 
 Expert IDs and scores still complete before metadata submission. The worker issues the X copy on the caller stream just before submitting metadata on the exchange stream. The local gather waits for the copy and reads the registered buffer. Route installation also waits for the copy because it can start payload RDMA before the gather finishes. The NVLink handoff and up-GEMM keep their existing dependencies. [Buffer lifetimes](architecture.md#processes-storage-and-setup)
 
-For a paired H800 check, use the [two-node launcher](#compare-on-two-h800-nodes) on both hosts. Keep the same admission settings in both runs. Remove `--fixed-order` from `args` to test the ordinary forward vote.
+For a paired H800 check, use the [two-node launcher](#compare-on-two-h800-nodes) on both hosts. Keep the same admission settings in both runs. Add `--no-fixed-order` to `args` to test the ordinary forward vote.
 
 ```bash
-args=(examples/run_meon4.py --forward-sleep-ms=2.0 --epoch-receivers --fixed-order --backward-down-act-pingpong)
+args=(examples/run_meon4.py --forward-sleep-ms=2.0)
 for mode in --no-overlap-forward-input-copy --overlap-forward-input-copy; do
     "${launch[@]}" "${args[@]}" "$mode" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
     nsys profile --trace=cuda,nvtx --cuda-graph-trace=node --sample=none -o "meon4${mode}-node${NODE_RANK}" \
@@ -465,7 +480,7 @@ With overlap enabled, `meon/forward/copy_registered_input` marks the host enqueu
 
 ### Ping-pong for the down-projection activation gradient
 
-Add `--backward-down-act-pingpong` to `examples/run_meon4.py` on every rank, or pass `backward_down_act_pingpong=True` to `initialize_proxy`. Omit it or use `--no-backward-down-act-pingpong` for the default cooperative schedule. This switch affects only the pooled `dO @ W2[e].T` GEMM with fused SwiGLU backward. The forward GEMMs and dX retain their own settings.
+The H800 training profile enables `--backward-down-act-pingpong`. Select cooperative scheduling with `--no-backward-down-act-pingpong` or `initialize_proxy(backward_down_act_pingpong=False)` on every rank. This switch affects only the pooled `dO @ W2[e].T` GEMM with fused SwiGLU backward. The forward GEMMs and dX retain their own settings.
 
 The H800 profile keeps the forward up tile at 128 × 256. Rank 0 reports `tile=(128,128) pingpong=True` for the activation gradient with the flag enabled. QuACK's SM90 ping-pong limit at M=128 is N=208. Meon keeps a compatible up tile or halves N for backward when needed, preserving the saved M intervals and descriptor capacity. For M=64, 128 and 192, the respective N limits are 256, 208 and 128. The selected N must be a multiple of 16. Incompatible choices fail during setup.
 
@@ -485,15 +500,15 @@ The default comparison changes both scheduling and the activation-gradient tile 
 
 ### Backward start at call agreement
 
-Rebuild `rdma_cpu_proxy_shared` and update the Python package on both hosts. With the default H800 training profile, rank 0 prints `meon backward_start=call_agreement` when all ranks support the combined vote. It works with native or Gloo control, with or without deferred completion. No additional flag is required. Older workers and libraries, configurations without native local publication or packed return maps, and the standalone synthetic backward benchmark retain their separate `backward_start`.
+Rebuild `rdma_cpu_proxy_shared` and update the Python package on both hosts. With `--no-epoch-receivers`, rank 0 prints `meon backward_start=call_agreement` when all ranks support the combined vote. It works with native or Gloo control, with or without deferred completion. Older workers and libraries, configurations without native local publication or packed return maps, and the standalone synthetic backward benchmark retain their separate `backward_start`.
 
 The native runtime saves the backward descriptors and per-source readiness limits when releasing each saved forward. After joining pending completion and validating a backward call, each rank queues the gradient copy and local x3 gather on the caller stream. The coordinator reuses the Hopper activation-gradient plan with fresh operands while the caller restores the descriptors and prepares NVLink and RDMA transfers. The caller checks both preparations before voting. Each sender waits for a successful vote and its own staging event before dispatch. A validation error, binding failure or mismatched call leaves the context available for retry. Peer close drains staging before teardown. The NVLink batch barriers and final `iteration_done` still apply. [Ordering and recovery](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
 
 ### Epoch receivers
 
-Enable `initialize_proxy(epoch_receivers=True)` or pass `--epoch-receivers` to `run_meon4.py` or `run_forward4.py` on **all ranks**. The default is off. Use the H800 profile with first-iteration reservation, native local publication, prepared local staging, NVLink batch synchronization and `complete_round` notification scheduling. Delayed backward also needs packed return maps and prepared receivers. Setup rejects an incompatible library or a mixed mode before the first route.
+The H800 profile enables `--epoch-receivers` in both modes. Use `--no-epoch-receivers` or `epoch_receivers=False` to restore the forward payload start handshake and, in training, the backward vote. Use the H800 profile with first-iteration reservation, native local publication, prepared local staging, NVLink batch synchronization and `complete_round` notification scheduling. Delayed backward also needs packed return maps and prepared receivers. Setup rejects an incompatible library or a mixed mode before the first route.
 
-Use this mode only when every rank will execute the same valid calls, choose the same saved context IDs and close together. Tokens, weights and routing can vary. The examples check their schedules at startup. A local backward failure is terminal and may require stopping the job. Use the default mode if the application needs collective rejection and retry.
+Use this mode only when every rank will execute the same valid calls, choose the same saved context IDs and close together. Tokens, weights and routing can vary. The v4 examples check their schedules at startup. A local backward failure is terminal and may require stopping the job. Use `--no-epoch-receivers --no-fixed-order` for collective rejection and retry.
 
 | Synchronization | With epoch receivers |
 | --- | --- |
@@ -515,20 +530,20 @@ Update Python and rebuild the shared library from the same checkout on each host
 cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
 launch=(torchrun --nnodes=2 --nproc_per_node=8 --node_rank="$NODE_RANK"
         --master_addr="$MASTER_ADDR" --master_port="${MASTER_PORT:-29500}")
-"${launch[@]}" examples/run_meon4.py --epoch-receivers --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
-"${launch[@]}" examples/run_meon4.py --fixed-order --epoch-receivers --backward-down-act-pingpong --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
-"${launch[@]}" examples/run_forward4.py --fixed-order --epoch-receivers --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+"${launch[@]}" examples/run_meon4.py --no-fixed-order --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+"${launch[@]}" examples/run_meon4.py --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+"${launch[@]}" examples/run_forward4.py --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
 for mode in baseline epochs; do
-    args=()
-    if [[ "$mode" == epochs ]]; then args+=(--epoch-receivers); fi
+    args=(--no-epoch-receivers)
+    if [[ "$mode" == epochs ]]; then args=(--epoch-receivers); fi
     nsys profile --trace=cuda,nvtx --sample=none -o "meon4-${mode}-node${NODE_RANK}" \
         "${launch[@]}" examples/run_meon4.py --num_iterations=5 --forward-sleep-ms=2.0 --trace-up-launch "${args[@]}"
     nsys profile --trace=cuda,nvtx --sample=none -o "forward4-${mode}-node${NODE_RANK}" \
-        "${launch[@]}" examples/run_forward4.py --fixed-order --num_iterations=5 --forward-sleep-ms=2.0 --trace-up-launch "${args[@]}"
+        "${launch[@]}" examples/run_forward4.py --num_iterations=5 --forward-sleep-ms=2.0 --trace-up-launch "${args[@]}"
 done
 ```
 
-Expect `meon forward_start=epoch_receivers` and, for training, `meon backward_start=epoch_receivers`. In the training trace verify each backward contains staging, receiver preparation, binding, the local staging wait, submission and launch, with no `meon/control/call_agreement` inside the backward. Compare steady `meon/forward_pass` and `meon/backward_pass` durations separately from the external barriers. Measure gather end to first GEMM and first outgoing NVLink copy, and check `join_pending` for work carried over from the previous pass. A kernel can start polling before any rows arrive.
+In the epochs run, expect `meon forward_start=epoch_receivers` and, for training, `meon backward_start=epoch_receivers`. In the training trace verify each backward contains staging, receiver preparation, binding, the local staging wait, submission and launch, with no `meon/control/call_agreement` inside the backward. Compare steady `meon/forward_pass` and `meon/backward_pass` durations separately from the external barriers. Measure gather end to first GEMM and first outgoing NVLink copy, and check `join_pending` for work carried over from the previous pass. A kernel can start polling before any rows arrive.
 
 To check [early backward forwarding](development.md#checking-early-backward-nvlink-forwarding), rebuild the native library on both hosts and keep `--epoch-receivers`. With `--trace-up-launch`, look for `meon/backward/local_forwarding_requested` between the end of `meon/backward/wait_input_staging` and the start of `meon/backward/submit_payload`. The mark carries the transport epoch. Measure the actual first outgoing NVLink copy in CUDA activity. Its start also depends on the other local senders.
 
@@ -536,8 +551,8 @@ To measure the training forward vote separately, keep epoch receivers and the ba
 
 ```bash
 for mode in voted fixed; do
-    args=(--forward-sleep-ms=2.0 --trace-up-launch --epoch-receivers --backward-down-act-pingpong)
-    if [[ "$mode" == fixed ]]; then args+=(--fixed-order); fi
+    args=(--forward-sleep-ms=2.0 --trace-up-launch)
+    if [[ "$mode" == voted ]]; then args+=(--no-fixed-order); fi
     nsys profile --trace=cuda,nvtx --sample=none -o "meon4-training-${mode}-node${NODE_RANK}" \
         "${launch[@]}" examples/run_meon4.py "${args[@]}"
 done
@@ -560,13 +575,13 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 The example compares `O`, `dX`, both local weight gradients and `dScores` with an independent dense PyTorch autograd computation. The three-step check includes zero scores, a route that leaves half the expert ranks empty, in-place parameter updates and replacement parameter storage. Use `examples/run_meon.py` without the trailing flags to run the original five-step dimensions. [Runnable example](../examples/run_meon.py)
 
-The current implementation copies tokens and route data into fixed registered or graph-captured buffers. Each forward and backward checks collective agreement before entering the native phase. By default backward refreshes its interleaved W1 storage each step.
+The current implementation copies tokens and route data into fixed registered or graph-captured buffers. Use `--no-fixed-order --no-epoch-receivers` to check collective agreement before every forward and backward.
 
 Set `initialize_proxy(backward_dx_use_forward_w1=True)` or pass `--backward-dx-use-forward-w1` to read the selected context's W1 in the fused Hopper dX GEMM. An aligned, contiguous `[E, 2*I, D]` allocation exposed as `.mT` shares the caller's storage throughout. For another stride layout or a misaligned base, dX shares the aligned copy forward already made. In the default mode, each backward repacks that context's W1 into shared scratch. Both modes return dW1 in public gate-half/up-half order. [H800 numerical and profile commands](development.md#forward-w1-for-dx-on-h800)
 
 During forward dispatch, the training metadata exchange supplies one original top-k slot byte per expert-list entry. For a saved forward, each GPU's `rdma-scatter` thread packs a uint16 source-and-slot code alongside the forward scatter address and FP32 weight for each live GEMM row. The scatter upload and completion event cover all three arrays. With the exchange fallback, the worker resolves slots from the original expert lists while saving the forward. Rebuild the native proxy and its sibling metadata exchange on both nodes before running the training API.
 
-The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilogue uses that accumulator and the unweighted SwiGLU activation recomputed from saved `H` to write one FP32 dot-product partial per packed row and N tile. With intermediate width 2,048 and tile width 256, each row has eight partials. Immediately after the activation gradient, `meon/backward/score_grad` decodes the source and slot on the GPU, obtains the compact token row from the forward scatter address and stores the FP32 sum of the partials. The first dX column group carries the live score rows on both NVLink and reverse RDMA. The two dX combine kernels sum the scores into the caller’s original token and slot order. A zero route weight still receives its score derivative. Recomputing from model-dtype `H` can give slightly different rounding from using the stored forward activation.
+The down-projection activation-gradient GEMM computes `dO @ W2[e].T`. Its epilogue uses that accumulator and the unweighted SwiGLU activation recomputed from saved `H` to write one FP32 dot-product partial per packed row and N tile. At intermediate width 2,048, the H800 profile's 128-column backward tile gives 16 partials per row. A 256-column tile gives eight. Immediately after the activation gradient, `meon/backward/score_grad` decodes the source and slot on the GPU, obtains the compact token row from the forward scatter address and stores the FP32 sum of the partials. The first dX column group carries the live score rows on both NVLink and reverse RDMA. The two dX combine kernels sum the scores into the caller’s original token and slot order. A zero route weight still receives its score derivative. Recomputing from model-dtype `H` can give slightly different rounding from using the stored forward activation.
 
 ### Fused score gradients
 
@@ -599,7 +614,8 @@ Run this block concurrently in both shells. The baseline enables backward at ini
 export QUACK_ROOT="$(cd ../quack_for_communication_overlap && pwd)"
 export RDMA_PROXY_BUILD_DIR="$PWD/build-hopper" MEON_TRAINING_CONTROL=gloo
 launch=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
-        --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" examples/run_forward.py)
+        --master-addr="${MASTER_ADDR:?}" --master-port="${MASTER_PORT:-29500}" examples/run_forward.py
+        --no-fixed-order --no-epoch-receivers)
 for mode in forward-only backward-enabled; do
     "${launch[@]}" --mode="$mode" --check --num_forward_calls=3 --num_tokens=1024 \
         --top_k=8 --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
@@ -676,7 +692,7 @@ To compare the observed `meon/control/call_agreement` time, run both captures in
 for control in auto gloo; do
     stem="meon-forward2-control-${control}-node${NODE_RANK}"
     MEON_TRAINING_CONTROL="$control" nsys profile --trace=cuda,nvtx --sample=none -o "$stem" \
-        "${forward2[@]}" --trace-up-launch --report-peak-memory --num_iterations=5 --num_tokens=8192 \
+        "${forward2[@]}" --no-fixed-order --no-epoch-receivers --trace-up-launch --report-peak-memory --num_iterations=5 --num_tokens=8192 \
         --top_k=8 --token_dimension=7168 --grouped-gemm-output-dimension=2048 || exit 1
     nsys stats --report nvtx_sum "$stem.nsys-rep" || exit 1
 done
@@ -943,7 +959,7 @@ PYTHONPATH=tests/python python3 -m unittest -v \
 python3 metadata/benchmark_metadata_cute.py --workload staging --warmup 1 --iters 2 --check-suite
 ```
 
-Run this comparison on both hosts with the same fabric environment as above. The checked calls compare outputs and gradients against dense autograd. The unchecked captures compare capture after the clear, the prewarmed PyTorch gather and the fixed grid. For the epoch-receiver variant, add `--epoch-receivers` to each mode on both hosts and use fresh report names.
+Run this comparison on both hosts with the same fabric environment as above. The checked calls compare outputs and gradients against dense autograd. The unchecked captures compare capture after the clear, the prewarmed PyTorch gather and the fixed grid. For the backward vote variant, add `--no-epoch-receivers` to each mode on both hosts and use fresh report names.
 
 ```bash
 train4=(torchrun --nnodes=2 --nproc-per-node=8 --node-rank="${NODE_RANK:?}"
@@ -1024,7 +1040,7 @@ To check map reuse in the same captures, find `meon/forward/save_return_maps` in
 
 ### Check backward start on H800
 
-Use the [training checks and separate unchecked captures](#check-saved-forward-overlap-on-h800) above. Confirm `meon backward_start=call_agreement` at startup. Within a steady `meon/backward_pass` with `--trace-up-launch`, look for the following order.
+Use the [training checks and separate unchecked captures](#check-saved-forward-overlap-on-h800) above with `--no-epoch-receivers --no-fixed-order`. Confirm `meon backward_start=call_agreement` at startup. Within a steady `meon/backward_pass` with `--trace-up-launch`, look for the following order.
 
 1. `meon/control/join_pending` drains any deferred work. Then `meon/backward/stage_inputs` submits the device-to-device gradient copy, local gather and event record. At the default 8,192 × 7,168 BF16 shape the copy is 112 MiB.
 2. Compare `meon/backward/bind_activation` on the coordinator with `meon/backward/prepare_receivers` on the caller. Both should finish before `meon/control/call_agreement`. On the native publication stream, look for the pooled indices, the 4-byte zero with the default memcpy flag mode, then the precomputed table. Communication setup overlaps the uploads.
@@ -1037,7 +1053,8 @@ For the persistent example, use the same `MASTER_ADDR`, `MASTER_PORT` and per-ho
 ```bash
 cmake --build "${RDMA_PROXY_BUILD_DIR:-build-hopper}" --target rdma_cpu_proxy_shared -j4
 launch=(torchrun --nnodes=2 --nproc_per_node=8 --node_rank="$NODE_RANK"
-        --master_addr="$MASTER_ADDR" --master_port="${MASTER_PORT:-29500}" examples/run_meon4.py)
+        --master_addr="$MASTER_ADDR" --master_port="${MASTER_PORT:-29500}" examples/run_meon4.py
+        --no-fixed-order --no-epoch-receivers)
 "${launch[@]}" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
 nsys profile --trace=cuda,nvtx --sample=none -o "backward-start-node${NODE_RANK}" \
     "${launch[@]}" --forward-sleep-ms=2.0 --num_iterations=5 --trace-up-launch
@@ -1051,7 +1068,7 @@ On both nodes, use the `launch` and `training` arrays from the [saved-forward ch
 
 ```bash
 for flag in --no-benchmark-peer-reuse --benchmark-peer-reuse; do
-    args=("${training[@]}" --defer-iteration-completion --no-check-router-inputs "$flag")
+    args=("${training[@]}" --no-fixed-order --no-epoch-receivers --defer-iteration-completion --no-check-router-inputs "$flag")
     "${launch[@]}" "${args[@]}" --check --num_iterations=3 --num_tokens=1024 \
         --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
     nsys profile --trace=cuda,nvtx --sample=none -o "meon${flag}-node${NODE_RANK}" \
@@ -1067,7 +1084,7 @@ On both nodes, reuse the `launch` and `training` arrays above. Run the dense ref
 
 ```bash
 for flag in --check-router-inputs --no-check-router-inputs; do
-    args=("${training[@]}" --defer-iteration-completion "$flag")
+    args=("${training[@]}" --no-fixed-order --no-epoch-receivers --defer-iteration-completion "$flag")
     "${launch[@]}" "${args[@]}" --check --num_iterations=3 --num_tokens=1024 \
         --token_dimension=1024 --grouped-gemm-output-dimension=2048 || exit 1
     nsys profile --trace=cuda,nvtx --sample=none -o "meon${flag}-node${NODE_RANK}" \
@@ -1105,14 +1122,14 @@ Expect 120 saves and eight save threads per node. With direct H stores, both con
 
 ### Compare native and Gloo training control
 
-On two nodes, the updated library selects native training control when all 16 ranks support it. Rank 0 prints `meon training_control=native_tcp_shm` or `meon training_control=gloo` at startup. On the native path each of the six calls checks its requested operation through TCP and node-local shared memory. The three saved forwards include their save status in the existing forward-completion handshake. Gloo handles startup, clean teardown, fallback and detailed validation or save errors. Setting `MEON_TRAINING_CONTROL=gloo` on either host selects Gloo for the vote. Both modes support [combined backward start](#backward-start-at-call-agreement). [Control protocol and buffer lifetime](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
+On two nodes, the updated library selects native training control when all 16 ranks support it. Rank 0 prints `meon training_control=native_tcp_shm` or `meon training_control=gloo` at startup. With `--no-fixed-order --no-epoch-receivers`, the native path checks each of the six requested operations through TCP and node-local shared memory. The three saved forwards include their save status in the existing forward-completion handshake. Gloo handles startup, clean teardown, fallback and detailed validation or save errors. Setting `MEON_TRAINING_CONTROL=gloo` on either host selects Gloo for the vote. Both modes support [combined backward start](#backward-start-at-call-agreement). [Control protocol and buffer lifetime](architecture.md#backward-dispatch-and-down-projection-activation-gradient)
 
 With the Bash `launch` array above, run this block on both H800 hosts. Use matching launch arguments and separate reports per node and mode.
 
 ```bash
 for mode in gloo auto; do
     MEON_TRAINING_CONTROL="$mode" nsys profile --trace=cuda,nvtx --sample=none \
-        -o "meon-control-${mode}-node${NODE_RANK}" "${launch[@]}" \
+        -o "meon-control-${mode}-node${NODE_RANK}" "${launch[@]}" --no-fixed-order --no-epoch-receivers \
         --trace-up-launch --backward-dx-use-forward-w1 --reserve-saved-forward-slots=0 --num_iterations=5 \
         --num_tokens=8192 --token_dimension=7168 --grouped-gemm-output-dimension=2048 || exit 1
 done
@@ -1196,13 +1213,13 @@ The [SQL report](../scripts/caller_output_profile.sql) emits one row per rank an
 
 [run_forward4.py](../examples/run_forward4.py) and [run_meon4.py](../examples/run_meon4.py) use persistent sessions with internal statistics disabled. The v3 scripts are the finite baselines. Both versions run three forwards per outer `--num_iterations` step. Forward-only alternates two dense buffers and sleeps between consecutive forwards, including across steps. Training runs F1 → F2 → F3 → B3 → B2 → B1 and sleeps only before F2 and F3. Unchecked training reuses the gradient buffers and submits each layer's SGD immediately. Checked training retains all results and delays updates until the independent reference passes.
 
-By default both v4 examples call `dist.barrier()` across all 8 or 16 ranks immediately before every pass. Forward barriers follow route generation and any host sleep. Training also waits before B3, B2 and B1. The examples own the default process group so these waits stay separate from Meon's deferred collectives. Unchecked runs use Gloo and checked runs use NCCL.
+With the H800 profile, `run_forward4.py` skips the per-layer `dist.barrier()`. Use `--no-fixed-order` to restore it after route generation and any host sleep. By default `run_meon4.py` waits across all 8 or 16 ranks before each forward and backward. The examples own the default process group so these waits stay separate from Meon's deferred collectives. Unchecked runs use Gloo and checked runs use NCCL.
 
 In unchecked training, each rank synchronizes the CUDA stream running both SGD kernels for layer 3 before entering the B2 barrier and for layer 2 before entering the B1 barrier. The `meon/backward/wait_update` range measures this wait separately from `meon/backward/barrier`. B3 has no preceding update in the step. The final layer 1 update has no following backward barrier. Checked training delays all updates until after validation.
 
 To measure the cost of aligning backward entry, pass `--no-backward-barrier` to `run_meon4.py` on every rank. This skips the example's three backward barriers and both SGD stream waits per step. The forward barriers, initial timing barrier, Meon call agreement, input staging waits and transport synchronization are unchanged. All ranks must use the same option to keep their collective sequences aligned.
 
-The `meon/forward/barrier` and `meon/backward/barrier` NVTX ranges contribute to step and end-to-end time. Individual pass ranges and forward `return_ms` exclude them. Allow for three extra barriers per forward-only step and six per training step when comparing with v3. Ranks can still enter a call at slightly different times after the barrier releases.
+The `meon/forward/barrier` and `meon/backward/barrier` NVTX ranges contribute to step and end-to-end time. Individual pass ranges and forward `return_ms` exclude them. Compared with v3, v4 adds six barriers per training step. Forward-only adds three per step only with `--no-fixed-order`. Ranks can still enter a call at slightly different times after the barrier releases.
 
 After [installation](#install-on-both-hosts), use Bash from the checkout. For [one node](#single-node-h800), select the following launcher.
 
@@ -1261,6 +1278,20 @@ For a long CPU memory comparison, rerun each command with a larger outer count s
 
 ## Verification
 
+### H800 profile flags
+
+On an Apple M1 Max with macOS 15.6.1, Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock build, 393 Python tests passed and 25 skipped. All four selected native tests passed. The [launch regression](../tests/python/test_delayed_backward.py) compares the short and explicit commands for both `run_forward4.py` and `run_meon4.py` at worker entry before CUDA setup. The [configuration tests](../tests/python/test_training_session.py) cover profile selection, overrides and forward-only behavior.
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=tests/python MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest -q test_training_session.ConfigurationTests test_delayed_backward.CallerExampleTests test_delayed_backward.SavedBufferTests
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest discover -s tests/python -q
+ctest --test-dir build/mock -R '^(test_config|test_c_api|test_iteration_control|test_benchmark_routing)$' --output-on-failure
+awk '/^```bash$/{inside=1; next} /^```$/{inside=0} inside' docs/python-library.md | bash -n
+git diff --check
+```
+
+The [two-node H800 check](#compare-on-two-h800-nodes) remains pending. With the [short commands](#selecting-launch-profiles), verify that rank 0 reports `fixed_order=true` and `forward_start=epoch_receivers` in both modes. Only training should report `backward_start=epoch_receivers` and `tile=(128,128) pingpong=True` for the backward activation gradient.
+
 ### Early metadata submission on the Mac
 
 On an Apple M1 Max running macOS 15.6.1 arm64, Python 3.9.12 and CPU PyTorch 1.13.1, the Debug build used mock transports with CUDA and verbs disabled. The native proxy suite passed 50 tests with eight CUDA skips and the exchange host suite passed 11. Python discovery passed 386 proxy tests with 25 skips, 29 exchange tests with one CUDA skip and all five shared metadata tests.
@@ -1315,7 +1346,7 @@ Hopper numerical and latency checks remain pending. Run the [composition test](.
 
 ```bash
 PYTHONPATH=tests/python python -m unittest -v test_worker_composition.CompositionCudaTests.test_pooled_hopper_direct_saved_h
-args=(examples/run_meon4.py --forward-sleep-ms=2.0 --epoch-receivers --fixed-order --backward-down-act-pingpong)
+args=(examples/run_meon4.py --forward-sleep-ms=2.0)
 "${launch[@]}" "${args[@]}" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
 nsys profile --trace=cuda,nvtx --sample=none -o "meon4-up-replay-node${NODE_RANK}" \
     "${launch[@]}" "${args[@]}" --trace-up-launch

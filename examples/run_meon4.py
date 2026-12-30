@@ -79,9 +79,13 @@ def training_step(ep, parameters, buffers, step, check, *, forward_sleep_ms=0.0,
         with scope("meon/backward_pass"):
             grad, _, _, _ = ep.backward_pass(grad, contexts[layer], out=buffers.gradients[layer])
         if not check:
-            # The next backward stages dO on this same stream. That dependency
+            # Without barriers, staging the next dO on this same stream still
             # orders both SGD reads before either shared gradient is overwritten.
             update(layer)
+            if backward_barrier and layer > 0 and buffers.x.is_cuda:
+                # Gloo aligns hosts. Finish both SGD kernels before entering it.
+                with scope("meon/backward/wait_update"):
+                    torch.cuda.current_stream(ep.device).synchronize()
 
     if check:
         check_stack(buffers.x, routes, parameters, buffers.grad_output, buffers.outputs, buffers.gradients)
@@ -99,7 +103,7 @@ def main():
     parser.add_argument("--forward-sleep-ms", type=float, default=0.0, metavar="MS",
                         help="sleep on the host before forwards 2 and 3 of each step (default 0 ms)")
     parser.add_argument("--no-backward-barrier", dest="backward_barrier", action="store_false",
-                        help="skip the example's per-backward dist.barrier() on all ranks")
+                        help="skip the example's backward barriers and their SGD stream waits on all ranks")
     parser.add_argument("--fixed-order", action="store_true",
                         help="skip internal forward votes for an identical training schedule on all ranks")
     parser.add_argument("--epoch-receivers", action="store_true",

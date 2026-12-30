@@ -636,6 +636,43 @@ class CallerExampleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fixed-order ranks must agree"):
             run_forward4.agree_fixed_schedule(options)
 
+    def test_v4_backward_barriers_follow_completed_updates(self):
+        import run_meon4
+
+        events = []
+        tensor = Mock(is_cuda=True)
+        weight = SimpleNamespace(add_=lambda grad, *, alpha: events.append(grad))
+        parameters = [(weight, weight)] * 3
+        gradients = [(tensor, f"dw1.{i}", f"dw2.{i}", None) for i in (1, 2, 3)]
+        buffers = run_meon4.StackBuffers(tensor, (1, 2, 3), tensor, tuple(gradients))
+        stream = SimpleNamespace(synchronize=lambda: events.append("sync"))
+        ep = SimpleNamespace(device=torch.device("cuda:1"), forward_pass=lambda *args, out: (out, out),
+                             backward_pass=lambda *args, out: out)
+
+        def scope(name):
+            if name == "meon/backward/barrier":
+                events.append("enter")
+            return nullcontext()
+
+        update3, update2, update1 = [[f"dw1.{i}", f"dw2.{i}"] for i in (3, 2, 1)]
+        barrier = ["enter", "barrier"]
+        sync_barrier = ["sync", *barrier]
+        with patch.object(run_meon4, "layer_route", return_value=(None, None)), \
+                patch.object(run_meon4, "check_stack"), patch.object(torch.cuda.nvtx, "range", scope), \
+                patch.object(torch.cuda, "current_stream", return_value=stream) as current, \
+                patch.object(run_meon4.dist, "barrier", side_effect=lambda: events.append("barrier")):
+            for check, enabled, expected in (
+                (False, True, barrier + update3 + sync_barrier + update2 + sync_barrier + update1),
+                (False, False, update3 + update2 + update1),
+                (True, True, barrier * 3 + update3 + update2 + update1),
+            ):
+                with self.subTest(check=check, backward_barrier=enabled):
+                    events.clear()
+                    current.reset_mock()
+                    run_meon4.training_step(ep, parameters, buffers, 0, check, backward_barrier=enabled)
+                    self.assertEqual(events, ["barrier"] * 3 + expected)
+                    self.assertEqual(current.call_args_list, [call(ep.device)] * expected.count("sync"))
+
     def test_forward_sleep_only_between_consecutive_forwards(self):
         import run_forward3
         import run_forward4

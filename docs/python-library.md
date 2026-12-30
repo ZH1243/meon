@@ -1196,9 +1196,11 @@ The [SQL report](../scripts/caller_output_profile.sql) emits one row per rank an
 
 [run_forward4.py](../examples/run_forward4.py) and [run_meon4.py](../examples/run_meon4.py) use persistent sessions with internal statistics disabled. The v3 scripts are the finite baselines. Both versions run three forwards per outer `--num_iterations` step. Forward-only alternates two dense buffers and sleeps between consecutive forwards, including across steps. Training runs F1 → F2 → F3 → B3 → B2 → B1 and sleeps only before F2 and F3. Unchecked training reuses the gradient buffers and submits each layer's SGD immediately. Checked training retains all results and delays updates until the independent reference passes.
 
-By default both v4 examples call `dist.barrier()` across all 8 or 16 ranks immediately before every pass. Forward barriers follow route generation and any host sleep. Training also waits before B3, B2 and B1. The examples own the default process group so these waits stay separate from Meon's deferred collectives. Unchecked runs use Gloo to align host entry without synchronizing the CUDA stream. Checked runs use the existing NCCL group.
+By default both v4 examples call `dist.barrier()` across all 8 or 16 ranks immediately before every pass. Forward barriers follow route generation and any host sleep. Training also waits before B3, B2 and B1. The examples own the default process group so these waits stay separate from Meon's deferred collectives. Unchecked runs use Gloo and checked runs use NCCL.
 
-To measure the cost of aligning backward entry, pass `--no-backward-barrier` to `run_meon4.py` on every rank. This skips the example's three backward barriers per step. The forward barriers, initial timing barrier, Meon call agreement, input staging waits and transport synchronization are unchanged. All ranks must use the same option to keep their collective sequences aligned.
+In unchecked training, each rank synchronizes the CUDA stream running both SGD kernels for layer 3 before entering the B2 barrier and for layer 2 before entering the B1 barrier. The `meon/backward/wait_update` range measures this wait separately from `meon/backward/barrier`. B3 has no preceding update in the step. The final layer 1 update has no following backward barrier. Checked training delays all updates until after validation.
+
+To measure the cost of aligning backward entry, pass `--no-backward-barrier` to `run_meon4.py` on every rank. This skips the example's three backward barriers and both SGD stream waits per step. The forward barriers, initial timing barrier, Meon call agreement, input staging waits and transport synchronization are unchanged. All ranks must use the same option to keep their collective sequences aligned.
 
 The `meon/forward/barrier` and `meon/backward/barrier` NVTX ranges contribute to step and end-to-end time. Individual pass ranges and forward `return_ms` exclude them. Allow for three extra barriers per forward-only step and six per training step when comparing with v3. Ranks can still enter a call at slightly different times after the barrier releases.
 
@@ -1356,6 +1358,13 @@ sqlite3 -header -column "$stem.sqlite" < scripts/saved_forward_allocations.sql
 ```
 
 ### V4 barriers before each pass
+
+The SGD ordering check used an Apple M1 Max on macOS 15.6.1 with Python 3.9.12, CPU PyTorch 1.13.1 and the Debug mock library. The targeted suite passed 39 tests and skipped three distributed cases. The barrier test passed separately on two local Gloo ranks. The ordering test uses a mock CUDA stream. In a new unchecked [H800 trace](#check-backward-start-on-h800), verify that the last GPU kernel launched by each of `meon/training/update_layer3` and `meon/training/update_layer2` ends before the next `meon/backward/barrier` range opens.
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=tests/python MEON_TEST_PROXY_LIBRARY="$PWD/build/mock/librdma_cpu_proxy.dylib" /Users/zhuhao/opt/anaconda3/bin/python3 -B -m unittest -q test_delayed_backward test_caller_output_profile
+GLOO_SOCKET_IFNAME=lo0 PYTHONPATH=tests/python OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 torchrun --nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29968 --rdzv_conf=timeout=15 --module unittest -q test_delayed_backward.CallerExampleTests.test_v4_pass_barriers_across_gloo
+```
 
 On an Apple M1 Max with macOS, Python 3.9.12 and CPU PyTorch 1.13.1, 33 targeted tests passed and three distributed cases were skipped in the single-process run. The barrier test then passed with 8 and 16 local Gloo ranks. Each rank completed 18 real barriers over two steps of each example with CPU substitutes for the Meon calls. The [H800 runs](#compare-persistent-and-finite-sessions-on-h800) still need to confirm cross-rank entry times and NCCL behavior on one and two GPU nodes.
 

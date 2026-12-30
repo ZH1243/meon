@@ -2250,6 +2250,23 @@ RDMA_PROXY_TEST_CUDA=1 PYTHONPATH=tests/python python -m unittest -v \
 
 Then run [the two-node `run_meon4.py` check and capture](python-library.md#compare-on-two-h800-nodes) with identical settings on the previous and updated builds. Keep `--epoch-receivers` fixed. Verify [the two kernel names](python-library.md#fused-score-gradients) using CUDA launch correlation IDs. Compare the first-to-last score kernel span, the activation-gradient GEMM end to dW2 start, and the full backward duration. Report time waiting to enter `score_grad` separately.
 
+### Checking backward kernel submission
+
+With statistics disabled, [backward dispatch](../python/backward_activation.py#L88) checks transport success and queues the score and weight gradients on the activation stream. The [worker regression](../tests/python/test_benchmark_routing_worker.py) reuses caller outputs across three backwards, including an empty rank, with immediate and deferred completion. The [activation tests](../tests/python/test_backward_activation.py) check stream cleanup on launch, map restoration and dispatch failures.
+
+Local verification on an Apple M1 Max with macOS 15.6.1, Python 3.9.12 and CPU PyTorch 1.13.1 used the first command block in [Checking fused score gradients](#checking-fused-score-gradients). The Debug mock suite passed 50 native tests with eight CUDA skips. Python passed 388 tests with 25 skips. Both two-rank Gloo checks passed separately on loopback.
+
+GPU correctness and latency still require Hopper. With `QUACK_ROOT` set, run the first command on one GPU. Use the [two-node launcher](python-library.md#compare-on-two-h800-nodes) for the remaining commands on both hosts. Update the Python checkout on both nodes. This change needs no native rebuild.
+
+```bash
+PYTHONPATH=tests/python python -m unittest -v test_backward_activation.HopperBackwardTests.test_prepared_forward_streams_activation_backward_and_runs_both_weight_gradients
+args=(examples/run_meon4.py --forward-sleep-ms=2.0 --trace-up-launch --epoch-receivers --fixed-order --backward-down-act-pingpong)
+"${launch[@]}" "${args[@]}" --check --num_iterations=3 --num_tokens=1024 --token_dimension=1024
+nsys profile --trace=cuda,nvtx --sample=none -o "backward-submission-node${NODE_RANK}" "${launch[@]}" "${args[@]}"
+```
+
+For nonempty calls in steps 1–4, correlate CPU launches with GPU kernels by process and CUDA correlation ID. Check that the submitting thread no longer calls `cudaStreamSynchronize` on the compute stream between `launch_activation` and `score_grad`. The GPU order remains activation, clear, scatter, dW2, dW1. Compare dW2 GPU start minus activation GPU end and the full backward duration. In the original node 0 H800 capture ending in `run_meon4_12.nsys-rep`, the gap across 96 calls had a median of 220.4 µs and a p95 of 309.3 µs. The dW2 launch API can now start before the activation GEMM finishes.
+
 ### Checking backward dispatch on Hopper
 
 Use the updated meon and QuACK checkouts on both nodes. Build the shared proxy in the existing Hopper build directory on each node. The worker loads the Python kernels from `QUACK_ROOT`.

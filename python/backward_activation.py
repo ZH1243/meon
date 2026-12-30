@@ -98,18 +98,24 @@ def _dispatch_activation(iteration, stream, rows, launch, coordinator, native_ca
     with scope("meon/backward/submit_payload"):
         transport = coordinator.submit(native_call, "run_backward_payload", iteration)
     try:
-        if launch is not None:
-            with scope("meon/backward/launch_activation"):
-                launch()
-        if restore_maps is not None:
-            restore_maps()
-    finally:
-        # A transport error publishes empty suffix descriptors to retire polling CTAs.
         try:
-            transport.result()
+            if launch is not None:
+                with scope("meon/backward/launch_activation"):
+                    launch()
+            if restore_maps is not None:
+                restore_maps()
         finally:
-            stream.synchronize()
+            # Cancellation can release polling CTAs with empty descriptors.
+            # Always check dispatch before submitting any gradient consumers.
+            transport.result()
+    except BaseException:
+        # Drain even a partially submitted activation before releasing its operands.
+        stream.synchronize()
+        raise
+    # Scores and both weight gradients follow activation on this stream.
+    # Only the wall-clock statistic needs the host to wait at this boundary.
     if collect_statistics:
+        stream.synchronize()
         return (time.perf_counter_ns() - start) / 1e6
 
 

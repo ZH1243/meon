@@ -541,6 +541,29 @@ class BackwardActivationTests(unittest.TestCase):
                                  ["coordinator.submit"] + (["launch"] if rows else []) +
                                  ["restore", "transport.result", "stream.synchronize"])
 
+    def test_untimed_dispatch_joins_transport_and_drains_partial_launches_on_error(self):
+        from backward_activation import _dispatch_activation
+
+        for failure in (None, "launch", "restore", "transport"):
+            with self.subTest(failure=failure):
+                calls = Mock()
+                calls.coordinator.submit.return_value = calls.transport
+                if failure:
+                    target = calls.transport.result if failure == "transport" else getattr(calls, failure)
+                    target.side_effect = RuntimeError(failure)
+                expected = self.assertRaisesRegex(RuntimeError, failure) if failure else contextlib.nullcontext()
+                with expected:
+                    elapsed = _dispatch_activation(7, calls.stream, 1, calls.launch, calls.coordinator, calls.native,
+                                                   prepared_rows=1, restore_maps=calls.restore, collect_statistics=False)
+                    self.assertIsNone(elapsed)
+                order = ["coordinator.submit", "launch"]
+                if failure != "launch":
+                    order.append("restore")
+                order.append("transport.result")
+                if failure:
+                    order.append("stream.synchronize")
+                self.assertEqual([c[0] for c in calls.mock_calls], order)
+
     def test_prepared_backward_still_checks_descriptor_count_before_dispatch(self):
         from backward_activation import _dispatch_activation
 
@@ -866,10 +889,14 @@ class HopperBackwardTests(unittest.TestCase):
         with torch.cuda.stream(publication):
             for g in range(rows):
                 ready.copy_(host_counts[g:g+1], non_blocking=True)
-        compute.synchronize()
+        # Publication completion stands in for a successful transport result.
+        # Consume the activation outputs in stream order, then join for the reference.
         publication.synchronize()
-        gradients = WeightGradients(torch, w1, w2, outputs[1:3])
-        gradients.launch(up, down, packed_x, model.dh, model.weighted_a)
+        gradients = WeightGradients(torch, w1, w2, outputs[1:3], collect_statistics=False)
+        with torch.cuda.stream(compute):
+            scores = model.score_partials.sum(dim=1)
+            gradients.launch(up, down, packed_x, model.dh, model.weighted_a)
+        compute.synchronize()
         from projection_validation import _assert_values
         self.assertEqual(gradients.dw1[1].count_nonzero().item(), 0)
         self.assertEqual(gradients.dw2[1].count_nonzero().item(), 0)
@@ -882,7 +909,7 @@ class HopperBackwardTests(unittest.TestCase):
             products = gate * sig * other * unscaled_da
             expected_partials = products.view(hi - lo, backward_groups, act_tile_n).sum(dim=2)
             torch.testing.assert_close(model.score_partials[lo:hi], expected_partials, atol=.002, rtol=.002)
-            torch.testing.assert_close(model.score_partials[lo:hi].sum(dim=1), products.sum(dim=1), atol=.002, rtol=.002)
+            torch.testing.assert_close(scores[lo:hi], products.sum(dim=1), atol=.002, rtol=.002)
             torch.testing.assert_close(model.dh[lo:hi, ::2].float(), da*other*sig*(1 + gate*(1-sig)), atol=.012, rtol=.018)
             torch.testing.assert_close(model.dh[lo:hi, 1::2].float(), da*gate*sig, atol=.012, rtol=.018)
             torch.testing.assert_close(model.weighted_a[lo:hi].float(), scale*gate*sig*other, atol=.012, rtol=.018)

@@ -112,7 +112,9 @@ Select the policy with `initialize_proxy(..., statistics_mode="bounded", statist
 | `"bounded"` | Retain the latest `statistics_capacity` records per history (default 1,024). Reports preserve the original iteration IDs. RDMA summaries cover the retained bandwidth samples. |
 | `"full"` | Retain the full history. Host memory and shutdown reporting time can grow with the number of calls. Use this for short runs. |
 
-Omitting the mode in a finite session preserves the existing native full history and trace-dependent Python reporting. Explicit bounded and full modes report pipeline timings at normal completion or collective close. Each forward supplies a pipeline sample. Native bandwidth records count dispatches, so a backward can also consume a record. Communication counters, correctness checks, scheduling, synchronization and error handling remain active in every mode.
+Omitting the mode in a finite session preserves the existing native full history and trace-dependent Python reporting. Explicit bounded and full modes report pipeline timings at normal completion or collective close. Each forward supplies a pipeline sample. Native bandwidth records count dispatches, so a backward can also consume a record. Communication counters, correctness checks, buffer reuse protections and error handling remain active in every mode.
+
+With `statistics_mode="disabled"`, as in [run_meon4.py](../examples/run_meon4.py), the CPU can queue score and weight gradients as soon as gradient transport succeeds. The activation GEMM and its consumers run in order on the same CUDA stream. Bounded and full modes wait for the activation GEMM on the host to measure its completion. [Backward launch order and profiling](development.md#checking-backward-kernel-submission)
 
 `--trace-up-launch` keeps NVTX ranges even with statistics disabled. Plan-cache and up-launch duration histories require both tracing and statistics. The examples' `--report-timings` and `--report-peak-memory` are independent. The forward example retains one application latency per call when timing is requested. Leave that option off when measuring long-run resident memory.
 
@@ -540,7 +542,7 @@ done
 
 Expect three forward `meon/control/call_agreement` ranges per step in the voted run and zero in the fixed run. Both runs retain `meon/control/forward_done` for each layer. In the fixed run, `meon/forward/retire_routing` precedes it, possibly on the deferred coordinator. The close vote can appear after the loop. Compare whole-step time and `join_pending` as well as forward latency.
 
-To isolate the change to backward completion, compare the previous and rebuilt libraries with `--epoch-receivers` enabled in both runs. For each rank measure the time from the end of the activation-gradient GEMM to the start of `meon/backward/score_grad`. Compare the slowest rank and full backward duration too. A late coordinator still has to finish its own work and can delay the first return group.
+To isolate the change to backward completion, compare the previous and rebuilt libraries with `--epoch-receivers` enabled in both runs. For each rank measure the time from the end of the activation-gradient GEMM to the start of `meon/backward/score_grad`. This offset can be negative when the CPU submits work early. Use the correlated GPU kernel timestamps to measure the actual gap. Compare the slowest rank and full backward duration too. A late coordinator still has to finish its own work and can delay the first return group.
 
 ## Run the example on both nodes
 

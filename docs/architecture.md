@@ -175,7 +175,9 @@ With [epoch receivers](python-library.md#epoch-receivers), the application guara
 
 During [backward notification drain](../native/src/proxy.cpp#L3649), each coordinator waits for its own outgoing notifications and publishes its completion marker. The local receiver's [round collector](../native/include/forwarding_rounds.hpp#L171) already requires an end record from every source for every phase, including empty phases. It acknowledges the transport epoch after processing the last batch and submitting the resulting gather updates. With epoch receivers, backward waits for that acknowledgement and skips the separate wait for peer coordinators to publish their markers. Forward and ordinary backward still wait for those markers.
 
-The [activation worker](../python/backward_activation.py#L94) still checks the transport result and joins the compute stream before score and weight gradients. Cancellation can release a polling GEMM with empty descriptors, so kernel completion alone cannot establish success. Return groups and `iteration_done` retain their existing synchronization.
+The [activation worker](../python/backward_activation.py#L88) checks the transport result before submitting score and weight gradients. Cancellation can release a polling GEMM with empty descriptors, so kernel completion alone cannot establish success. If activation submission, map restoration or dispatch fails, the worker joins transport and drains the compute stream before unwinding.
+
+With statistics disabled, a successful dispatch lets the CPU queue the score kernels, dW2 and dW1 while the activation GEMM may still be running. All use the same compute stream, which orders reads of the score partials, weighted activation and dH. The dX completion event covers these kernels too. Deferred completion still waits for the current reset event before returning gradients to the caller. Timed runs synchronize after dispatch to include activation completion in `elapsed_ms`.
 
 ## Backward dispatch and down-projection activation gradient
 

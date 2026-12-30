@@ -13,7 +13,7 @@ class WeightGradients:
         self.up_done = torch.cuda.Event(enable_timing=True) if collect_statistics else None
 
     def launch(self, up, down, packed_x, dh, weighted_a):
-        """Run on the current compute stream after dispatch and activation backward have joined."""
+        """Queue both gradients on the activation stream after successful dispatch."""
         # Rows of the forward down GEMM become the reduction dimension of both GEMMs.
         offsets = down.inputs.cu_seqlens_m if down.routes else None
         if self.start is not None:

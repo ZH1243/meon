@@ -735,11 +735,17 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
 
                     def bind_saved(stream, saved):
                         test.assertIsNot(threading.current_thread(), main_thread)
+
+                        def launch():
+                            test.assertIs(current_stream(0), stream)
+                            events.append(("launch-activation", saved.return_maps))
+
                         with controller.scope("meon/backward/bind_activation"):
                             events.append(("bind-activation", saved.return_maps))
                             if on_phase:
                                 on_phase("bind-activation", saved.return_maps)
-                            return rows_per_epoch[saved.return_maps], None
+                            rows = rows_per_epoch[saved.return_maps]
+                            return rows, launch if rows else None
                     controller.bind_saved = bind_saved
                     stage = InputGradient.__new__(InputGradient)
                     stage.torch, stage.weights = torch, None
@@ -748,10 +754,12 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     controller.input_grad = stage
                     def launch_scores(launch, metadata, compute, down, partials):
                         test.assertIs(compute, stream)
+                        test.assertIs(current_stream(0), stream)
                         test.assertIs(partials, controller.score_partials)
                         events.append(("score-launch", down.packed_score_codes))
                         launch()
                     def weights(*args):
+                        test.assertIs(current_stream(0), stream)
                         events.append(("weight-gradients",))
                         controller.weight_grads.dw1.fill_(11)
                         controller.weight_grads.dw2.fill_(22)
@@ -2028,11 +2036,45 @@ class BenchmarkRoutingWorkerTests(unittest.TestCase):
                     self.assertRaisesRegex(RuntimeError, "notification drain failed"):
                 ep.backward_pass(grad, ctx)
             self.assertNotIn(("range-start", "meon/backward/score_grad"), events)
+            self.assertNotIn(("weight-gradients",), events)
             self.assertNotIn(("gradient-returns-start", 0), events)
             self.assertNotIn(("iteration-done", 0), events)
             self.assertIsNone(ep._engine)
 
-        self.run_forward_session(scenario, backward=True, epoch_receivers=True, trace_up_launch=True)
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent):
+                self.run_forward_session(scenario, backward=True, persistent=persistent, epoch_receivers=True,
+                                         trace_up_launch=True)
+
+    def test_backward_waits_for_activation_before_scores_only_when_timing(self):
+        def scenario(ep, forward, events):
+            layers = [forward(i, out=ep._torch.empty_like(ep._send)) for i in range(3)]
+            gradients = ep._allocate_gradients()
+            for i in (2, 1, 0):
+                start = len(events)
+                self.assertIs(ep.backward_pass(*layers[i], out=gradients), gradients)
+                step = events[start:]
+                rows = (2, 0, 1)[i]
+                self.assertEqual(step.count(("launch-activation", i)), int(rows > 0))
+                order = [("restore-maps", i), ("score-launch", i), ("weight-gradients",),
+                         ("gradient-returns-start", i), ("enqueue-reset", rows), ("join-reset", rows)]
+                if rows:
+                    order.insert(0, ("launch-activation", i))
+                self.assertEqual(sorted(order, key=step.index), order)
+                self.assertLess(step.index(("gradient-dispatch", i)), step.index(("score-launch", i)))
+                before_weights = step[:step.index(("weight-gradients",))]
+                self.assertNotIn(("device-sync",), before_weights)
+                if ep.statistics_mode == "disabled":
+                    self.assertNotIn(("join-stream",), before_weights)
+                else:
+                    self.assertLess(step.index(("join-stream",)), step.index(("score-launch", i)))
+            ep.close()
+
+        for mode, defer in itertools.product(("disabled", "bounded", "full"), (True, False)):
+            with self.subTest(mode=mode, defer=defer):
+                self.run_forward_session(scenario, backward=True, persistent=True, statistics_mode=mode, defer=defer,
+                                         caller_allocated_outputs=True, fixed_order=True, epoch_receivers=True,
+                                         trace_up_launch=True, score_launch=Mock())
 
     def test_fused_scores_use_saved_route_before_weights_and_abort_on_launch_error(self):
         launch = Mock(side_effect=[None, None, RuntimeError("score launch failed")])
